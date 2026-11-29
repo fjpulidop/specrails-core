@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.12.3](https://github.com/fjpulidop/specrails-core/compare/v6.12.2...v6.12.3) (2026-11-29)
+
+
+### Bug Fixes
+
+* **flow-spec:** Intent → Spec reliability and speed from the overnight benchmark ([#489](https://github.com/fjpulidop/specrails-core/issues/489)) ([b48305a](https://github.com/fjpulidop/specrails-core/commit/b48305aa8d26817b40817b25927c442b72813153))
+
 ## [6.12.2](https://github.com/fjpulidop/specrails-core/compare/v6.12.1...v6.12.2) (2026-11-24)
 
 
