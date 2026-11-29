@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "5.17",
+  "schemaVersion": "5.18",
   "providers": {
     "claude": {
       "cli": {
@@ -402,6 +402,16 @@
       "fork": "a fork inherits the overrides recorded before its cut",
       "compatibility": "additive: an older Core never advertises the capability and rejects nothing it did not accept before; hosts gate on capabilities.routeOverrides === 1",
       "documentation": "docs/agent-runtime.md#route-overrides"
+    },
+    "hostTaskInline": {
+      "version": 1,
+      "capability": "hostTaskInline",
+      "cli": "specrails-core runtime run | resume ... --host-tasks inline, with standard input a pipe the host writes",
+      "event": "each pause with at least one pending host-task interrupt emits {type: runtime-host-task, engineVersion: 2, runId, interrupts (the pending host-task items, same shape as pendingInterrupts), revision, eventCursor} instead of exiting; the process keeps no lease while it waits",
+      "reply": "one JSON line on standard input: {interruptId, result} where result is the --host-result body ({outcome, output?}), validated the same way (invalid_resume, interrupt_not_found), then the run resumes in the same process; {release: true}, a closed standard input or a stop signal ends the process with the run paused (exit 2), exactly as without the flag, and the host resumes it later with --host-result",
+      "result": "one runtime-result per process, at its end; invocationUsage covers the whole process",
+      "compatibility": "additive: hosts gate on capabilities.hostTaskInline === 1; without the flag nothing changes",
+      "documentation": "docs/engine-v2/desktop-integration.md#host-tasks"
     },
     "forkRouteOverrides": {
       "version": 1,

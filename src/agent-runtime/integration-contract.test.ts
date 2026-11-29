@@ -23,7 +23,7 @@ const contract = JSON.parse(readFileSync(new URL('../../integration-contract.jso
 
 describe('Desktop integration contract', () => {
   it('matches the runtime identity and ordered implementation phases', () => {
-    expect(contract.schemaVersion).toBe('5.17')
+    expect(contract.schemaVersion).toBe('5.18')
     expect(contract.agentRuntime.apiVersion).toBe(RUNTIME_API_VERSION)
     expect(contract.agentRuntime.workflowVersion).toBe(CORE_WORKFLOW_VERSION)
     expect(contract.agentRuntime.instructionsVersion).toBe(String(ROLE_INSTRUCTIONS_VERSION))
@@ -67,7 +67,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents structured question options as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.17')
+    expect(contract.schemaVersion).toBe('5.18')
     expect(contract.agentRuntime.questionOptions).toMatchObject({ version: 1, capability: 'questionOptions' })
     expect(contract.agentRuntime.questionOptions.answer).toContain('--option')
     expect(contract.agentRuntime.questionOptions.reject).toContain('--reject')
@@ -76,8 +76,18 @@ describe('Desktop integration contract', () => {
     expect((messages[0] as { capabilities: Record<string, unknown> }).capabilities.questionOptions).toBe(1)
   })
 
+  it('documents inline host tasks as an additive capability the runtime advertises (contract 5.18)', async () => {
+    expect(contract.agentRuntime.hostTaskInline).toMatchObject({ version: 1, capability: 'hostTaskInline' })
+    expect(contract.agentRuntime.hostTaskInline.cli).toContain('--host-tasks inline')
+    expect(contract.agentRuntime.hostTaskInline.event).toContain('runtime-host-task')
+    expect(contract.agentRuntime.hostTaskInline.reply).toContain('release')
+    const messages: unknown[] = []
+    expect(await runRuntimeCommand({}, ['api'], value => messages.push(value))).toBe(0)
+    expect((messages[0] as { capabilities: Record<string, unknown> }).capabilities.hostTaskInline).toBe(1)
+  })
+
   it('documents fork route overrides as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.17')
+    expect(contract.schemaVersion).toBe('5.18')
     expect(contract.agentRuntime.forkRouteOverrides).toMatchObject({ version: 1, capability: 'forkRouteOverrides' })
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('runtime fork')
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('--route-overrides')
