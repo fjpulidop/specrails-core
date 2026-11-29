@@ -158,3 +158,75 @@ describe('host-task through the CLI', () => {
     expect((await invoke(['status', '--context', target, '--compact'])).last).toMatchObject({ state: { status: 'paused' } })
   })
 })
+
+/** `--host-tasks inline`: the host answers each runtime-host-task line on stdin (one JSON line); `reply` decides each answer. */
+function inlineRun(args: string[], reply: (event: Line, index: number) => unknown | 'close'): Promise<Invocation> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, ...args, '--host-tasks', 'inline'], { cwd: root, env: { ...process.env, NODE_NO_WARNINGS: '1' }, stdio: ['pipe', 'pipe', 'pipe'] })
+    const lines: Line[] = []; let buffer = '', stderr = '', asked = 0
+    child.stdout.on('data', chunk => {
+      buffer += String(chunk)
+      for (let end = buffer.indexOf('\n'); end >= 0; end = buffer.indexOf('\n')) {
+        const text = buffer.slice(0, end); buffer = buffer.slice(end + 1)
+        if (!text.trim()) continue
+        const line = JSON.parse(text) as Line
+        lines.push(line)
+        if (line.type === 'runtime-host-task') {
+          const answer = reply(line, asked++)
+          if (answer === 'close') child.stdin.end()
+          else child.stdin.write(JSON.stringify(answer) + '\n')
+        }
+      }
+    })
+    child.stderr.on('data', chunk => { stderr += String(chunk) })
+    child.on('error', reject)
+    child.on('close', code => resolve({ code, lines, last: lines.at(-1), stderr }))
+  })
+}
+
+describe('host-task inline (capability hostTaskInline)', () => {
+  it('resolves every host task in one process and ends with one runtime-result', async () => {
+    const target = contextFile('inline')
+    const result = await inlineRun(['run', '--context', target, '--config', configFile, '--definition', definitionFile], (event, index) => ({
+      interruptId: event.interrupts[0].id, result: { outcome: index === 0 ? 'red' : 'green' },
+    }))
+    expect(result.code, JSON.stringify(result.last) + result.stderr).toBe(0)
+    const asks = result.lines.filter(line => line.type === 'runtime-host-task')
+    expect(asks).toHaveLength(2)
+    expect(asks[0]).toMatchObject({ engineVersion: 2, runId: 'inline', interrupts: [{ kind: 'host-task', value: { task: 'pr.checks', input: { round: '0' } } }] })
+    expect(asks[1].interrupts[0].value.input).toEqual({ round: '1' })
+    expect(result.lines.filter(line => line.type === 'runtime-result')).toHaveLength(1)
+    expect(result.last).toMatchObject({ type: 'runtime-result', status: 'succeeded', completion: { ok: true, reasons: ['Checks green after 1 round(s)'] } })
+  })
+
+  it('leaves the run paused, as without the flag, when the host releases the task or closes stdin', async () => {
+    for (const [runId, answer] of [['released', { release: true }], ['closed', 'close']] as const) {
+      const target = contextFile(runId)
+      const result = await inlineRun(['run', '--context', target, '--config', configFile, '--definition', definitionFile], () => answer)
+      expect(result.code, result.stderr).toBe(2)
+      expect(result.last).toMatchObject({ type: 'runtime-result', status: 'paused' })
+      const interrupt = pending(result)[0]
+      // The classic resume still answers it.
+      const done = await invoke(['resume', '--context', target, '--interrupt-id', interrupt.id, '--host-result', file(runId + '.json', { outcome: 'green' })])
+      expect(done.code, done.stderr).toBe(0)
+    }
+  })
+
+  it('resumes inline too, and validates an inline result like a --host-result file', async () => {
+    const { target, interrupt } = await paused('inline-resume')
+    const bad = await inlineRun(['resume', '--context', target], event => ({ interruptId: event.interrupts[0].id, result: { outcome: 'purple' } }))
+    expect(bad.code).toBe(1)
+    expect(bad.last!.error).toMatchObject({ code: 'invalid_resume' })
+    const unknown = await inlineRun(['resume', '--context', target], () => ({ interruptId: 'missing', result: { outcome: 'green' } }))
+    expect(unknown.last!.error).toMatchObject({ code: 'interrupt_not_found' })
+    const done = await inlineRun(['resume', '--context', target], event => ({ interruptId: event.interrupts[0].id, result: { outcome: 'green' } }))
+    expect(done.code, done.stderr).toBe(0)
+    expect(done.lines.find(line => line.type === 'runtime-host-task')!.interrupts[0].id).toBe(interrupt.id)
+  })
+
+  it('refuses another --host-tasks value', async () => {
+    const result = await invoke(['run', '--context', contextFile('mode'), '--config', configFile, '--definition', definitionFile, '--host-tasks', 'socket'])
+    expect(result.code).toBe(1)
+    expect(result.last!.error).toMatchObject({ code: 'invalid_arguments' })
+  })
+})

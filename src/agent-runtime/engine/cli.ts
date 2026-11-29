@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { createInterface } from 'node:readline'
 import { validatePipelineContext } from '../../pipeline/pipeline-state.js'
 import { validateRuntimeConfig } from '../config.js'
 import { CORE_WORKFLOW_VERSION } from '../core-host.js'
@@ -71,6 +72,26 @@ export function definitionFailure(state: { status: string; steps?: unknown; rece
   return failure ? { failure } : {}
 }
 
+/** A host result's bytes (a `--host-result` file or an inline reply): bounded, then JSON; Core validates the shape on resume. */
+function hostResultValue(bytes: Buffer | string): JsonValue {
+  if (Buffer.byteLength(bytes) > HOST_TASK_OUTPUT_LIMIT_BYTES + 4096) throw new EngineError('invalid_resume', `Host result exceeds ${HOST_TASK_OUTPUT_LIMIT_BYTES} bytes`)
+  try { return JSON.parse(String(bytes)) as JsonValue } catch { throw new EngineError('invalid_resume', 'Host result is not valid JSON') }
+}
+
+/** The host's inline replies (`--host-tasks inline`): one JSON line each on standard input; null once it closes or the run is stopped. */
+function inlineReplies(signal: AbortSignal): () => Promise<string | null> {
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]()
+  return async () => {
+    if (signal.aborted) return null
+    let onAbort: (() => void) | undefined
+    const aborted = new Promise<null>(resolve => { onAbort = () => resolve(null); signal.addEventListener('abort', onAbort, { once: true }) })
+    try {
+      const next = await Promise.race([lines.next(), aborted])
+      return next && !next.done ? next.value : null
+    } finally { signal.removeEventListener('abort', onAbort!) }
+  }
+}
+
 export async function runDefinitionCommand(flags: Flags, positionals: string[], emit: (value: unknown) => void): Promise<number> {
   const command = positionals[0]
   if (command === 'workflows') {
@@ -118,12 +139,18 @@ export async function runDefinitionCommand(flags: Flags, positionals: string[], 
   }
   // The record names the signal: a host's own stop and a signal from elsewhere read differently.
   const controller = new AbortController(), abort = (signal: NodeJS.Signals) => controller.abort(new EngineError('aborted', `Process termination requested (${signal})`))
+  // hostTaskInline: the host resolves host tasks without this process exiting (no respawn and reopen per task).
+  const inline = flags['host-tasks'] === undefined ? false : required(flags, 'host-tasks') === 'inline'
+  if (flags['host-tasks'] !== undefined && !inline) throw new EngineError('invalid_arguments', '--host-tasks accepts only inline')
   process.on('SIGINT', abort); process.on('SIGTERM', abort)
+  let closeReplies: (() => void) | undefined
   try {
     let previous: Awaited<ReturnType<typeof statusRun>> | undefined
     let result: Awaited<ReturnType<typeof resumeRun>>
+    let runDirectory: string
     if (command === 'run') {
       if (flags.workflow !== undefined) throw new EngineError('invalid_arguments', '--definition and --workflow are mutually exclusive')
+      runDirectory = directory(flags)
       result = await createRun({ context: read(required(flags, 'context')), config: read(required(flags, 'config')),
         definition: readFileSync(required(flags, 'definition')), change: optional(flags, 'change'), signal: controller.signal, onEvent: emit })
     } else if (command === 'resume') {
@@ -155,11 +182,7 @@ export async function runDefinitionCommand(flags: Flags, positionals: string[], 
         if (flags['interrupt-id'] === undefined) throw new EngineError('invalid_arguments', '--host-result requires --interrupt-id')
         if (!selected) throw new EngineError('interrupt_not_found', 'The selected interrupt is not pending')
         if (selected.kind !== 'host-task') throw new EngineError('invalid_resume', 'Only a host-task interrupt accepts --host-result')
-        const file = required(flags, 'host-result')
-        if (readFileSync(file).byteLength > HOST_TASK_OUTPUT_LIMIT_BYTES + 4096) throw new EngineError('invalid_resume', `Host result exceeds ${HOST_TASK_OUTPUT_LIMIT_BYTES} bytes`)
-        let value: unknown
-        try { value = read(file) } catch { throw new EngineError('invalid_resume', 'Host result is not valid JSON') }
-        answers[selected.id] = value as JsonValue
+        answers[selected.id] = hostResultValue(readFileSync(required(flags, 'host-result')))
       }
       if (flags.answer !== undefined) {
         const matches = pending.filter(item => item.kind === 'question' && (flags['interrupt-id'] === undefined || item.id === required(flags, 'interrupt-id')))
@@ -178,10 +201,31 @@ export async function runDefinitionCommand(flags: Flags, positionals: string[], 
         if (matches.length !== 1) throw new EngineError('interrupt_ambiguous', 'Approval must identify exactly one pending node or interrupt')
         answers[matches[0].id] = { approved: true }
       }
+      runDirectory = target
       result = await resumeRun(target, { signal: controller.signal, onEvent: emit, answers, ...(routeOverride ? { routeOverride } : {}),
         recover: optional(flags, 'recover')?.split(','),
         ...(flags.context && flags.invalidate === undefined ? { context: validatePipelineContext(read(required(flags, 'context'))) } : {}) })
     } else throw new EngineError('invalid_arguments', `Unsupported definition command ${command}`)
+    // Inline host tasks: announce each pause on a host task, wait for its result on stdin and resume here. A host
+    // that closes stdin, replies {"release":true} or stops the process leaves the run paused exactly as without
+    // the flag (exit 2), and resumes it later with --host-result.
+    if (inline) {
+      const reply = inlineReplies(controller.signal)
+      closeReplies = () => { process.stdin.destroy() }
+      for (;;) {
+        const hostTasks = result.state.status === 'paused' ? result.state.pendingInterrupts.filter(item => item.kind === 'host-task') : []
+        if (!hostTasks.length) break
+        emit({ type: 'runtime-host-task', engineVersion: 2, runId: result.state.runId, interrupts: hostTasks, revision: result.revision, eventCursor: result.eventCursor })
+        const line = await reply()
+        if (line === null) break
+        let message: { interruptId?: unknown; result?: unknown; release?: unknown }
+        try { message = JSON.parse(line) as typeof message } catch { throw new EngineError('invalid_resume', 'An inline host reply is one JSON line') }
+        if (message.release === true) break
+        const selected = hostTasks.find(item => item.id === message.interruptId)
+        if (!selected) throw new EngineError('interrupt_not_found', 'The inline host reply names no pending host-task interrupt')
+        result = await resumeRun(runDirectory, { signal: controller.signal, onEvent: emit, answers: { [selected.id]: hostResultValue(JSON.stringify(message.result ?? null)) } })
+      }
+    }
     const delta = (key: 'costUsd' | 'inputTokens' | 'outputTokens') => {
       const current = result.state.usage[key], prior = previous ? previous.state.usage[key] : 0
       return current === null || prior === null ? null : Math.max(0, current - prior)
@@ -190,5 +234,5 @@ export async function runDefinitionCommand(flags: Flags, positionals: string[], 
       ...('forkOf' in result ? { forkOf: result.forkOf } : {}), ...('error' in result ? { error: result.error } : {}),
       usage: result.state.usage, invocationUsage: { costUsd: delta('costUsd'), inputTokens: delta('inputTokens'), outputTokens: delta('outputTokens') }, metrics: result.metrics, efficiencySummary: result.efficiencySummary })
     return result.state.status === 'succeeded' ? 0 : result.state.status === 'paused' ? 2 : 1
-  } finally { process.off('SIGINT', abort); process.off('SIGTERM', abort) }
+  } finally { closeReplies?.(); process.off('SIGINT', abort); process.off('SIGTERM', abort) }
 }
