@@ -1,8 +1,8 @@
 // The change a run makes, measured by the host from git rather than taken from
 // a role's own summary, and the boundary it must stay inside.
 //
-// Observed (a monorepo app registered as the repository, busuu-courses inside
-// busuu-web): the configured `yarn test` ran at the checkout root and fanned
+// Observed (a monorepo app registered as the repository, acme-courses inside
+// acme-web): the configured `yarn test` ran at the checkout root and fanned
 // out to every workspace; the fixer then "repaired" .yarnrc.yml, the root
 // package.json and two other apps, the reviewer rejected those unrelated
 // edits, the fixer reverted them, verification failed again — a loop that

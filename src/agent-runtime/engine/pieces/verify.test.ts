@@ -237,11 +237,11 @@ describe('engine v2 environment repair', () => {
 })
 
 describe('verification repair of version drift', () => {
-  /** busuu-courses: lint fails on an untouched file because node_modules holds 5.23.0 against ^5.24.0. */
+  /** acme-courses: lint fails on an untouched file because node_modules holds 5.23.0 against ^5.24.0. */
   const drifted = (f: ReturnType<typeof fixture>) => {
-    writeFileSync(path.join(f.root, 'package.json'), JSON.stringify({ dependencies: { '@busuu/experiments': '^5.24.0' } }))
-    mkdirSync(path.join(f.root, 'node_modules', '@busuu', 'experiments'), { recursive: true })
-    const manifest = path.join(f.root, 'node_modules', '@busuu', 'experiments', 'package.json')
+    writeFileSync(path.join(f.root, 'package.json'), JSON.stringify({ dependencies: { '@acme/experiments': '^5.24.0' } }))
+    mkdirSync(path.join(f.root, 'node_modules', '@acme', 'experiments'), { recursive: true })
+    const manifest = path.join(f.root, 'node_modules', '@acme', 'experiments', 'package.json')
     writeFileSync(manifest, JSON.stringify({ version: '5.23.0' }))
     writeFileSync(path.join(f.root, 'lint.cjs'), `const v=require(${JSON.stringify(manifest)}).version;if(v!=='5.24.1'){process.stderr.write('src/untouched.ts\\n  3:7  error  Unsafe call of an any typed value  @typescript-eslint/no-unsafe-call');process.exitCode=1}`)
     f.deps.config.verification = [{ repositoryId: 'repo', command: process.execPath, args: ['lint.cjs'] }]
@@ -254,10 +254,10 @@ describe('verification repair of version drift', () => {
     installs.handler = (command, args) => { expect([command, ...args]).toEqual(['npm', 'install', '--no-audit', '--no-fund', '--loglevel=error', '--no-package-lock']); writeFileSync(manifest, JSON.stringify({ version: '5.24.1' })); return { status: 0, stdout: '', stderr: '' } }
     const result = await f.run({ commands: 'configured', hostBlockers: true })
     expect(result).toMatchObject({ outcome: 'pass', output: { valid: true, environmentRepair: { attempted: true, reverified: true, installs: [{ command: 'npm', ok: true }],
-      drift: [{ root: '.', name: '@busuu/experiments', declared: '^5.24.0', installed: '5.23.0' }] } } })
+      drift: [{ root: '.', name: '@acme/experiments', declared: '^5.24.0', installed: '5.23.0' }] } } })
     expect(installs.calls).toHaveLength(1)
     expect(f.receipts.map(receipt => receipt.valid)).toEqual([false, true])
-    expect(f.progressText().some(line => line.includes('@busuu/experiments 5.23.0 does not satisfy ^5.24.0'))).toBe(true)
+    expect(f.progressText().some(line => line.includes('@acme/experiments 5.23.0 does not satisfy ^5.24.0'))).toBe(true)
   })
 
   it('does not install twice when the lockfile keeps the drifted version, and says so', async () => {
@@ -265,7 +265,7 @@ describe('verification repair of version drift', () => {
     drifted(f)
     installs.handler = () => ({ status: 0, stdout: '', stderr: '' })
     const result = await f.run({ commands: 'configured', hostBlockers: true })
-    expect(result).toMatchObject({ outcome: 'fail', output: { valid: false, environmentRepair: { reverified: true, drift: [{ name: '@busuu/experiments' }] } } })
+    expect(result).toMatchObject({ outcome: 'fail', output: { valid: false, environmentRepair: { reverified: true, drift: [{ name: '@acme/experiments' }] } } })
     expect(installs.calls).toHaveLength(1)
     expect(f.receipts).toHaveLength(2)
     expect(f.progressText().some(line => line.includes('the lockfile still resolves the drifted version'))).toBe(true)

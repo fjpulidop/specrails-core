@@ -282,7 +282,7 @@ export function driftedNodeDependencies(root: string): DriftedDependency[] {
   }
   return [...drifted.values()]
 }
-/** `@busuu/experiments 5.23.0 does not satisfy ^5.24.0, …` for up to five packages. */
+/** `@acme/experiments 5.23.0 does not satisfy ^5.24.0, …` for up to five packages. */
 export function describeDrift(drift: readonly DriftedDependency[]): string {
   return drift.slice(0, 5).map(item => `${item.name} ${item.installed} does not satisfy ${item.declared}`).join(', ') + (drift.length > 5 ? ` and ${drift.length - 5} more` : '')
 }
