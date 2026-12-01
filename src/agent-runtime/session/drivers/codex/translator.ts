@@ -80,6 +80,8 @@ export class CodexTranslator {
   private rootContext: { usedTokens: number | null; windowTokens: number | null } | null = null
   private model: string | null = null
   private interruptRequested = false
+  /** `turn/plan/updated` notifications seen, for their synthetic tool ids. */
+  private planUpdates = 0
 
   setRoot(threadId: string, model: string | null): void { this.rootThread = threadId; this.model = model }
   get activeTurnId(): string | null { return this.rootTurn }
@@ -137,6 +139,18 @@ export class CodexTranslator {
       case 'item/started':
       case 'item/completed':
         return this.item(null, obj(params.item), method === 'item/completed')
+      case 'turn/plan/updated': {
+        // The agent's own plan (`update_plan`), as the tool call it is: hosts
+        // mirror it live, step by step, like Claude's todo tools.
+        const plan = Array.isArray(params.plan) ? params.plan : null
+        if (!plan) return []
+        const toolUseId = `plan:${str(params.turnId) ?? this.rootTurn ?? 'turn'}:${++this.planUpdates}`
+        const input = { plan, ...(str(params.explanation) ? { explanation: str(params.explanation) } : {}) }
+        return [
+          { kind: 'turn.tool', toolUseId, name: 'update_plan', phase: 'started', input },
+          { kind: 'turn.tool', toolUseId, name: 'update_plan', phase: 'completed', output: 'Plan updated' },
+        ]
+      }
       case 'thread/tokenUsage/updated': {
         const tokenUsage = obj(params.tokenUsage)
         this.rootUsage = obj(tokenUsage.total)

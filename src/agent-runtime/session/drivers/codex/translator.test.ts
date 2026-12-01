@@ -99,3 +99,18 @@ describe('CodexTranslator usage limits', () => {
     expect(translator.notification('account/rateLimits/updated', { rateLimits: {} })).toEqual([])
   })
 })
+
+describe('CodexTranslator plan updates', () => {
+  it('reports turn/plan/updated as an update_plan tool call, one per update', () => {
+    const translator = rootTurn()
+    const plan = [{ step: 'Read the board', status: 'completed' }, { step: 'Add scoring', status: 'inProgress' }]
+    expect(translator.notification('turn/plan/updated', { threadId: 'thread-1', turnId: 'turn-1', explanation: 'Scoring next', plan })).toEqual([
+      { kind: 'turn.tool', toolUseId: 'plan:turn-1:1', name: 'update_plan', phase: 'started', input: { plan, explanation: 'Scoring next' } },
+      { kind: 'turn.tool', toolUseId: 'plan:turn-1:1', name: 'update_plan', phase: 'completed', output: 'Plan updated' },
+    ])
+    expect(translator.notification('turn/plan/updated', { threadId: 'thread-1', turnId: 'turn-1', explanation: null, plan })[0]).toMatchObject({ toolUseId: 'plan:turn-1:2', input: { plan } })
+    // Malformed, or another thread's: nothing.
+    expect(translator.notification('turn/plan/updated', { threadId: 'thread-1', turnId: 'turn-1' })).toEqual([])
+    expect(translator.notification('turn/plan/updated', { threadId: 'other', turnId: 'turn-9', plan })).toEqual([])
+  })
+})
