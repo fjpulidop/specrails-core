@@ -11,8 +11,8 @@ The function SHALL ignore `workspace:`, `file:`, `link:`, `portal:`, `patch:`, `
 
 #### Scenario: Stale minor version
 
-- **WHEN** `package.json` declares `"@busuu/experiments": "^5.24.0"` and the installed version is `5.23.0`
-- **THEN** the result contains `{ name: '@busuu/experiments', declared: '^5.24.0', installed: '5.23.0' }`
+- **WHEN** `package.json` declares `"@acme/experiments": "^5.24.0"` and the installed version is `5.23.0`
+- **THEN** the result contains `{ name: '@acme/experiments', declared: '^5.24.0', installed: '5.23.0' }`
 
 #### Scenario: Satisfied range
 
@@ -30,8 +30,8 @@ The function SHALL ignore `workspace:`, `file:`, `link:`, `portal:`, `patch:`, `
 
 #### Scenario: Up-front repair
 
-- **WHEN** a run starts on a root whose `node_modules` holds `@busuu/experiments@5.23.0` against `^5.24.0`
-- **THEN** `prepareEnvironment` runs the runner install once, and its outcome detail names `@busuu/experiments 5.23.0 does not satisfy ^5.24.0`
+- **WHEN** a run starts on a root whose `node_modules` holds `@acme/experiments@5.23.0` against `^5.24.0`
+- **THEN** `prepareEnvironment` runs the runner install once, and its outcome detail names `@acme/experiments 5.23.0 does not satisfy ^5.24.0`
 
 #### Scenario: Healthy install
 

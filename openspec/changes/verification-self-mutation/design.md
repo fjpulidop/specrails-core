@@ -2,7 +2,7 @@
 
 The host fingerprints the candidate (`fingerprintCandidate`, in `src/pipeline/pipeline-state.ts`) when verification starts and again when the receipt is committed. If the two differ, `commitReceipt` marks the receipt invalid with `Candidate changed during verification`. The guard exists so that a receipt never certifies a candidate it did not test. It cannot tell an external writer apart from the verification commands themselves.
 
-In a real run on busuu-courses (Skills #207, 2026-10-09), `yarn test` ran a lint pre-step that rewrote the tracked file `eslint-config/styled-component-mappings.js`. The run then looped:
+In a real run on acme-courses (ticket #207, 2026-10-09), `yarn test` ran a lint pre-step that rewrote the tracked file `eslint-config/styled-component-mappings.js`. The run then looped:
 
 - Every receipt was invalid, even though every command exited 0.
 - The reviewer prompt (`prompts.ts`, blast-radius rule 4) classifies regenerated generated files as an issue to REVERT.
@@ -36,7 +36,7 @@ During a verify step no role turn is running. Within one verification run, the o
    - Alternative: accept the receipt by recomputing the hash after the commands. Rejected, because tests ran against the pre-mutation tree. Lint, for example, read the regenerated mappings partway through the run.
    - A second full run on the mutated candidate is the only honest evidence.
    - The run is bounded to one extra attempt, the same budget as environment repair, which already re-runs once after installing.
-   - Idempotent generators converge on the second run, because they report "up-to-date" (as busuu-courses' generator did).
+   - Idempotent generators converge on the second run, because they report "up-to-date" (as acme-courses' generator did).
 
 3. **Adopt only all-green receipts.**
    - If any command failed, the run is already a real failure, and the fixer needs the failing command first.
@@ -60,7 +60,7 @@ During a verify step no role turn is running. Within one verification run, the o
 ## Risks / Trade-offs
 
 - [A command writes a tracked file that is not generated output, for example a formatter rewriting source] → It is adopted only if a second run leaves it stable. The file appears in `adoptedOutputs`, which the reviewer still sees and may challenge on content. The guardrail can turn adoption off.
-- [The second run doubles verification time on affected repos (busuu-courses: about 5 minutes)] → It happens at most once per verify step, and only when there is a mutation. After the developer commits the adopted file, later runs do not mutate, so there is no repeat cost.
+- [The second run doubles verification time on affected repos (acme-courses: about 5 minutes)] → It happens at most once per verify step, and only when there is a mutation. After the developer commits the adopted file, later runs do not mutate, so there is no repeat cost.
 - [A parallel wave makes attribution coarse] → The receipt lists the wave's commands. Exact attribution is a non-goal.
 - [A large generated diff ends up in the PR] → It is visible in `adoptedOutputs` and the review packet. Operators who object commit the output on base or disable the guardrail.
 

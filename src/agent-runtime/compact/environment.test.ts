@@ -78,7 +78,7 @@ describe('hostPreconditionFailure', () => {
   it('names failures only the host can repair: missing variables, rejected credentials, unreachable registries', () => {
     // Observed verbatim: Yarn Berry refusing to run any script without the token its .yarnrc.yml references.
     expect(hostPreconditionFailure('Usage Error: Environment variable not found (NODE_AUTH_TOKEN) in /w/ticket-199/.yarnrc.yml (in /w/ticket-199/.yarnrc.yml)\n\nYarn Package Manager - 4.5.0')).toContain('NODE_AUTH_TOKEN')
-    expect(hostPreconditionFailure('➤ YN0035: │ @busuu/experiments@npm:5.17.1: The remote server failed to provide the requested resource\n➤ YN0035: │   Response Code: 403 (Forbidden)')).toContain('401/403')
+    expect(hostPreconditionFailure('➤ YN0035: │ @acme/experiments@npm:5.17.1: The remote server failed to provide the requested resource\n➤ YN0035: │   Response Code: 403 (Forbidden)')).toContain('401/403')
     expect(hostPreconditionFailure('➤ YN0041: │ Invalid authentication (as an anonymous user)')).toContain('credentials')
     expect(hostPreconditionFailure('npm error code E401\nnpm error 401 Unauthorized - GET https://npm.pkg.github.com/@acme%2fui')).toContain('credentials')
     expect(hostPreconditionFailure('npm ERR! code ENEEDAUTH\nnpm ERR! need auth This command requires you to be logged in')).toContain('credentials')
@@ -412,9 +412,9 @@ function nodeRoot(declared: Record<string, Record<string, string>>, installed: R
 
 describe('driftedNodeDependencies', () => {
   it('reports a stale minor version and accepts a satisfied range', () => {
-    expect(driftedNodeDependencies(nodeRoot({ dependencies: { '@busuu/experiments': '^5.24.0' } }, { '@busuu/experiments': '5.23.0' })))
-      .toEqual([{ name: '@busuu/experiments', declared: '^5.24.0', installed: '5.23.0' }])
-    expect(driftedNodeDependencies(nodeRoot({ dependencies: { '@busuu/experiments': '^5.24.0' } }, { '@busuu/experiments': '5.26.1' }))).toEqual([])
+    expect(driftedNodeDependencies(nodeRoot({ dependencies: { '@acme/experiments': '^5.24.0' } }, { '@acme/experiments': '5.23.0' })))
+      .toEqual([{ name: '@acme/experiments', declared: '^5.24.0', installed: '5.23.0' }])
+    expect(driftedNodeDependencies(nodeRoot({ dependencies: { '@acme/experiments': '^5.24.0' } }, { '@acme/experiments': '5.26.1' }))).toEqual([])
   })
   it('checks dev and optional dependencies, `||` ranges and prereleases with npm semantics', () => {
     const dir = nodeRoot({ devDependencies: { either: '^1.2.0 || ^2.0.0', old: '~3.1.0' }, optionalDependencies: { pre: '^1.2.0', ok: '1.x' } },
@@ -436,14 +436,14 @@ describe('driftedNodeDependencies', () => {
 })
 
 describe('drift-driven installs', () => {
-  const stale = () => nodeRoot({ dependencies: { '@busuu/experiments': '^5.24.0', react: '^18.2.0' } }, { '@busuu/experiments': '5.23.0', react: '18.3.1' })
+  const stale = () => nodeRoot({ dependencies: { '@acme/experiments': '^5.24.0', react: '^18.2.0' } }, { '@acme/experiments': '5.23.0', react: '18.3.1' })
   it('plans the runner install on drift and names the packages in the outcome detail', () => {
     const dir = stale()
     writeFileSync(path.join(dir, 'yarn.lock'), '')
     const bin = mkdtempSync(path.join(tmpdir(), 'yarn-bin-')); writeFileSync(path.join(bin, process.platform === 'win32' ? 'yarn.cmd' : 'yarn'), '') // Windows runs the .cmd shim
     vi.stubEnv('PATH', bin)
     try {
-      expect(plannedInstalls(dir)).toEqual([{ ecosystem: 'node', root: dir, command: 'yarn', args: ['install'], drift: [{ name: '@busuu/experiments', declared: '^5.24.0', installed: '5.23.0' }] }])
+      expect(plannedInstalls(dir)).toEqual([{ ecosystem: 'node', root: dir, command: 'yarn', args: ['install'], drift: [{ name: '@acme/experiments', declared: '^5.24.0', installed: '5.23.0' }] }])
       // A host without yarn installs through npx at the pinned version instead of failing to spawn.
       vi.stubEnv('PATH', path.join(bin, 'none'))
       expect(plannedInstalls(dir)[0]).toMatchObject({ command: 'npx', args: ['--yes', 'yarn@1', 'install'] })
@@ -453,13 +453,13 @@ describe('drift-driven installs', () => {
   it('repairs a drifted tree once before the first role turn and plans nothing for a healthy one', async () => {
     const dir = stale()
     const spawn = vi.fn((_command: string, _args: string[], options: { cwd: string }) => {
-      writeFileSync(path.join(options.cwd, 'node_modules', '@busuu', 'experiments', 'package.json'), JSON.stringify({ version: '5.24.2' }))
+      writeFileSync(path.join(options.cwd, 'node_modules', '@acme', 'experiments', 'package.json'), JSON.stringify({ version: '5.24.2' }))
       return { status: 0, stdout: '', stderr: '', pid: 1, output: [], signal: null }
     })
     const events: string[] = []
     const outcomes = await prepareEnvironment([dir], { spawn: spawn as never, onEvent: event => { if (event.text) events.push(event.text) } })
     expect(spawn.mock.calls.filter(([command]) => command === 'npm')).toHaveLength(1)
-    expect(outcomes[0]).toMatchObject({ ok: true, detail: `installed node dependencies in ${path.basename(dir)} (@busuu/experiments 5.23.0 does not satisfy ^5.24.0)` })
+    expect(outcomes[0]).toMatchObject({ ok: true, detail: `installed node dependencies in ${path.basename(dir)} (@acme/experiments 5.23.0 does not satisfy ^5.24.0)` })
     expect(outcomes[0]).not.toHaveProperty('driftPersists')
     expect(events.some(text => text.includes('lockfile'))).toBe(false)
     expect((await prepareEnvironment([dir], { spawn: spawn as never })).filter(outcome => outcome.command === 'npm')).toEqual([])
@@ -471,8 +471,8 @@ describe('drift-driven installs', () => {
     const events: string[] = []
     const [outcome] = await installEnvironment([dir], { spawn: spawn as never, onEvent: event => { if (event.text) events.push(event.text) } })
     expect(spawn).toHaveBeenCalledTimes(1)
-    expect(outcome).toMatchObject({ ok: true, driftPersists: [{ name: '@busuu/experiments', installed: '5.23.0' }] })
-    expect(events).toContain(`Environment: @busuu/experiments 5.23.0 does not satisfy ^5.24.0 after installing in ${path.basename(dir)}; the lockfile still resolves the drifted version, so update the lockfile or the declared range.`)
+    expect(outcome).toMatchObject({ ok: true, driftPersists: [{ name: '@acme/experiments', installed: '5.23.0' }] })
+    expect(events).toContain(`Environment: @acme/experiments 5.23.0 does not satisfy ^5.24.0 after installing in ${path.basename(dir)}; the lockfile still resolves the drifted version, so update the lockfile or the declared range.`)
   })
 })
 

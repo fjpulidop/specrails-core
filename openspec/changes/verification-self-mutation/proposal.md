@@ -1,6 +1,6 @@
 ## Why
 
-Some repositories' own verification commands rewrite tracked files. One example is busuu-courses, where `yarn test` regenerates `eslint-config/styled-component-mappings.js` before lint runs. The host fingerprints the candidate before and after verification, so every receipt is marked invalid with `Candidate changed during verification`, even though every command exits 0.
+Some repositories' own verification commands rewrite tracked files. One example is acme-courses, where `yarn test` regenerates `eslint-config/styled-component-mappings.js` before lint runs. The host fingerprints the candidate before and after verification, so every receipt is marked invalid with `Candidate changed during verification`, even though every command exits 0.
 
 The roles then loop against each other:
 
@@ -8,7 +8,7 @@ The roles then loop against each other:
 2. The fixer reverts the file.
 3. The next verification regenerates it.
 
-The run ends in a no-progress stop that reports an opaque `implementation_failed`. A real run (Skills #207, 2026-10-09) burned two Implement launches on this before a human diagnosed it from the raw log.
+The run ends in a no-progress stop that reports an opaque `implementation_failed`. A real run (ticket #207, 2026-10-09) burned two Implement launches on this before a human diagnosed it from the raw log.
 
 ## What Changes
 

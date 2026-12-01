@@ -2,7 +2,7 @@
 
 Environment preparation and repair (`plannedInstalls` / `missingNodeDependencies` in `src/agent-runtime/compact/environment.ts`) reinstall only when a declared dependency is absent from `node_modules`. They cannot tell when an installed version fails to satisfy its declared range.
 
-That happens when a host reuses an install made for other inputs, or when the manifest moved ahead of the install. In a busuu-courses run (Skills #207, 2026-10-09), `node_modules/@busuu/experiments` was 5.23.0 while `package.json` required `^5.24.0`. Lint then failed on an untouched file. The fixer had to diagnose the cause by hand and report a setup blocker, which ended the run. The host could have repaired it with one install.
+That happens when a host reuses an install made for other inputs, or when the manifest moved ahead of the install. In an acme-courses run (ticket #207, 2026-10-09), `node_modules/@acme/experiments` was 5.23.0 while `package.json` required `^5.24.0`. Lint then failed on an untouched file. The fixer had to diagnose the cause by hand and report a setup blocker, which ended the run. The host could have repaired it with one install.
 
 ## What Changes
 
@@ -10,7 +10,7 @@ That happens when a host reuses an install made for other inputs, or when the ma
   - Non-semver specifiers are ignored: `workspace:`, `file:`, `link:`, `git`/URL, `npm:` aliases and dist-tags.
 - **Plan an install on drift.** `plannedInstalls` plans the existing runner install (`npm install` / `yarn install` / `pnpm install`) when a dependency is missing **or** has drifted. This also covers the up-front `prepareEnvironment`, so a drifted tree is repaired before the first role turn.
 - **Classify drift as an environment failure.** The verify-time repair treats a failing verification as an environment failure when drift exists in a root it verifies. It installs once and verifies again, through the same single re-run path as today.
-- **Report drift.** Environment progress lines and `environmentRepair` name the drifted packages, for example `@busuu/experiments 5.23.0 does not satisfy ^5.24.0`.
+- **Report drift.** Environment progress lines and `environmentRepair` name the drifted packages, for example `@acme/experiments 5.23.0 does not satisfy ^5.24.0`.
 - **Guardrail.** The behaviour stays under the existing `environment-repair` guardrail. No new guardrail is added.
 
 ## Capabilities
