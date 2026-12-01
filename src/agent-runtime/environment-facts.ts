@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
+import { parseIosSimulators, pickIosSimulator, type IosSimulator } from '../pipeline/pipeline-state.js'
 
 /**
  * Host-measured environment facts every role receives with the repository
@@ -17,6 +18,8 @@ export interface EnvironmentFacts {
   interpreters: Array<{ command: string; version: string | null }>
   virtualEnv: string | null
   docker: { files: string[]; reachable: boolean; server?: string; detail?: string } | null
+  /** Installed iOS simulators, for an Apple project on macOS (null otherwise). */
+  iosSimulators?: IosSimulator[] | null
 }
 
 export type ProbeRunner = (command: string, args: string[], timeoutMs: number) => { status: number | null; stdout: string; stderr: string }
@@ -83,6 +86,15 @@ export function toolchainTargets(root: string): ToolchainTarget[] {
 
 const versionOf = (text: string): string | null => /(\d+\.\d+(?:\.\d+)?)/.exec(text)?.[1] ?? null
 
+/** An Xcode project, workspace or XcodeGen spec at the root or one directory down. */
+function appleProject(root: string): boolean {
+  const marks = (dir: string): boolean => {
+    try { return readdirSync(dir).some(name => /\.(xcodeproj|xcworkspace)$/.test(name) || name === 'project.yml' || name === 'project.yaml') } catch { return false }
+  }
+  if (marks(root)) return true
+  try { return readdirSync(root, { withFileTypes: true }).some(entry => entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== 'node_modules' && marks(path.join(root, entry.name))) } catch { return false }
+}
+
 /** Measures the host for one checkout; cached briefly so every role turn does not re-probe. */
 export function environmentFacts(root: string, now = Date.now()): EnvironmentFacts {
   const cached = cache.get(root)
@@ -109,7 +121,10 @@ export function environmentFacts(root: string, now = Date.now()): EnvironmentFac
       ? { files: [...compose, ...dockerfiles], reachable: true, server }
       : { files: [...compose, ...dockerfiles], reachable: false, detail: (result.stderr || result.stdout || (result.status === null ? 'docker CLI not found' : 'no server version')).trim().split('\n')[0]!.slice(0, 200) }
   }
-  const facts = { targets, interpreters, virtualEnv, docker }
+  const iosSimulators = process.platform === 'darwin' && appleProject(root)
+    ? (() => { const result = probe('xcrun', ['simctl', 'list', 'devices', 'available', '-j'], 15_000); return result.status === 0 ? parseIosSimulators(result.stdout) : [] })()
+    : null
+  const facts = { targets, interpreters, virtualEnv, docker, iosSimulators }
   cache.set(root, { at: now, facts })
   return facts
 }
@@ -141,6 +156,12 @@ export function renderEnvironmentFacts(facts: EnvironmentFacts): string[] {
     lines.push(facts.docker.reachable
       ? `Docker: reachable from the host (server ${facts.docker.server}); container files: ${facts.docker.files.join(', ')}. Host verification commands can build and run containers. A read-only or sandboxed role may be denied the Docker socket; that is a sandbox limit, not a host blocker.`
       : `Docker: not reachable from the host (${facts.docker.detail}); container files: ${facts.docker.files.join(', ')}. Container checks fail until the person starts Docker.`)
+  }
+  if (facts.iosSimulators) {
+    const chosen = pickIosSimulator(facts.iosSimulators)
+    lines.push(facts.iosSimulators.length && chosen
+      ? `iOS Simulators installed: ${facts.iosSimulators.slice(0, 12).map(device => `${device.name} (${device.runtime}${device.booted ? ', booted' : ''})`).join(', ')}. An xcodebuild -destination must name one of these (default: 'platform=iOS Simulator,name=${chosen.name}'); never a model from memory such as an older iPhone that is not listed.`
+      : 'iOS Simulators: none installed (xcrun simctl lists no available iOS device); simulator checks cannot run until the person installs an iOS runtime in Xcode.')
   }
   return lines.length ? ['Environment facts (measured by the host for this checkout; trust them over older notes, plans or earlier steps):', ...lines.map(line => '- ' + line)] : []
 }

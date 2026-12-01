@@ -1031,6 +1031,76 @@ export function activateProjectVirtualEnv(env: NodeJS.ProcessEnv, cwd: string, p
   return { ...env, VIRTUAL_ENV: venv, [key]: current ? `${bin}${delimiter}${current}` : bin }
 }
 
+export interface IosSimulator { name: string; udid: string; runtime: string; booted: boolean }
+
+/** `xcrun simctl list devices available -j` as iOS simulators, newest runtime first (Apple's own order within a runtime). */
+export function parseIosSimulators(json: string): IosSimulator[] {
+  let parsed: unknown
+  try { parsed = JSON.parse(json) } catch { return [] }
+  const devices = parsed && typeof parsed === 'object' ? (parsed as { devices?: unknown }).devices : undefined
+  if (!devices || typeof devices !== 'object') return []
+  const runtimeVersion = (key: string): number[] => (/iOS-(\d+(?:-\d+)*)$/.exec(key)?.[1] ?? '').split('-').filter(Boolean).map(Number)
+  const newer = (a: number[], b: number[]): number => { for (let i = 0; i < Math.max(a.length, b.length); i++) { const d = (b[i] ?? 0) - (a[i] ?? 0); if (d) return d } return 0 }
+  return Object.entries(devices as Record<string, unknown>)
+    .filter(([key]) => /SimRuntime\.iOS-/.test(key))
+    .sort(([a], [b]) => newer(runtimeVersion(a), runtimeVersion(b)))
+    .flatMap(([key, list]) => (Array.isArray(list) ? list : []).flatMap((raw): IosSimulator[] => {
+      const device = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {}
+      if (typeof device.name !== 'string' || typeof device.udid !== 'string' || device.isAvailable === false) return []
+      return [{ name: device.name, udid: device.udid, runtime: `iOS ${runtimeVersion(key).join('.')}`, booted: device.state === 'Booted' }]
+    }))
+}
+
+/** The simulator to use when none is named or the named one is missing: a booted one of the same kind, else the newest runtime's first. */
+export function pickIosSimulator(simulators: readonly IosSimulator[], kind: 'iPhone' | 'iPad' = 'iPhone'): IosSimulator | undefined {
+  const ofKind = simulators.filter(device => device.name.startsWith(kind))
+  const pool = ofKind.length ? ofKind : simulators
+  return pool.find(device => device.booted) ?? pool[0]
+}
+
+let iosSimulatorCache: { at: number; list: IosSimulator[] } | undefined
+function installedIosSimulators(): IosSimulator[] {
+  if (iosSimulatorCache && Date.now() - iosSimulatorCache.at < 60_000) return iosSimulatorCache.list
+  const result = spawnSync('xcrun', ['simctl', 'list', 'devices', 'available', '-j'], { encoding: 'utf8', timeout: 15_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+  const list = result.status === 0 ? parseIosSimulators(result.stdout ?? '') : []
+  iosSimulatorCache = { at: Date.now(), list }
+  return list
+}
+
+/**
+ * An `xcodebuild -destination 'platform=iOS Simulator,name=…'` naming a simulator
+ * this Mac does not have (plans name models from memory: "iPhone 16" on a Mac
+ * with only the iPhone 17 family) fails before building, exit 70, on every
+ * attempt, and no code correction can fix it. The host points it at an
+ * installed simulator instead (the booted one, else the newest runtime's) and
+ * says so; a destination that resolves is left alone. Also inside `sh -c`.
+ */
+export function iosSimulatorDestinationFallback(command: string, args: readonly string[], simulators: readonly IosSimulator[] | (() => readonly IosSimulator[]) = installedIosSimulators): { args: string[]; note: string } | null {
+  const pattern = /platform=iOS Simulator((?:,[^'"\n,]+)+)/g
+  if (![command, ...args].some(part => /xcodebuild/.test(part)) || !args.some(arg => pattern.test(arg))) return null
+  pattern.lastIndex = 0
+  let available: readonly IosSimulator[] | undefined
+  const replaced: string[] = []
+  const next = args.map(arg => arg.replace(pattern, (whole, rest: string) => {
+    const pairs = rest.slice(1).split(',').map(pair => { const at = pair.indexOf('='); return at < 0 ? [pair.trim(), ''] : [pair.slice(0, at).trim(), pair.slice(at + 1).trim()] })
+    const name = pairs.find(([key]) => key === 'name')?.[1]
+    const id = pairs.find(([key]) => key === 'id')?.[1]
+    const os = pairs.find(([key]) => key === 'OS')?.[1]
+    if (!name && !id) return whole
+    available ??= typeof simulators === 'function' ? simulators() : simulators
+    if (!available.length) return whole
+    const matches = available.filter(device => (id ? device.udid === id : device.name === name) && (!os || os === 'latest' || device.runtime === `iOS ${os}` || device.runtime.startsWith(`iOS ${os}.`)))
+    if (matches.length) return whole
+    const chosen = pickIosSimulator(available, /^iPad/.test(name ?? '') ? 'iPad' : 'iPhone')
+    if (!chosen) return whole
+    replaced.push(`${name ?? id}${os ? ` (iOS ${os})` : ''} → ${chosen.name} (${chosen.runtime}${chosen.booted ? ', booted' : ''})`)
+    const kept = pairs.filter(([key]) => !['name', 'id', 'OS'].includes(key)).map(([key, value]) => `,${key}=${value}`).join('')
+    return `platform=iOS Simulator${kept},name=${chosen.name}`
+  }))
+  if (!replaced.length) return null
+  return { args: next, note: `[specrails] the iOS Simulator this check names is not installed on this Mac; running it on ${replaced.join('; ')}. Name an installed simulator (xcrun simctl list devices available) in the project's verification to silence this.` }
+}
+
 /**
  * Arguments that make a package script which starts a test watcher (`jest --watchAll`,
  * `jest --watch`, `vitest --watch`) run once, as verification needs. Only the
@@ -1157,13 +1227,16 @@ async function executeCheck(command: VerificationCommand & { cwd: string }, log:
     if (signal?.aborted) { abort(); return }
     if (appliedTimeoutMs <= 0) { outcome = 'timed-out'; stop('Workflow verification deadline exhausted'); return }
     try {
-      const once = runOnceArguments(command.command, command.args, command.cwd)
+      const simulator = process.platform === 'darwin' ? iosSimulatorDestinationFallback(command.command, command.args) : null
+      if (simulator) { output += simulator.note + '\n'; try { log(simulator.note + '\n') } catch { /* observer */ } }
+      const commandArgs = simulator?.args ?? command.args
+      const once = runOnceArguments(command.command, commandArgs, command.cwd)
       if (once.length) { try { log(`[specrails] the test script starts a watcher; running it once with ${once.filter(arg => arg !== '--').join(' ')}\n`) } catch { /* observer */ } }
       const manager = packageManagerFallback(command.command, command.cwd, env)
       if (manager) { try { log(`[specrails] ${command.command} is not installed; running it through npx as ${manager.join(' ')}\n`) } catch { /* observer */ } }
       const invocation = manager
-        ? verificationInvocation('npx', [...manager, ...command.args, ...once], command.cwd, process.platform, env)
-        : verificationInvocation(command.command, [...command.args, ...once], command.cwd, process.platform, env)
+        ? verificationInvocation('npx', [...manager, ...commandArgs, ...once], command.cwd, process.platform, env)
+        : verificationInvocation(command.command, [...commandArgs, ...once], command.cwd, process.platform, env)
       child = spawn(invocation.command, invocation.args, { windowsVerbatimArguments: invocation.windowsVerbatimArguments, cwd: command.cwd, env, shell: false, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     } catch (error) { terminate(`Verification command could not start: ${String(error)}`); finish(-1); return }
     for (const stream of ['stdout', 'stderr'] as const) {
