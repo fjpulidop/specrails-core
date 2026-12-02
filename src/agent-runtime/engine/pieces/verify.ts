@@ -10,7 +10,7 @@ import type { HostBlocker, JsonObject, Piece, PieceExecutionContext, PieceResult
 import type { PieceDependencies, PieceDependencyProvider } from './ports.js'
 import { boundedText, json, paramsSchema, positiveInteger } from './shared.js'
 import { askMachineInstalls } from './machine-install.js'
-import { describeDrift } from '../../compact/environment.js'
+import { describeDrift, detectCheckCommand } from '../../compact/environment.js'
 import { guardrailEnabled } from '../../guardrails.js'
 import { NONDETERMINISTIC_OUTPUT_CODE, adoptedOutputNote, checkoutRelative, environmentFailure, nondeterministicOutputBlocker, preconditionBlock, repairEnvironment, selfMutationOnly } from '../../verification-repair.js'
 
@@ -132,7 +132,23 @@ export function resolveVerificationPlan(deps: PieceDependencies, context: PieceE
     }
     commands.push(...admitVerificationProposals(deps.context, commands, proposals as VerificationCommand[], raw => withScopeDefault(deps.context, raw)))
   }
+  // A repository nothing covers (no configured check, no proposal) leaves the whole
+  // verification scoped, and a scoped receipt never certifies the candidate: the run
+  // ended "unverified" after every check passed. Its own standard check (the test
+  // script of its package.json, pytest, go test, cargo test) covers it instead.
+  if (params.unverified !== true) {
+    for (const repository of deps.context.repositories) {
+      if (commands.some(command => command.repositoryId === repository.id)) continue
+      const detected = detectCheckCommand(repository.path)
+      if (detected) commands.push(withScopeDefault(deps.context, { repositoryId: repository.id, command: detected.command, args: detected.args }))
+    }
+  }
   return commands
+}
+
+/** Repositories no verification command covers (their changes could never be certified). */
+export function uncoveredRepositories(deps: Pick<PieceDependencies, 'context'>, commands: readonly VerificationCommand[]): Array<{ id: string; name: string }> {
+  return deps.context.repositories.filter(repository => !commands.some(command => command.repositoryId === repository.id)).map(repository => ({ id: repository.id, name: repository.name }))
 }
 
 /** A setup command that exited non-zero: the host declared it, so only the host can fix or remove it. */
@@ -172,6 +188,17 @@ export function verifyPiece(bindings: PieceDependencyProvider): Piece {
           output: { valid: false, candidateHash: deps.executionSnapshot(context).candidate?.hash ?? null, reason: 'No verification command to run', summary: 'No verification command is configured or proposed.', blocker: json(blocker) }, verified: null }
         return nothingToRun
       }
+      // A repository with no check at all: the run could never be certified, whatever passes.
+      // Say which, before any spend, instead of ending "unverified" after the checks.
+      const uncovered = commands.length && params.unverified !== true ? uncoveredRepositories(deps, commands) : []
+      if (uncovered.length && params.hostBlockers === true) {
+        const names = uncovered.map(repository => repository.name).join(', ')
+        const blocker: HostBlocker = { kind: 'setup', reason: `${names} ${uncovered.length === 1 ? 'has' : 'have'} no check the run can execute (no verification command and no test script), so the change there can never be verified`,
+          command: '', args: [], cwd: '.', requiredAction: `Add a check for ${names} (a "test" script in its package.json, or a verification command for that repository in the project settings), then continue the run.` }
+        return { outcome: 'blocked', status: 'blocked', error: { code: 'verification_host_precondition', message: `${blocker.reason}. ${blocker.requiredAction}` },
+          output: { valid: false, candidateHash: deps.executionSnapshot(context).candidate?.hash ?? null, reason: 'A repository has no verification command', summary: `No check covers ${names}.`, uncoveredRepositories: uncovered.map(repository => repository.id), blocker: json(blocker) }, verified: null }
+      }
+      if (uncovered.length) context.progress({ type: 'verification-output', payload: { text: `[verification] ${uncovered.map(repository => repository.name).join(', ')}: no check covers this repository, so the run cannot be verified as a whole.` } })
       const coversAll = deps.context.repositories.every(repository => commands.some(command => command.repositoryId === repository.id))
       const request = { kind: coversAll || params.unverified === true ? 'full' as const : 'scoped' as const, commands, ...(params.unverified === true ? { unverified: true } : {}) }
       validateVerificationRequest(deps.context, request)

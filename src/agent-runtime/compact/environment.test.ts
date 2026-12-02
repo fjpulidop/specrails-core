@@ -580,3 +580,37 @@ describe('python environment preparation', () => {
     rmSync(linked, { recursive: true, force: true })
   })
 })
+
+describe('install robustness', () => {
+  it('names a multi-repository worktree by its package, not ticket-<n>', async () => {
+    const { rootLabel } = await import('./environment.js')
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const path = await import('node:path')
+    const base = mkdtempSync(path.join(tmpdir(), 'label-'))
+    try {
+      const root = path.join(base, 'repo-id', 'flow', 'ticket-3')
+      mkdirSync(root, { recursive: true })
+      expect(rootLabel(root)).toBe('ticket-3')
+      writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'admin-web' }))
+      expect(rootLabel(root)).toBe('admin-web')
+      expect(rootLabel(path.join(base, 'my-app'))).toBe('my-app')
+    } finally { rmSync(base, { recursive: true, force: true }) }
+  })
+
+  it('retries a yarn install refused only by the engines range with --ignore-engines', async () => {
+    const { installEnvironment } = await import('./environment.js')
+    const calls: string[][] = []
+    const spawn = (async (command: string, args: readonly string[]) => {
+      calls.push([command, ...args])
+      return args.includes('--ignore-engines')
+        ? { status: 0, signal: null, stdout: 'done', stderr: '' }
+        : { status: 1, signal: null, stdout: '', stderr: 'error admin-web@2.13.4: The engine "node" is incompatible with this module. Expected version "^22". Got "26.13.1"\nerror Found incompatible module.' }
+    }) as never
+    const events: string[] = []
+    const outcomes = await installEnvironment(['/tmp/ws/ticket-1'], { spawn, plan: (root) => [{ ecosystem: 'node', root, command: 'yarn', args: ['install'] }], onEvent: (event) => { if (event.text) events.push(event.text) } })
+    expect(calls).toEqual([['yarn', 'install'], ['yarn', 'install', '--ignore-engines']])
+    expect(outcomes[0]!.ok).toBe(true)
+    expect(events.join('\n')).toContain('declares Node ^22 but this machine runs 26.13.1')
+  })
+})
