@@ -88,6 +88,12 @@ interface RegistryFile {
   updatedAt?: string
   /** Map: canonical-repo-key -> ProjectEntry. */
   projects: Record<string, ProjectEntry>
+  /**
+   * Desktop projects that share a repo with its owner entry, keyed by slug: each
+   * has its own workspace. Desktop owns this map; Core only reads it (an explicit
+   * `SPECRAILS_PROJECT_SLUG` selects one) and carries it over verbatim on rewrite.
+   */
+  sharedProjects?: Record<string, unknown>
 }
 
 /** The flattened result both tools consume. */
@@ -123,6 +129,8 @@ interface ResolveOptions {
   providers?: string[]
   coreVersion?: string
   desktopProjectId?: string
+  /** The Desktop project when several share the repo (default: \`SPECRAILS_PROJECT_SLUG\`). */
+  projectSlug?: string
   /** Override timestamp (tests). */
   now?: string
 }
@@ -498,6 +506,7 @@ export function readRegistryOrEmpty(home?: string): RegistryFile {
       schemaVersion: REGISTRY_SCHEMA_VERSION,
       projects,
     }
+    if (isRecord(parsed.sharedProjects)) result.sharedProjects = parsed.sharedProjects
     if (typeof parsed.generator === 'string') result.generator = parsed.generator
     if (typeof parsed.updatedAt === 'string') result.updatedAt = parsed.updatedAt
     return result
@@ -672,6 +681,10 @@ export function resolveArtifacts(repoPathInput: string, opts: ResolveOptions = {
 
   // Fast path: lock-free read for a pure lookup.
   const reg = readRegistryOrEmpty(home)
+  // A Desktop project that shares this repo with another installs into its own workspace.
+  const projectSlug = opts.projectSlug ?? process.env.SPECRAILS_PROJECT_SLUG
+  const shared = projectSlug ? reg.sharedProjects?.[projectSlug] : undefined
+  if (shared !== undefined && isValidProjectEntry(key, shared, home) && shared.slug === projectSlug) return entryToResolution(key, shared)
   const existing = reg.projects[key]
   if (existing) {
     const needsProviderMerge =
