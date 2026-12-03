@@ -1,5 +1,17 @@
 # Changelog
 
+## [6.13.0](https://github.com/fjpulidop/specrails-core/compare/v6.12.3...v6.13.0) (2026-12-03)
+
+
+### Features
+
+* **codex:** report plan updates as update_plan tool calls ([#492](https://github.com/fjpulidop/specrails-core/issues/492)) ([e3e45f1](https://github.com/fjpulidop/specrails-core/commit/e3e45f1b21981c685dc5becc40132f6f85bcce0a))
+
+
+### Bug Fixes
+
+* **pipeline:** report a stopped command's reason deterministically ([0d4eb7e](https://github.com/fjpulidop/specrails-core/commit/0d4eb7e824efad5ff4384e93da7416771f0ee21c))
+
 ## [6.12.3](https://github.com/fjpulidop/specrails-core/compare/v6.12.2...v6.12.3) (2026-11-29)
 
 
