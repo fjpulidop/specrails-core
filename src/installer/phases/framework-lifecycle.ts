@@ -95,8 +95,10 @@ export function resolveRequiredFrameworkProviders(
   const required = new Set<Provider>(input.requested ?? [])
 
   const registry = readRegistryOrEmpty(input.registryHome)
-  for (const entry of Object.values(registry.projects)) {
-    for (const provider of entry.providers ?? []) {
+  // Projects that share a repo with its owner entry count too (their own workspaces link the framework).
+  const shared = Object.values(registry.sharedProjects ?? {}).filter((entry): entry is { providers?: unknown; primaryProvider?: unknown } => typeof entry === 'object' && entry !== null)
+  for (const entry of [...Object.values(registry.projects), ...shared]) {
+    for (const provider of Array.isArray(entry.providers) ? entry.providers : []) {
       if (isProvider(provider)) required.add(provider)
     }
     if (isProvider(entry.primaryProvider)) required.add(entry.primaryProvider)

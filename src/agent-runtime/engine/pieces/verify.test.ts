@@ -483,3 +483,25 @@ describe("verify machineInstalls: 'ask' (capability machineInstalls)", () => {
     expect(result).toMatchObject({ outcome: 'blocked', output: { blocker: { kind: 'toolchain', install: 'rustup target add wasm32-unknown-unknown' } } })
   })
 })
+
+describe('verification covers every repository', () => {
+  const repoWith = (files: Record<string, string>) => {
+    const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'verify-cover-'))); roots.push(root)
+    for (const [name, text] of Object.entries(files)) writeFileSync(path.join(root, name), text)
+    return root
+  }
+
+  it('gives a repository nothing covers its own test script, and names one that has none', async () => {
+    const { resolveVerificationPlan, uncoveredRepositories } = await import('./verify.js')
+    const api = repoWith({ 'package.json': JSON.stringify({ scripts: { test: 'jest' } }) })
+    const web = repoWith({ 'package.json': JSON.stringify({ scripts: { test: 'karma start' } }), 'yarn.lock': '' })
+    const docs = repoWith({ 'README.md': '# docs' })
+    const context = { repositories: [{ id: 'api', name: 'api', path: api }, { id: 'web', name: 'web', path: web }, { id: 'docs', name: 'docs', path: docs }] }
+    const deps = { context, config: { verification: [{ repositoryId: 'api', command: 'npm', args: ['test'], cwd: api }] } } as unknown as PieceDependencies
+    const commands = resolveVerificationPlan(deps, { state: { $outputs: {} } } as unknown as PieceExecutionContext, { commands: 'configured' })
+    expect(commands.map(command => [command.repositoryId, command.command, command.args.join(' ')])).toEqual([['api', 'npm', 'test'], ['web', 'yarn', 'test']])
+    expect(uncoveredRepositories(deps, commands)).toEqual([{ id: 'docs', name: 'docs' }])
+    // An explicitly unverified plan stays as it is.
+    expect(resolveVerificationPlan(deps, { state: { $outputs: {} } } as unknown as PieceExecutionContext, { commands: 'configured', unverified: true })).toHaveLength(1)
+  })
+})

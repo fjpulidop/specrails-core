@@ -395,6 +395,31 @@ function relaxManifestPin(root: string, name: string, version: string): boolean 
   return changed
 }
 
+const ENGINE_MISMATCH = /The engine "node" is incompatible with this module\. Expected version "([^"]+)"\. Got "([^"]+)"/
+
+/** A yarn install (direct, or yarn run through npx at its pinned version). */
+function isYarnInstall(plan: EnvironmentInstall): boolean {
+  return (plan.command === 'yarn' || (plan.command === 'npx' && plan.args.some(arg => /^yarn(@|$)/.test(arg)))) && plan.args.includes('install') && !plan.args.includes('--ignore-engines')
+}
+
+/**
+ * How an install names its repository in the log. Every worktree of a multi-repository
+ * run is called `ticket-<n>`, so its package (or module) name says which repository it is.
+ */
+export function rootLabel(root: string): string {
+  const base = path.basename(root)
+  if (!/^ticket-\d+$/.test(base)) return base
+  try {
+    const name = (JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')) as { name?: unknown }).name
+    if (typeof name === 'string' && name.trim()) return name.trim()
+  } catch { /* no package.json */ }
+  try {
+    const module = /^module\s+(\S+)/m.exec(readFileSync(path.join(root, 'go.mod'), 'utf8'))?.[1]
+    if (module) return module.split('/').pop()!
+  } catch { /* no go.mod */ }
+  return base
+}
+
 /** Runs each planned install once, bounded; never throws. */
 export interface InstallIo { spawn?: HostSpawn; timeoutMs?: number; failureOutput?: string; lockfileRepair?: boolean; onEvent?: (event: { kind: 'tool-start' | 'tool-end' | 'text'; tool?: string; detail?: string; text?: string }) => void
   /** The installs for one root; the failure-driven plan by default. */
@@ -404,7 +429,7 @@ export async function installEnvironment(roots: readonly string[], io: InstallIo
   const outcomes: InstallOutcome[] = []
   for (const root of roots) {
     for (const plan of io.plan ? io.plan(root) : plannedInstalls(root, io.failureOutput ?? '')) {
-      io.onEvent?.({ kind: 'tool-start', tool: plan.command, detail: `${plan.args.join(' ')} (${path.basename(root)})` })
+      io.onEvent?.({ kind: 'tool-start', tool: plan.command, detail: `${plan.args.join(' ')} (${rootLabel(root)})` })
       const run = (): Promise<HostRun> => runHost(spawn, plan.command, plan.args, { cwd: root, encoding: 'utf8', timeout: plan.timeoutMs ?? io.timeoutMs ?? 5 * 60_000, windowsHide: true, env: projectCommandEnvironment(process.env) })
       let result = await run()
       // A model that writes package-lock.json by hand invents integrity hashes
@@ -425,6 +450,16 @@ export async function installEnvironment(roots: readonly string[], io: InstallIo
         io.onEvent?.({ kind: 'text', text: `Environment: ${unpublished[1]}@${unpublished[2]} is not published; relaxed the pin in package.json and retrying ${plan.command} ${plan.args.join(' ')}` })
         result = await run()
       }
+      // Yarn classic refuses a Node outside the package's `engines` range ("The engine
+      // "node" is incompatible with this module") before resolving anything. The range
+      // is advisory for an install whose verification runs on the host's Node anyway:
+      // install once more ignoring it, and say so.
+      if (result.status !== 0 && plan.ecosystem === 'node' && isYarnInstall(plan) && ENGINE_MISMATCH.test(`${result.stdout ?? ''}\n${result.stderr ?? ''}`)) {
+        const engine = ENGINE_MISMATCH.exec(`${result.stdout ?? ''}\n${result.stderr ?? ''}`)
+        io.onEvent?.({ kind: 'text', text: `Environment: ${rootLabel(root)} declares Node ${engine?.[1] ?? 'another version'} but this machine runs ${engine?.[2] ?? process.version}; installing once more with --ignore-engines` })
+        const relaxed = [...plan.args, '--ignore-engines']
+        result = await runHost(spawn, plan.command, relaxed, { cwd: root, encoding: 'utf8', timeout: plan.timeoutMs ?? io.timeoutMs ?? 5 * 60_000, windowsHide: true, env: projectCommandEnvironment(process.env) })
+      }
       // Playwright's downloader tries IPv6 first; on a host whose DNS returns
       // an AAAA record without an IPv6 route, Node's family auto-selection
       // times the request out before IPv4 is tried. Retry once preferring IPv4.
@@ -437,12 +472,12 @@ export async function installEnvironment(roots: readonly string[], io: InstallIo
       }
       io.onEvent?.({ kind: 'tool-end', tool: plan.command })
       const ok = result.status === 0
-      const detail = ok ? `installed ${plan.installs ?? `${plan.ecosystem} dependencies`} in ${path.basename(root)}${plan.drift?.length ? ` (${describeDrift(plan.drift)})` : ''}` : `${plan.command} ${plan.args.join(' ')} failed in ${path.basename(root)}: ${String(result.stderr || result.error?.message || `exit ${result.status}`).trim().slice(0, 400)}`
+      const detail = ok ? `installed ${plan.installs ?? `${plan.ecosystem} dependencies`} in ${rootLabel(root)}${plan.drift?.length ? ` (${describeDrift(plan.drift)})` : ''}` : `${plan.command} ${plan.args.join(' ')} failed in ${rootLabel(root)}: ${String(result.stderr || result.error?.message || `exit ${result.status}`).trim().slice(0, 400)}`
       io.onEvent?.({ kind: 'text', text: `Environment: ${detail}` })
       // An install that leaves the drift in place means the lockfile itself
       // resolves the old version: a code change, never a second install.
       const persisting = ok && plan.drift?.length ? driftedNodeDependencies(root).filter(item => plan.drift!.some(before => before.name === item.name)) : []
-      if (persisting.length) io.onEvent?.({ kind: 'text', text: `Environment: ${describeDrift(persisting)} after installing in ${path.basename(root)}; the lockfile still resolves the drifted version, so update the lockfile or the declared range.` })
+      if (persisting.length) io.onEvent?.({ kind: 'text', text: `Environment: ${describeDrift(persisting)} after installing in ${rootLabel(root)}; the lockfile still resolves the drifted version, so update the lockfile or the declared range.` })
       const precondition = ok ? undefined : hostPreconditionFailure(`${result.stdout ?? ''}\n${result.stderr ?? ''}`)
       outcomes.push({ ...plan, ok, detail, ...(precondition ? { precondition } : {}), ...(persisting.length ? { driftPersists: persisting } : {}) })
     }

@@ -563,3 +563,32 @@ describe('resolveArtifacts', () => {
     expect(existsSync(registryPath(home))).toBe(false)
   })
 })
+
+describe('projects that share a repository', () => {
+  it('resolves the owner by default and a shared project by its slug, and keeps the shared map on rewrite', () => {
+    const repo = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'shared-repo-')))
+    const key = normalizeKey(canonicalizeRepoPath(repo))
+    const owner = validEntry(repo, 'ios-app', { desktopProjectId: 'p1' })
+    const shared = validEntry(repo, 'premium-markers', { desktopProjectId: 'p2' })
+    writeFileSync(registryPath(home), JSON.stringify({ schemaVersion: REGISTRY_SCHEMA_VERSION, projects: { [key]: owner }, sharedProjects: { 'premium-markers': shared } }), 'utf8')
+
+    expect(resolveArtifacts(repo, { home }).slug).toBe('ios-app')
+    expect(resolveArtifacts(repo, { home, projectSlug: 'premium-markers' }).workspaceDir).toBe(shared.workspaceDir)
+    // An unknown slug, or a shared entry for another repo, falls back to the owner.
+    expect(resolveArtifacts(repo, { home, projectSlug: 'nope' }).slug).toBe('ios-app')
+    const prior = process.env.SPECRAILS_PROJECT_SLUG
+    process.env.SPECRAILS_PROJECT_SLUG = 'premium-markers'
+    try { expect(resolveArtifacts(repo, { home }).slug).toBe('premium-markers') } finally {
+      if (prior === undefined) delete process.env.SPECRAILS_PROJECT_SLUG
+      else process.env.SPECRAILS_PROJECT_SLUG = prior
+    }
+
+    // A Core rewrite (a standalone allocation for another repo) carries the shared map over.
+    const other = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'other-repo-')))
+    resolveArtifacts(other, { home, allocate: true })
+    const written = JSON.parse(readFileSync(registryPath(home), 'utf8')) as { sharedProjects?: Record<string, ProjectEntry> }
+    expect(written.sharedProjects?.['premium-markers']?.workspaceDir).toBe(shared.workspaceDir)
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(other, { recursive: true, force: true })
+  })
+})

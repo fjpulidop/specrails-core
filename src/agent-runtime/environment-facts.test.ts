@@ -73,4 +73,15 @@ describe('environment facts', () => {
     expect(text).toContain('Environment facts (measured by the host')
     expect(text).toContain('Docker: reachable from the host')
   })
+
+  it('lists the installed iOS simulators for an Apple project on macOS, and the default destination', () => {
+    if (process.platform !== 'darwin') return
+    const simctl = JSON.stringify({ devices: { 'com.apple.CoreSimulator.SimRuntime.iOS-26-4': [{ name: 'iPhone 17 Pro', udid: 'A', state: 'Booted', isAvailable: true }, { name: 'iPhone 17', udid: 'B', state: 'Shutdown', isAvailable: true }] } })
+    setEnvironmentProbe(host({ xcrun: { status: 0, stdout: simctl } }))
+    const text = renderEnvironmentFacts(environmentFacts(repo({ 'project.yml': 'name: Calc\n' }))).join('\n')
+    expect(text).toContain('iOS Simulators installed: iPhone 17 Pro (iOS 26.4, booted), iPhone 17 (iOS 26.4)')
+    expect(text).toContain("default: 'platform=iOS Simulator,name=iPhone 17 Pro'")
+    setEnvironmentProbe(host({ xcrun: { status: 0, stdout: simctl } }))
+    expect(renderEnvironmentFacts(environmentFacts(repo({ 'package.json': '{}' }))).join('\n')).not.toContain('iOS Simulators')
+  })
 })
