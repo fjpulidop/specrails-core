@@ -1,0 +1,42 @@
+# Staging → main promotion (scripts/staging-promotion.mjs).
+# - Push to staging: open, or refresh, the "promote staging to main" pull request.
+# - Push to main (a promotion merge, a release): bring main back into staging.
+# A pull request opened with GITHUB_TOKEN starts no workflow by itself; CI runs
+# on the next push to staging.
+name: Staging promotion
+
+on:
+  push:
+    branches: [staging, main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: staging-promotion
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Identify the bot for merge commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Bring main back into staging
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/staging-promotion.mjs sync
+      - name: Open or refresh the promotion pull request
+        if: github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/staging-promotion.mjs pr
