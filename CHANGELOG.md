@@ -1,5 +1,17 @@
 # Changelog
 
+## [6.13.1](https://github.com/fjpulidop/specrails-core/compare/v6.13.0...v6.13.1) (2026-12-06)
+
+
+### Documentation
+
+* README says Core runs only inside Desktop, and covers what changed since 6.12 ([37e0f89](https://github.com/fjpulidop/specrails-core/commit/37e0f89972a270eaa6a6f2276274cc21999adaee))
+
+
+### Miscellaneous
+
+* promote staging to main ([bf46579](https://github.com/fjpulidop/specrails-core/commit/bf46579b9b8b613c6bfe13ae9c991229410a871e))
+
 ## [6.13.0](https://github.com/fjpulidop/specrails-core/compare/v6.12.3...v6.13.0) (2026-12-03)
 
 
