@@ -246,6 +246,23 @@ describe('group check', () => {
       expect(detectCheckCommand(dir)?.command).toBe('go')
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
+  it('runs the whole pytest suite: no stop-at-first-failure flag, so one round reports every failure', () => {
+    for (const marker of ['pytest.ini', 'pyproject.toml', 'setup.cfg']) {
+      const dir = mkdtempSync(path.join(tmpdir(), 'check-'))
+      try {
+        writeFileSync(path.join(dir, marker), '')
+        const detected = detectCheckCommand(dir)
+        expect(detected).toEqual({ command: process.platform === 'win32' ? 'python' : 'python3', args: ['-m', 'pytest', '-q'] })
+        expect(detected?.args.some(arg => arg === '-x' || arg === '--exitfirst' || arg.startsWith('--maxfail'))).toBe(false)
+      } finally { rmSync(dir, { recursive: true, force: true }) }
+    }
+    const dir = mkdtempSync(path.join(tmpdir(), 'check-'))
+    try {
+      mkdirSync(path.join(dir, 'tests'))
+      writeFileSync(path.join(dir, 'requirements.txt'), 'pytest\n')
+      expect(detectCheckCommand(dir)?.args).toEqual(['-m', 'pytest', '-q'])
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
   it('runs the check once, bounded, and reports a failure with the output tail', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'check-'))
     try {
@@ -256,6 +273,46 @@ describe('group check', () => {
       expect(outcome.output).toContain('AssertionError')
       expect(spawn).toHaveBeenCalledWith('npm', ['test', '--silent'], expect.objectContaining({ cwd: dir }))
       expect(await runGroupCheck([mkdtempSync(path.join(tmpdir(), 'empty-'))])).toEqual({ ran: false, ok: true, output: '' })
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+  it('runs the suite behind the verification boundary: no host installation variables, a scratch Specrails home', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'check-'))
+    const host = { SPECRAILS_REGISTRY_HOME: '/live/home/.specrails', SPECRAILS_PORT: '4200', SPECRAILS_HOST_CONTROL_TOKEN: 'secret', SPECRAILS_STATE_DIR: '/live/state', SPECRAILS_RUN_PORT: '4310', CLAUDECODE: '1', GROUP_CHECK_APP_INPUT: 'kept' }
+    const before = Object.fromEntries(Object.keys(host).map(key => [key, process.env[key]]))
+    Object.assign(process.env, host)
+    try {
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'node t.js' } }))
+      let seen: NodeJS.ProcessEnv = {}
+      let homeExisted = false
+      const spawn = vi.fn((_command: string, _args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
+        seen = options.env ?? {}
+        homeExisted = !!seen.SPECRAILS_REGISTRY_HOME && existsSync(seen.SPECRAILS_REGISTRY_HOME) && readdirSync(seen.SPECRAILS_REGISTRY_HOME).length === 0
+        return { status: 0, stdout: 'ok', stderr: '', pid: 1, output: [], signal: null } as never
+      })
+      expect(await runGroupCheck([dir], { spawn: spawn as never })).toMatchObject({ ran: true, ok: true })
+      expect(seen.SPECRAILS_REGISTRY_HOME).not.toBe(host.SPECRAILS_REGISTRY_HOME)
+      expect(homeExisted).toBe(true)
+      // The scratch home lives for this one run.
+      expect(existsSync(seen.SPECRAILS_REGISTRY_HOME!)).toBe(false)
+      for (const withheld of ['SPECRAILS_PORT', 'SPECRAILS_HOST_CONTROL_TOKEN', 'SPECRAILS_STATE_DIR', 'CLAUDECODE']) expect(seen).not.toHaveProperty(withheld)
+      expect(seen).toMatchObject({ SPECRAILS_RUN_PORT: '4310', SPECRAILS_HEADLESS: '1', GROUP_CHECK_APP_INPUT: 'kept', CI: '1', FORCE_COLOR: '0' })
+      expect(seen.PATH).toBeTruthy()
+    } finally {
+      for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value }
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+  it('stops pytest at the first failure in the group check only, so a suite killed at the limit still shows a traceback', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'check-'))
+    try {
+      writeFileSync(path.join(dir, 'pytest.ini'), '')
+      const python = process.platform === 'win32' ? 'python' : 'python3'
+      const spawn = vi.fn(() => ({ status: 1, stdout: 'F\n___ test_first ___\nAssertionError', stderr: '', pid: 1, output: [], signal: null }) as never)
+      const outcome = await runGroupCheck([dir], { spawn: spawn as never })
+      expect(spawn).toHaveBeenCalledWith(python, ['-m', 'pytest', '-q', '-x'], expect.objectContaining({ cwd: dir }))
+      expect(outcome).toMatchObject({ ran: true, ok: false, command: `${python} -m pytest -q -x` })
+      // The plan the verify node runs is the complete suite.
+      expect(detectCheckCommand(dir)?.args).toEqual(['-m', 'pytest', '-q'])
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 })

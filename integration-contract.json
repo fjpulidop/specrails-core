@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "5.18",
+  "schemaVersion": "5.20",
   "providers": {
     "claude": {
       "cli": {
@@ -391,7 +391,7 @@
       "version": 1,
       "capability": "routeOverrides",
       "cli": "specrails-core runtime resume --context <json> --route-overrides <file> [--recover <attemptId>]; engine 2 runs only; not combinable with --answer, --approve, --reject, --option, --host-result, --invalidate or --interrupt-id",
-      "request": "{schemaVersion: 1, requestId (^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$), reason? (lowercase token, e.g. provider-limit), fromProvider?, routes: {<roleId | fixer>: {provider, model?, effort?}} (at least one), providers?: [{id, kind: cli, cli}] (at most 8; CLI connections the frozen configuration lacks)}; at most 64 KiB",
+      "request": "{schemaVersion: 1, requestId (^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$), reason? (lowercase token, e.g. provider-limit), fromProvider?, routes: {<roleId | fixer>: {provider, model?, effort?, effortMode? (preference | required; needs effort; capability effortPreference)}} (at least one), providers?: [{id, kind: cli, cli}] (at most 8; CLI connections the frozen configuration lacks)}; at most 64 KiB",
       "semantics": "The roles named move to the new provider/model/effort for the rest of the run: the refused step and every later step of those roles. A moved selection keeps only the role's maxTurns (escalation and thinking belong to the old engine). The frozen request (agent-runtime-request.json, ledger request_json) is never rewritten: the accepted request is a durable routes_overridden ledger event (also streamed as a workflow-event) and every later admission applies the recorded overrides in order on top of the frozen configuration, then validates the result like a new run (configured provider, confirmed effort). A role session never carries across: its session identity includes the selection, so the moved role's next turn starts fresh with full context. Worktree, candidate and evidence are kept. Completed invocations keep the provider they ran on.",
       "idempotency": "the same requestId with the same body is applied once; a different body with that id is control_conflict",
       "errors": [
@@ -427,6 +427,16 @@
       ],
       "compatibility": "additive: hosts gate on capabilities.forkRouteOverrides === 1; without it a host can still resume the published fork with --route-overrides (routeOverrides: 1)",
       "documentation": "docs/agent-runtime.md#route-overrides"
+    },
+    "effortPreference": {
+      "version": 1,
+      "capability": "effortPreference",
+      "field": "effortMode: 'preference' | 'required' on a role assignment (agents.<role>, roles.<id>, fixer: it covers effort and escalation.effort and needs one of them), on a route override (routes.<role>.effortMode, needs effort) and on a prompt node's engine (params.engine.effortMode). Unset means required.",
+      "semantics": "required (the default, an explicit choice): a level the transport does not confirm refuses the run at admission, before any spend (runtime run, a fork or resume that moves the role with --route-overrides). After admission it no longer refuses anything: a resume does not judge it again, and an invocation whose probe cannot answer still sends the level the admission confirmed (effortOutcome unverified), or runs at the provider default when the transport now positively lacks it. preference (a host default): never refuses at admission, preflight or invocation; each invocation asks the transport once and either sends the level (confirmed) or runs at the provider default (provider-default).",
+      "evidence": "Each invocation that requested an effort settles with role, requestedEffort, appliedEffort (null = provider default), effortMode, effortOutcome (confirmed | unverified | provider-default) and effortReason (unsupported | unknown | not-listed) in its durable record and in its runtime-efficiency-event (kind role-context). An outcome other than confirmed is also said once in the run log as an agent-event text. The efficiency summary's role rows carry appliedEffort and effortOutcome of the role's latest settled call.",
+      "probing": "One decision per invocation, taken by the executor registry on capabilities memoised per process; admission probes only required efforts of a new run.",
+      "compatibility": "additive: an older Core rejects the unknown effortMode key, so a host sends it only when runtime capabilities advertise effortPreference; a host that never sends it keeps the required behaviour at admission, with one change for every host: the fixer engine's required effort (base and escalation tier) is confirmed at admission together with the developer it stands in for, where it used to be judged only when a correction round reached it, so a fixer effort the transport cannot confirm now refuses the launch. Each tier is confirmed as it is sent: effort against the role's model, escalation.effort alone against the escalation model",
+      "documentation": "docs/agent-runtime.md#effort-mode"
     },
     "machineInstalls": {
       "version": 1,
@@ -536,7 +546,7 @@
     "specificationFormat": "Architect specs are OpenSpec delta specs authored through the official fast-forward skill (ADDED/MODIFIED/REMOVED/RENAMED requirements); existing requirements are preserved through delta semantics and merged into main specs by OpenSpec archive. Complete replacement specs are not fabricated.",
     "compatibility": "Additive to integration schema 4 and execution context schema 1. Legacy workflows and profile v1 remain supported. Hosts must check RUNTIME_API_VERSION, not infer runtime support from Core major version.",
     "documentation": "docs/agent-runtime.md",
-    "instructionsVersion": "18",
+    "instructionsVersion": "19",
     "workflowVersion": "7",
     "engines": [
       1,

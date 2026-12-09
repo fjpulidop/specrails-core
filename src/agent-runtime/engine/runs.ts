@@ -108,7 +108,9 @@ export async function resumeRun(directory: string, options: ResumeDefinitionOpti
     const routeOverride = options.routeOverride && !routeOverrideRecorded(recorded, options.routeOverride) ? options.routeOverride : undefined
     const overrides = routeOverride ? [...recorded, routeOverride] : recorded
     const config = overrides.length ? applyRouteOverrides(request.config, overrides) : request.config
-    const admitted = await preflightDefinition({ ...request, config, definition: JSON.parse(String(row.definition_json)), registry: options.registry })
+    // The run was admitted when it started: only the roles a new override moves are a fresh effort choice.
+    const admitted = await preflightDefinition({ ...request, config, definition: JSON.parse(String(row.definition_json)), registry: options.registry,
+      admittedEfforts: { exceptRoles: routeOverride ? Object.keys(routeOverride.routes) : [] } })
     const result = await execute(database, admitted, { ...options, routeOverride }, true)
     return { ...projectRunStatus(observeLedger(database)), ...('error' in result ? { error: result.error } : {}) }
   } finally { database.close() }

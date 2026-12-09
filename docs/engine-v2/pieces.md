@@ -229,7 +229,7 @@ Do not edit this section by hand; regenerate it with `SPECRAILS_UPDATE_DOCS=1 np
 
 | Parameter | Required | Type |
 | --- | --- | --- |
-| `engine` | yes | object { `provider`: string (1–128 chars), `model`: string (1–256 chars), `effort`: string (1–64 chars), `thinking`: `"on"` / `"off"`, `maxTurns`: integer (≥ 1) } (required: `provider`) |
+| `engine` | yes | object { `provider`: string (1–128 chars), `model`: string (1–256 chars), `effort`: string (1–64 chars), `effortMode`: `"preference"` / `"required"`, `thinking`: `"on"` / `"off"`, `maxTurns`: integer (≥ 1) } (required: `provider`) |
 | `text` | no | string (1–32000 chars) |
 | `nativeCommand` | no | object { `id`: string matching `^[a-z][a-z0-9:_-]{0,63}$`, `args`: string (≤ 32000 chars) } (required: `id`) |
 | `access` | yes | `"read"` / `"write"` |
@@ -647,7 +647,15 @@ holds with a plain interpreter (`python3.11 scripts/check_startup.py`,
 when verification runs and stay inside the repository, and inline code (`-c`,
 `-m`, `-e`) is refused. A Python or shell project's real acceptance check (for
 example a real-container startup) then gets host receipts too. Other proposals
-and duplicates are ignored
+are ignored, and so is one whose `env` names a `SPECRAILS_*` variable that
+verification withholds from checked programs. A proposal that repeats a command
+already in the plan is dropped, so a suite never runs twice per verification:
+the same repository, resolved directory (however `cwd` is spelled: absent, `.`,
+relative, absolute or through a symlink), executable, arguments and `env`. A
+proposal that names no `env` also repeats a configured command that declares
+one. The configured command always wins and keeps its key, label, environment
+and timeout; among proposals the first one stays as written. A repeat never
+adds a run or changes a timeout
 (`verification-proposals.ts`, shared with the plan `role-turn` shows writers via
 `verificationProposalsFrom`). The normal scoped command validation,
 subprocess execution and full receipt requirements apply. This cannot accept an

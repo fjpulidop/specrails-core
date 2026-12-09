@@ -4,11 +4,12 @@ import { ROLE_INSTRUCTIONS_VERSION } from '../../prompts.js'
 import { contentDigest } from '../canonical-json.js'
 import { EngineError, type EngineAnswer, type JsonObject, type Piece, type PieceExecutionContext } from '../contracts.js'
 import type { PieceDependencies, PieceDependencyProvider } from './ports.js'
+import { effortInvocationFacts, effortSettlementNote, type EffortSettlement } from '../../capabilities.js'
 import { answerEntry, boundedText, captures, captureSchema, historyEntry, json, paramsSchema, invocationTimers, stringSchema, text } from './shared.js'
 
 const sessionFailures = new Set(['session_not_found', 'session_expired', 'session_unsupported'])
 interface PromptResponse extends AgentResult { verification?: 'pass' | 'fail'; blockedQuestion?: string }
-const engineSchema = paramsSchema({ provider: { type: 'string', minLength: 1, maxLength: 128 }, model: { type: 'string', minLength: 1, maxLength: 256 }, effort: { type: 'string', minLength: 1, maxLength: 64 }, thinking: { enum: ['on', 'off'] }, maxTurns: { type: 'integer', minimum: 1 } }, ['provider'])
+const engineSchema = paramsSchema({ provider: { type: 'string', minLength: 1, maxLength: 128 }, model: { type: 'string', minLength: 1, maxLength: 256 }, effort: { type: 'string', minLength: 1, maxLength: 64 }, effortMode: { enum: ['preference', 'required'] }, thinking: { enum: ['on', 'off'] }, maxTurns: { type: 'integer', minimum: 1 } }, ['provider'])
 const promptSchema: JsonObject = {
   ...paramsSchema({ engine: engineSchema, text: { ...stringSchema, minLength: 1 }, nativeCommand: paramsSchema({ id: { type: 'string', pattern: '^[a-z][a-z0-9:_-]{0,63}$' }, args: stringSchema }, ['id']),
     access: { enum: ['read', 'write'] }, sentinel: { enum: ['verification', 'blocked', 'none'] }, captureVars: captureSchema,
@@ -60,6 +61,8 @@ export function promptPiece(bindings: PieceDependencyProvider): Piece {
             ...(native ? { nativeCommand: { id: native.id, args: (native.args ?? '') + suffix } } : {}),
             cwd: deps.context.artifactRoot, allowedRoots: deps.context.repositories.map(repo => repo.path),
             model: engine.model, effort: engine.effort, thinking: engine.thinking, maxTurns: engine.maxTurns,
+            // A prompt runs after its run's admission: its effort never fails it from here on (settleEffort).
+            ...(engine.effort === undefined ? {} : { ...(engine.effortMode ? { effortMode: engine.effortMode } : {}), effortAdmitted: true }),
             timeoutMs: (params.timeoutMs as number | undefined) ?? deps.config.limits?.timeoutMs,
             idleTimeoutMs: (params.idleTimeoutMs as number | undefined) ?? deps.config.limits?.idleTimeoutMs,
             signal: context.signal, resumeSessionId: sessionId,
@@ -105,13 +108,21 @@ async function invokePrompt(deps: PieceDependencies, context: PieceExecutionCont
   const started = performance.now()
   let toolCalls = 0
   let result: AgentResult
+  // What the provider is really asked for (the registry's one decision per invocation), recorded with the call.
+  let effort: EffortSettlement | undefined
+  const settled = () => effort ? { role: 'prompt', ...effortInvocationFacts(effort) } : {}
   try {
     result = await deps.registry.execute(provider, { ...request, maxTokens: budget.maxTokens, maxCostUsd: budget.maxCostUsd,
+      ...(request.effort === undefined ? {} : { onEffortSettled: (settlement: EffortSettlement) => {
+        effort = settlement
+        const text = effortSettlementNote(settlement)
+        if (text) context.progress({ type: 'agent-event', payload: json({ role: 'prompt', event: { kind: 'text', text } }) })
+      } }),
       onEvent: event => { if (event.kind === 'tool-start') toolCalls += 1; context.progress({ type: 'agent-event', payload: json({ role: 'prompt', event }) }) } })
   } catch (error) {
     const usage = error instanceof AgentExecutionError ? error.usage : unknownUsage()
     step.reportUsage(usage)
-    await step.reportInvocation?.({ ...measurement, ...invocationIdentity, durationMs: Math.max(0, performance.now() - started), status: 'failed', toolCalls, usage })
+    await step.reportInvocation?.({ ...measurement, ...settled(), ...invocationIdentity, durationMs: Math.max(0, performance.now() - started), status: 'failed', toolCalls, usage })
     throw error
   }
   step.reportUsage(result.usage)
@@ -120,6 +131,6 @@ async function invokePrompt(deps: PieceDependencies, context: PieceExecutionCont
   const blockedQuestion = /^\s*LOOP_BLOCKED:\s*(.+)$/m.exec(result.text)?.[1]?.trim()
   const saved: PromptResponse = { text: boundedText(result.text), usage: result.usage, ...(result.sessionId ? { sessionId: result.sessionId } : {}),
     ...(verification ? { verification } : {}), ...(blockedQuestion ? { blockedQuestion: boundedText(blockedQuestion, 4000) } : {}) }
-  deps.settleResult(context, key, json(saved), { ...measurement, ...invocationIdentity, durationMs: Math.max(0, performance.now() - started), status: 'succeeded', toolCalls, usage: result.usage })
+  deps.settleResult(context, key, json(saved), { ...measurement, ...settled(), ...invocationIdentity, durationMs: Math.max(0, performance.now() - started), status: 'succeeded', toolCalls, usage: result.usage })
   return saved
 }

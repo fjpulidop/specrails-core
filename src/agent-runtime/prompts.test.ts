@@ -115,6 +115,22 @@ describe('editable role definitions', () => {
     // Without the stance the developer definition is untouched.
     expect(roleInstructions('developer', context, 'change', { feedback })).toContain('returning for a correction pass')
   })
+  it('developer and fixer treat blockers saved by an earlier session as claims to reproduce, never as blockers to reuse', () => {
+    // The durable-progress text used to say "Recheck a blocker only when its relevant condition changed",
+    // while a host recipe accepts a blocker only when it was reproduced in the turn that reports it.
+    for (const prompt of [roleInstructions('developer', context, 'change'), roleInstructions('developer', context, 'change', { stance: 'fixer', feedback: { verification: { valid: false, reason: 'npm test failed', unverifiedRepositories: [], commands: [] } } })]) {
+      const progress = prompt.split('## Durable implementation progress')[1]!.split('\n## ')[0]!
+      expect(progress).not.toMatch(/Recheck a blocker only|previously discovered test commands or environment blockers/)
+      expect(progress).toContain('previouslyReportedBlockers')
+      expect(progress).toContain('reproduce one in this turn')
+      expect(progress).toContain('A blocker you did not reproduce in this turn is not a blocker.')
+      expect(progress).toContain('List under blockers only what you reproduced in this turn')
+      // Completed work and discovered commands are still worth keeping.
+      expect(progress).toContain('Preserve completed work and previously discovered test commands.')
+      // The handoff arrives with the skill, loaded by the role or by the host: the text names neither.
+      expect(progress).not.toContain('load_skill')
+    }
+  })
   it('every factory definition carries the blast-radius discipline and stays a single extractable section', () => {
     const defaults = rolePromptDefaults()
     // The compact pipelines and Desktop extract the stance up to the next `## ` heading (the developer tail adds

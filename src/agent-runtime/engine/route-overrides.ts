@@ -10,7 +10,7 @@
  * across (its session identity includes the selection), so its next turn starts fresh.
  */
 import { readFileSync } from 'node:fs'
-import { BUILTIN_ROLES, ROLE_ID, isBuiltinRole, type RuntimeAgentConfig, type RuntimeConfig, type RuntimeProviderConfig } from '../executor-types.js'
+import { BUILTIN_ROLES, EFFORT_MODES, ROLE_ID, isBuiltinRole, type EffortMode, type RuntimeAgentConfig, type RuntimeConfig, type RuntimeProviderConfig } from '../executor-types.js'
 import type { RunDatabase } from './checkpoint/database.js'
 import { EngineError } from './contracts.js'
 
@@ -23,7 +23,9 @@ const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 const EFFORT = /^[a-z][a-z0-9_-]{0,31}$/
 const CLIS = ['claude', 'codex', 'gemini', 'kimi'] as const
 
-export interface RouteOverride { provider: string; model?: string; effort?: string }
+export interface RouteOverride { provider: string; model?: string; effort?: string
+  /** Capability `effortPreference`: how `effort` is treated when the new transport cannot confirm it. Unset ⇒ `required` (the override is refused). */
+  effortMode?: EffortMode }
 export interface RouteOverrideRequest {
   schemaVersion: 1
   /** Idempotency key: the same id with the same routes is accepted once; a different body is a conflict. */
@@ -58,11 +60,13 @@ export function parseRouteOverrideRequest(input: unknown): RouteOverrideRequest 
   for (const [role, raw] of Object.entries(rawRoutes)) {
     if (role !== 'fixer' && !ROLE_ID.test(role)) invalid(`routes.${role} is not a role id`)
     const route = object(raw, `routes.${role}`)
-    only(route, ['provider', 'model', 'effort'], `routes.${role}`)
+    only(route, ['provider', 'model', 'effort', 'effortMode'], `routes.${role}`)
     if (typeof route.provider !== 'string' || !PROVIDER_ID.test(route.provider)) invalid(`routes.${role}.provider must be a provider id`)
     if (route.model !== undefined && (typeof route.model !== 'string' || !route.model.trim() || route.model.length > 256 || /[\r\n\0]/.test(route.model) || route.model.startsWith('-'))) invalid(`routes.${role}.model is not a model id`)
     if (route.effort !== undefined && (typeof route.effort !== 'string' || !EFFORT.test(route.effort))) invalid(`routes.${role}.effort is not an effort id`)
-    routes[role] = { provider: route.provider as string, ...(route.model === undefined ? {} : { model: route.model as string }), ...(route.effort === undefined ? {} : { effort: route.effort as string }) }
+    if (route.effortMode !== undefined && (!EFFORT_MODES.includes(route.effortMode as EffortMode) || route.effort === undefined)) invalid(`routes.${role}.effortMode must be preference or required and needs an effort`)
+    routes[role] = { provider: route.provider as string, ...(route.model === undefined ? {} : { model: route.model as string }), ...(route.effort === undefined ? {} : { effort: route.effort as string }),
+      ...(route.effortMode === undefined ? {} : { effortMode: route.effortMode as EffortMode }) }
   }
   if (!Object.keys(routes).length) invalid('routes must name at least one role')
   let providers: RouteOverrideRequest['providers']
@@ -94,7 +98,7 @@ export function readRouteOverrideFile(file: string): RouteOverrideRequest {
 
 /** The selection a moved role runs on: the new route, keeping only the role's turn ceiling. Escalation and thinking belong to the old engine. */
 function moved(previous: RuntimeAgentConfig | undefined, route: RouteOverride): RuntimeAgentConfig {
-  return { provider: route.provider, ...(route.model === undefined ? {} : { model: route.model }), ...(route.effort === undefined ? {} : { effort: route.effort }),
+  return { provider: route.provider, ...(route.model === undefined ? {} : { model: route.model }), ...(route.effort === undefined ? {} : { effort: route.effort, ...(route.effortMode === undefined ? {} : { effortMode: route.effortMode }) }),
     ...(previous?.maxTurns === undefined ? {} : { maxTurns: previous.maxTurns }) }
 }
 

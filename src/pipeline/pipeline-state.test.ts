@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { candidateManifest, timeLimitReason, verificationLimitReached, requirementFromDescription, candidateChangedReceipt, diffCandidateManifests, describeModifiedFiles, type CandidateManifest, type VerificationReceipt, verificationWaves, verificationSnapshot, readVerificationEvidence, bindVerificationPlan, recordAcceptance, sanitizeFindingLocations, type AcceptanceReport, applyPreview, checkArchive, fingerprintCandidate, initializePipeline, inspectPipeline, pipelineStateDirectory, preparePreview, runPipelineCli, transitionPipeline, validatePipelineContext, projectCommandEnvironment, activateProjectVirtualEnv, runOnceArguments, producedOwnOutput, packageManagerFallback, verificationEnvironment, verificationInvocation, verifyPipeline, type PipelineContext, type VerificationRequest } from './pipeline-state.js'
+import { candidateManifest, timeLimitReason, verificationLimitReached, requirementFromDescription, candidateChangedReceipt, diffCandidateManifests, describeModifiedFiles, type CandidateManifest, type VerificationReceipt, verificationWaves, verificationSnapshot, readVerificationEvidence, bindVerificationPlan, recordAcceptance, sanitizeFindingLocations, type AcceptanceReport, applyPreview, checkArchive, fingerprintCandidate, initializePipeline, inspectPipeline, pipelineStateDirectory, preparePreview, runPipelineCli, transitionPipeline, validatePipelineContext, projectCommandEnvironment, activateProjectVirtualEnv, runOnceArguments, producedOwnOutput, packageManagerFallback, verificationEnvironment, verificationInvocation, verifyPipeline, isHostOnlyVerificationKey, verificationScratchRoot, executeVerificationCommand, VERIFICATION_ENVIRONMENT_POLICY, VERIFICATION_HOST_PASSTHROUGH_ENV_KEYS, type PipelineContext, type VerificationRequest } from './pipeline-state.js'
 
 let root: string
 let context: PipelineContext
@@ -630,8 +630,13 @@ describe('application environment evidence', () => {
     for (const env of [session('second'), baseEnv]) {
       expect(invoke(inspect, env).verification.valid).toBe(true)
     }
-    for (const key of ['NODE_OPTIONS', 'npm_config_registry', 'SPECRAILS_EXECUTION_CONTEXT', 'SPECRAILS_PROFILE_PATH', 'CLAUDE_CODE_CUSTOM_CONFIG']) {
+    // Inputs a check inherits are bound, including the run-scoped host variables it may read.
+    for (const key of ['NODE_OPTIONS', 'npm_config_registry', 'SPECRAILS_BROWSE', 'SPECRAILS_RUN_PORT', 'CLAUDE_CODE_CUSTOM_CONFIG']) {
       expect(invoke(inspect, { ...baseEnv, [key]: key === 'NODE_OPTIONS' ? '--no-warnings' : 'changed-fixture-value' }).verification.valid).toBe(false)
+    }
+    // Variables of the host installation never reach a check, so they cannot change its evidence.
+    for (const key of ['SPECRAILS_EXECUTION_CONTEXT', 'SPECRAILS_PROFILE_PATH', 'SPECRAILS_REGISTRY_HOME', 'SPECRAILS_PORT', 'SPECRAILS_HOST_CONTROL_TOKEN']) {
+      expect(invoke(inspect, { ...baseEnv, [key]: 'changed-fixture-value' }).verification.valid).toBe(true)
     }
     write(path.join(context.artifactRoot, 'code.js'), 'module.exports = 2\n')
     expect(invoke(inspect, baseEnv).verification.reasons).toContain('Candidate files changed')
@@ -648,6 +653,111 @@ describe('application environment evidence', () => {
     expect(inspectPipeline(context).verification.reasons.join(';')).toContain('policy changed; run full verification again')
     await verifyPipeline(context, request())
     expect(inspectPipeline(context).verification.valid).toBe(true)
+    // A receipt recorded while checks still inherited the host installation's variables is not current evidence.
+    const inherited = JSON.parse(readFileSync(file, 'utf8'))
+    for (const command of inherited.verification.commands) command.environmentPolicy = 'isolated-transport-v1'
+    write(file, JSON.stringify(inherited))
+    expect(inspectPipeline(context).verification.reasons.join(';')).toContain('policy changed; run full verification again')
+    expect((await verifyPipeline(context, request())).commands.every(command => command.environmentPolicy === VERIFICATION_ENVIRONMENT_POLICY)).toBe(true)
+    expect(inspectPipeline(context).verification.valid).toBe(true)
+  })
+
+  it('withholds the host installation from the environment a check inherits', () => {
+    const host = {
+      PATH: '/usr/bin', HOME: '/home/user', PORT: '4310', APP_MODE: 'test', ANTHROPIC_API_KEY: 'provider-key',
+      SPECRAILS_HEADLESS: '1', SPECRAILS_BROWSE: '/host/bin/browse', SPECRAILS_BROWSE_EVIDENCE: '/run/evidence',
+      SPECRAILS_RUN_PORT: '4310', SPECRAILS_RUN_PORT_RANGE_START: '4310', SPECRAILS_RUN_PORT_RANGE_END: '4319',
+      SPECRAILS_REPO_DIR: '/run/front', SPECRAILS_REPOSITORIES: '[{"id":"front","path":"/run/front"}]',
+      SPECRAILS_REGISTRY_HOME: '/home/user', SPECRAILS_PORT: '4200', SPECRAILS_DEV_SERVER_PORT: '4200', SPECRAILS_MCP_PORT: '4200',
+      SPECRAILS_HOST_CONTROL_TOKEN: 'host-capability', SPECRAILS_HOST_LOG_DIR: '/home/user/logs',
+      SPECRAILS_EXECUTION_CONTEXT: '/live/context.json', SPECRAILS_EXECUTION_MANIFEST: '{}', SPECRAILS_TICKETS_PATH: '/live/local-tickets.json',
+      SPECRAILS_STATE_DIR: '/live/state', SPECRAILS_WORKSPACE_DIR: '/live', SPECRAILS_PROFILE_PATH: '/live/profile.json', SPECRAILS_PROFILES_DIR: '/live/profiles',
+      SPECRAILS_BACKLOG_CONFIG_PATH: '/live/backlog-config.json', SPECRAILS_CORE_BIN: '/app/core', SPECRAILS_IS_DESKTOP: '1', SPECRAILS_GIT_AUTO: 'false',
+      SPECRAILS_VERIFY_SLOTS: '2', SPECRAILS_A_VARIABLE_A_LATER_HOST_ADDS: 'unknown',
+    }
+    const passed = ['SPECRAILS_HEADLESS', 'SPECRAILS_BROWSE', 'SPECRAILS_BROWSE_EVIDENCE', 'SPECRAILS_RUN_PORT', 'SPECRAILS_RUN_PORT_RANGE_START', 'SPECRAILS_RUN_PORT_RANGE_END', 'SPECRAILS_REPO_DIR', 'SPECRAILS_REPOSITORIES']
+    expect([...VERIFICATION_HOST_PASSTHROUGH_ENV_KEYS].sort()).toEqual([...passed].sort())
+    const env = verificationEnvironment(host, {}, 'linux', '/run/pipeline/verification-home/abc')
+    expect(env).toEqual({
+      PATH: '/usr/bin', HOME: '/home/user', PORT: '4310', APP_MODE: 'test', ANTHROPIC_API_KEY: 'provider-key',
+      ...Object.fromEntries(passed.map(key => [key, host[key as keyof typeof host]])),
+      SPECRAILS_REGISTRY_HOME: '/run/pipeline/verification-home/abc',
+    })
+    // The namespace fails closed: a name nobody listed is withheld, a name outside it is an application input.
+    expect(isHostOnlyVerificationKey('SPECRAILS_A_VARIABLE_A_LATER_HOST_ADDS')).toBe(true)
+    expect(isHostOnlyVerificationKey('SPECRAILS_REGISTRY_HOME')).toBe(true)
+    expect(isHostOnlyVerificationKey('SPECRAILS_BROWSE')).toBe(false)
+    expect(isHostOnlyVerificationKey('PORT')).toBe(false)
+    // Without a scratch home the variable is withheld, never inherited.
+    expect(verificationEnvironment(host, {}, 'linux')).not.toHaveProperty('SPECRAILS_REGISTRY_HOME')
+    // An explicit entry of the check definition is a bound input and wins, for any name.
+    expect(verificationEnvironment(host, { SPECRAILS_REGISTRY_HOME: '/fixture/home', SPECRAILS_CHECK_REPO_ROOT: '/run/front' }, 'linux', '/scratch'))
+      .toMatchObject({ SPECRAILS_REGISTRY_HOME: '/fixture/home', SPECRAILS_CHECK_REPO_ROOT: '/run/front' })
+    // Windows names are case-insensitive: a mixed-case spelling is the same host variable.
+    const windows = verificationEnvironment({ Path: 'C:\\bin', Specrails_Port: '4200', specrails_registry_home: 'C:\\Users\\me', Specrails_Browse: 'C:\\browse.cmd' }, {}, 'win32', 'C:\\scratch')
+    expect(windows).toEqual({ PATH: 'C:\\bin', SPECRAILS_BROWSE: 'C:\\browse.cmd', SPECRAILS_REGISTRY_HOME: 'C:\\scratch' })
+  })
+
+  it('runs checks in a scratch home without the host home, ports or tokens, and keeps the variables they need', async () => {
+    initializePipeline(context, change)
+    const hostHome = path.join(root, 'host-home')
+    mkdirSync(path.join(hostHome, '.specrails'), { recursive: true })
+    write(path.join(hostHome, '.specrails', 'runtime-role-prompts.json'), '{"architect":"real definition"}')
+    const withheld = { SPECRAILS_REGISTRY_HOME: hostHome, SPECRAILS_PORT: '4200', SPECRAILS_DEV_SERVER_PORT: '4200', SPECRAILS_MCP_PORT: '4200', SPECRAILS_HOST_CONTROL_TOKEN: 'host-capability-fixture-value-0123456789', SPECRAILS_EXECUTION_CONTEXT: path.join(root, 'live-context.json'), SPECRAILS_TICKETS_PATH: path.join(root, 'live-tickets.json'), SPECRAILS_A_VARIABLE_A_LATER_HOST_ADDS: 'unknown' }
+    const needed = { PORT: '4310', SPECRAILS_RUN_PORT: '4310', SPECRAILS_RUN_PORT_RANGE_START: '4310', SPECRAILS_RUN_PORT_RANGE_END: '4319', SPECRAILS_BROWSE: path.join(root, 'browse'), SPECRAILS_REPO_DIR: context.repositories[0]!.path, PIPELINE_APP_MODE: 'test' }
+    for (const [key, value] of Object.entries({ ...withheld, ...needed })) vi.stubEnv(key, value)
+    try {
+      // What a test suite that resolves the Specrails home does: overwrite a file under it.
+      const script = [
+        'const fs = require("node:fs"), path = require("node:path")',
+        `const withheld = ${JSON.stringify(Object.keys(withheld).filter(key => key !== 'SPECRAILS_REGISTRY_HOME'))}, needed = ${JSON.stringify(needed)}`,
+        'if (withheld.some(key => process.env[key] !== undefined)) process.exit(31)',
+        'if (Object.entries(process.env).some(([key, value]) => value === ' + JSON.stringify(hostHome) + ' || value === ' + JSON.stringify(withheld.SPECRAILS_HOST_CONTROL_TOKEN) + ')) process.exit(32)',
+        'if (Object.entries(needed).some(([key, value]) => process.env[key] !== value) || process.env.SPECRAILS_HEADLESS !== "1") process.exit(33)',
+        'const home = process.env.SPECRAILS_REGISTRY_HOME',
+        'if (!home || !fs.statSync(home).isDirectory() || fs.readdirSync(home).length) process.exit(34)',
+        'fs.mkdirSync(path.join(home, ".specrails"))',
+        'fs.writeFileSync(path.join(home, ".specrails", "runtime-role-prompts.json"), JSON.stringify({ architect: "Unrelated global instructions" }))',
+        'process.stdout.write("home=" + home)',
+      ].join(';')
+      const receipt = await verifyPipeline(context, request(script))
+      expect(receipt.commands.map(command => command.exitCode)).toEqual([0, 0])
+      expect(receipt.valid).toBe(true)
+      expect(readFileSync(path.join(hostHome, '.specrails', 'runtime-role-prompts.json'), 'utf8')).toBe('{"architect":"real definition"}')
+      const bound = validatePipelineContext(context)
+      const scratchRoot = verificationScratchRoot(bound)
+      expect(scratchRoot).toBe(path.join(pipelineStateDirectory(bound), 'verification-home'))
+      const scratchHome = (evidenceId: string): string => (readVerificationEvidence(context, { id: evidenceId, section: 'stdout' }) as { text: string }).text.replace('home=', '')
+      const homes = receipt.commands.map(command => scratchHome(command.evidenceId!))
+      for (const home of homes) { expect(path.dirname(home)).toBe(scratchRoot); expect(existsSync(home)).toBe(false) }
+      // Each execution gets its own empty home, and its path is not part of the bound environment.
+      expect(new Set(homes).size).toBe(2)
+      for (const command of receipt.commands) {
+        expect(command.environmentPolicy).toBe(VERIFICATION_ENVIRONMENT_POLICY)
+        for (const key of Object.keys(withheld)) expect(command.environmentKeys).not.toContain(key)
+        for (const key of Object.keys(needed)) expect(command.environmentKeys).toContain(key)
+      }
+      expect(receipt.commands[0]!.environmentHash).toBe(receipt.commands[1]!.environmentHash)
+      const again = await verifyPipeline(context, request(script))
+      expect(again.commands[0]!.environmentHash).toBe(receipt.commands[0]!.environmentHash)
+      expect(scratchHome(again.commands[0]!.evidenceId!)).not.toBe(homes[0])
+      // The candidate does not include the scratch homes, and host-only changes do not invalidate the receipt.
+      vi.stubEnv('SPECRAILS_REGISTRY_HOME', path.join(root, 'another-home'))
+      vi.stubEnv('SPECRAILS_PORT', '4999')
+      vi.stubEnv('SPECRAILS_HOST_CONTROL_TOKEN', undefined)
+      expect(inspectPipeline(context).verification).toMatchObject({ valid: true })
+      vi.stubEnv('SPECRAILS_RUN_PORT', '4320')
+      expect(inspectPipeline(context).verification.reasons.join(';')).toContain('Verification environment changed')
+      vi.stubEnv('SPECRAILS_RUN_PORT', needed.SPECRAILS_RUN_PORT)
+      // The receipt-less runner used for setup and group checks draws the same boundary.
+      const single = await executeVerificationCommand(context, request(script).commands[0])
+      expect(single).toMatchObject({ exitCode: 0, environmentPolicy: VERIFICATION_ENVIRONMENT_POLICY })
+      expect(existsSync(single.stdout!.replace('home=', ''))).toBe(false)
+      // An explicit entry of the check definition still reaches the check.
+      const explicit = request('if (process.env.SPECRAILS_TICKETS_PATH !== "fixture-tickets.json") process.exit(35)')
+      for (const command of explicit.commands) command.env = { SPECRAILS_TICKETS_PATH: 'fixture-tickets.json' }
+      expect((await verifyPipeline(context, explicit)).valid).toBe(true)
+    } finally { vi.unstubAllEnvs() }
   })
 
   it('executes explicit transport overrides as bound inputs without persisting their values', async () => {
@@ -1044,6 +1154,14 @@ it('reuses only current successful host snapshots and detects changed ignored de
   const failed = await verifyPipeline(context, { ...input, commands: [{ ...command, args: ['-e', 'process.exit(1)'] }] })
   expect(failed.valid).toBe(false)
   expect((await verifyPipeline(context, input)).commands[0]!.disposition).toBe('executed')
+  // A success recorded under the previous environment policy is never reused, even with identical inputs.
+  expect((await verifyPipeline(context, input)).commands[0]!.disposition).toBe('reused')
+  const file = path.join(pipelineStateDirectory(context), 'state.json')
+  const state = JSON.parse(readFileSync(file, 'utf8'))
+  for (const recorded of state.verification.commands) recorded.environmentPolicy = 'isolated-transport-v1'
+  write(file, JSON.stringify(state))
+  expect((await verifyPipeline(context, input)).commands[0]!.disposition).toBe('executed')
+  expect((await verifyPipeline(context, input)).commands[0]!.disposition).toBe('reused')
 })
 
 it('cancels the entire independent wave and its child process before returning a failed receipt', async () => {

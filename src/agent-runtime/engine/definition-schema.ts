@@ -172,6 +172,12 @@ export const workflowDefinitionSchema = {
         "effort": {
           "type": "string"
         },
+        "effortMode": {
+          "enum": [
+            "preference",
+            "required"
+          ]
+        },
         "thinking": {
           "enum": [
             "on",

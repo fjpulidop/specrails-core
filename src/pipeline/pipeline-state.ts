@@ -58,7 +58,7 @@ export interface VerificationCommand {
 export interface VerificationRequest { kind: 'full' | 'scoped'; commands: VerificationCommand[]; unverified?: boolean; planHash?: string }
 export interface CommandReceipt {
   repositoryId: string; command: string; args: string[]; cwd: string
-  environmentPolicy?: 'isolated-transport-v1'
+  environmentPolicy?: 'isolated-transport-v1' | typeof VERIFICATION_ENVIRONMENT_POLICY
   environmentHash: string; environmentKeys: string[]; environmentOverrideKeys: string[]; environmentOverridesHash: string
   exitCode: number; durationMs: number; output: string
   checkDefinitionHash?: string
@@ -138,16 +138,59 @@ const PHASES: PipelinePhase[] = ['architect', 'developer', 'reviewer', 'archive'
 // Session identity belongs to the agent transport, not the checked application.
 // Remove these from check subprocesses too, so ignored identity cannot become
 // an unrecorded test input. Explicit command.env inputs remain bound overrides.
-// Keep provider configuration, application inputs and host scope/configuration
-// (including SPECRAILS_*) in the evidence; never exclude an entire prefix.
+// Keep provider configuration and application inputs in the evidence. The
+// SPECRAILS_ namespace is the one prefix handled as a whole: see the host
+// boundary below.
 const TRANSPORT_ENV_KEYS = new Set([
   '_', 'PWD', 'OLDPWD', 'SHLVL',
   'AI_AGENT', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_EFFORT',
   'CLAUDE_PID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET',
   'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_CHILD_SESSION',
 ])
+/**
+ * Host boundary of a checked program. The process that runs verification
+ * carries the variables its host uses to operate the live installation: the
+ * data home, control and MCP ports, capability tokens, the run's journal,
+ * backlog and profile paths, bundled runtime paths and feature switches. A
+ * project's test suite that inherits them can talk to, or write into, the
+ * running installation instead of its own fixtures. A list of names to remove
+ * goes stale whenever a host adds one, so the boundary fails closed: every
+ * `SPECRAILS_*` variable is withheld except the ones named here, which a check
+ * needs and which only describe the run's own sandbox.
+ *
+ * - `SPECRAILS_HEADLESS`: the headless contract (`headlessEnvironment`).
+ * - `SPECRAILS_BROWSE`, `SPECRAILS_BROWSE_EVIDENCE`: the host browser tool and
+ *   where it stores evidence for this run.
+ * - `SPECRAILS_RUN_PORT*`: the port block leased to this run (`PORT` is not in
+ *   the namespace and passes like any application input).
+ * - `SPECRAILS_REPO_DIR`, `SPECRAILS_REPOSITORIES`: the run's own checkouts,
+ *   which the browser tool reads to decide which `file://` roots are the run's.
+ *
+ * `SPECRAILS_REGISTRY_HOME` is never inherited: it is redirected to an empty
+ * scratch directory under the run's pipeline directory, so a program that
+ * resolves the Specrails home lands there and not in the real one (removing
+ * the variable would send it to the user's home directory). An explicit
+ * `command.env` entry is a bound, recorded input of the check definition and
+ * still wins, for any name.
+ */
+export const VERIFICATION_ENVIRONMENT_POLICY = 'hermetic-host-v1'
+export const VERIFICATION_HOME_ENV = 'SPECRAILS_REGISTRY_HOME'
+export const VERIFICATION_HOST_PASSTHROUGH_ENV_KEYS: ReadonlySet<string> = new Set([
+  'SPECRAILS_HEADLESS',
+  'SPECRAILS_BROWSE', 'SPECRAILS_BROWSE_EVIDENCE',
+  'SPECRAILS_RUN_PORT', 'SPECRAILS_RUN_PORT_RANGE_START', 'SPECRAILS_RUN_PORT_RANGE_END',
+  'SPECRAILS_REPO_DIR', 'SPECRAILS_REPOSITORIES',
+])
+/** True for a variable of the host installation that a checked program must not inherit. Expects a normalized key. */
+export function isHostOnlyVerificationKey(key: string): boolean {
+  return key.startsWith('SPECRAILS_') && !VERIFICATION_HOST_PASSTHROUGH_ENV_KEYS.has(key)
+}
+const inheritedByChecks = (key: string): boolean => !TRANSPORT_ENV_KEYS.has(key) && !isHostOnlyVerificationKey(key)
+// The receipt binds exactly the inherited inputs a check can observe: withheld
+// host variables cannot change its result, and the scratch home is engine-owned
+// and identified by the policy name, so its per-command path stays out of the key.
 function verificationEnvironmentKeys(env: NodeJS.ProcessEnv, overrideKeys: string[] = []): string[] {
-  return Object.keys(normalizeVerificationEnvironment(env)).filter((key) => !TRANSPORT_ENV_KEYS.has(key) && !overrideKeys.includes(key)).sort()
+  return Object.keys(normalizeVerificationEnvironment(env)).filter((key) => inheritedByChecks(key) && !overrideKeys.includes(key)).sort()
 }
 function normalizeVerificationEnvironment(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = Object.create(null)
@@ -159,9 +202,20 @@ function normalizeVerificationEnvironment(env: NodeJS.ProcessEnv, platform: Node
   }
   return result
 }
-export function verificationEnvironment(env: NodeJS.ProcessEnv, overrides: Record<string, string> = {}, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+/**
+ * The environment of a checked program: the inherited one without agent
+ * transport identity and without the host installation's variables, the
+ * Specrails home redirected to `scratchHome`, then the explicit overrides.
+ * Without `scratchHome` the home variable is only withheld; every command Core
+ * runs passes one.
+ */
+export function verificationEnvironment(env: NodeJS.ProcessEnv, overrides: Record<string, string> = {}, platform: NodeJS.Platform = process.platform, scratchHome?: string): NodeJS.ProcessEnv {
   const normalized = normalizeVerificationEnvironment(env, platform)
-  return { ...Object.fromEntries(Object.entries(normalized).filter(([key]) => !TRANSPORT_ENV_KEYS.has(key))), ...normalizeVerificationEnvironment(overrides, platform) }
+  return { ...Object.fromEntries(Object.entries(normalized).filter(([key]) => inheritedByChecks(key))), ...(scratchHome ? { [VERIFICATION_HOME_ENV]: scratchHome } : {}), ...normalizeVerificationEnvironment(overrides, platform) }
+}
+/** Parent of the per-command scratch homes of a run. Inside the pipeline directory, so never part of a candidate. */
+export function verificationScratchRoot(context: PipelineContext): string {
+  return safeChild(pipelineStateDirectory(context), 'verification-home')
 }
 const LOGIN_PATH_BEGIN = '__SPECRAILS_LOGIN_PATH_BEGIN__'
 const LOGIN_PATH_END = '__SPECRAILS_LOGIN_PATH_END__'
@@ -659,7 +713,7 @@ function inspectReceipt(state: PipelineState, env = process.env): { valid: boole
       if (!snapshot?.eligible || snapshot.inputHash !== command.snapshot.inputHash || snapshot.toolchainHash !== command.snapshot.toolchainHash) reasons.push('Verification inputs or toolchain changed')
     }
     if (command.exitCode !== 0) reasons.push('Command failed: ' + command.command)
-    if (command.environmentPolicy !== 'isolated-transport-v1') reasons.push('Verification environment policy changed; run full verification again: ' + command.command)
+    if (command.environmentPolicy !== VERIFICATION_ENVIRONMENT_POLICY) reasons.push('Verification environment policy changed; run full verification again: ' + command.command)
     const currentKeys = verificationEnvironmentKeys(env, command.environmentOverrideKeys ?? [])
     if (canonical(currentKeys) !== canonical(command.environmentKeys) || command.environmentHash !== environmentHash(currentKeys, {}, env)) {
       const previousKeys = command.environmentKeys ?? []
@@ -1183,16 +1237,20 @@ export function verificationLimitReached(elapsedMs: number, silentMs: number, ap
 
 /** Structured shell execution with the same scope, environment and tree-kill rules, without a receipt or journal. */
 export async function executeVerificationCommand(contextInput: unknown, raw: unknown, log: (text: string) => void = () => {}, signal?: AbortSignal, options: { deadline?: number; idleTimeoutMs?: number } = {}): Promise<CommandReceipt> {
-  return executeCheck(validateCommand(validatePipelineContext(contextInput), raw), log, signal, options.deadline, undefined, options.idleTimeoutMs)
+  const context = validatePipelineContext(contextInput)
+  return executeCheck(validateCommand(context, raw), verificationScratchRoot(context), log, signal, options.deadline, undefined, options.idleTimeoutMs)
 }
-async function executeCheck(command: VerificationCommand & { cwd: string }, log: (text: string) => void, signal?: AbortSignal, deadline?: number, evidenceId = digest(randomUUID()), idleTimeoutOverrideMs?: number): Promise<CommandReceipt> {
+async function executeCheck(command: VerificationCommand & { cwd: string }, scratchRoot: string, log: (text: string) => void, signal?: AbortSignal, deadline?: number, evidenceId = digest(randomUUID()), idleTimeoutOverrideMs?: number): Promise<CommandReceipt> {
   const started = Date.now()
   const overrides = normalizeVerificationEnvironment(command.env ?? {}) as Record<string, string>
   const overrideKeys = Object.keys(overrides).sort()
   const keys = verificationEnvironmentKeys(process.env, overrideKeys)
   const hash = environmentHash(keys)
   const overridesHash = digest(canonical(overrides))
-  const env = activateProjectVirtualEnv(verificationEnvironment(headlessEnvironment(projectCommandEnvironment(process.env)), overrides), command.cwd)
+  // One empty home per execution: concurrent checks of a wave cannot see each
+  // other's files, and nothing a check leaves there reaches the next one.
+  const scratchHome = path.join(scratchRoot, evidenceId.slice(0, 16))
+  const env = activateProjectVirtualEnv(verificationEnvironment(headlessEnvironment(projectCommandEnvironment(process.env)), overrides, process.platform, scratchHome), command.cwd)
   const configuredTimeoutMs = command.timeoutMs ?? DEFAULT_VERIFICATION_TIMEOUT_MS
   const appliedTimeoutMs = Math.max(0, Math.min(configuredTimeoutMs, deadline === undefined ? Infinity : deadline - Date.now()))
   // A test that never returns (a `while` that cannot exit) keeps a runner at
@@ -1241,6 +1299,8 @@ async function executeCheck(command: VerificationCommand & { cwd: string }, log:
     if (signal?.aborted) { abort(); return }
     if (appliedTimeoutMs <= 0) { outcome = 'timed-out'; stop('Workflow verification deadline exhausted'); return }
     try {
+      // Fail closed: without its scratch home a check would resolve the real one.
+      mkdirSync(scratchHome, { recursive: true, mode: 0o700 })
       const simulator = process.platform === 'darwin' ? iosSimulatorDestinationFallback(command.command, command.args) : null
       if (simulator) { output += simulator.note + '\n'; try { log(simulator.note + '\n') } catch { /* observer */ } }
       const commandArgs = simulator?.args ?? command.args
@@ -1313,12 +1373,14 @@ async function executeCheck(command: VerificationCommand & { cwd: string }, log:
     }, Math.max(50, Math.min(5_000, Math.floor(idleTimeoutMs / 4))))
     if (signal?.aborted) abort()
   })
+  // The scratch home is disposable; a leftover (a file still held open on Windows) is harmless.
+  try { rmSync(scratchHome, { recursive: true, force: true, maxRetries: 2 }) } catch { /* best effort */ }
   const persisted = (text: string): string => {
     const bytes = Buffer.from(redact(text))
     if (bytes.length > 1024 * 1024) outputTruncated = true
     return new StringDecoder('utf8').write(bytes.subarray(0, 1024 * 1024))
   }
-  return { evidenceId, stdout: persisted(streams.stdout), stderr: persisted(streams.stderr), outputTruncated, ...(command.key ? { key: command.key } : {}), ...(command.label ? { label: command.label } : {}), configuredTimeoutMs, appliedTimeoutMs, ...(deadline === undefined ? {} : { deadline }), outcome, ...(terminationReason ? { terminationReason: redact(terminationReason) } : {}), repositoryId: command.repositoryId, command: command.command, args: command.args, cwd: command.cwd, environmentPolicy: 'isolated-transport-v1', environmentHash: hash, environmentKeys: keys, environmentOverrideKeys: overrideKeys, environmentOverridesHash: overridesHash, exitCode, durationMs: Date.now() - started, output: redact(output) }
+  return { evidenceId, stdout: persisted(streams.stdout), stderr: persisted(streams.stderr), outputTruncated, ...(command.key ? { key: command.key } : {}), ...(command.label ? { label: command.label } : {}), configuredTimeoutMs, appliedTimeoutMs, ...(deadline === undefined ? {} : { deadline }), outcome, ...(terminationReason ? { terminationReason: redact(terminationReason) } : {}), repositoryId: command.repositoryId, command: command.command, args: command.args, cwd: command.cwd, environmentPolicy: VERIFICATION_ENVIRONMENT_POLICY, environmentHash: hash, environmentKeys: keys, environmentOverrideKeys: overrideKeys, environmentOverridesHash: overridesHash, exitCode, durationMs: Date.now() - started, output: redact(output) }
 }
 export interface VerificationSnapshot { eligible: boolean; reason: string; inputHash?: string; toolchainHash?: string }
 /** Host opt-in is a declaration of determinism, not inferred hermeticity. */
@@ -1461,14 +1523,14 @@ export async function executeVerification(contextInput: unknown, raw: unknown, e
         const prefix = `[verification ${command.repositoryId}/${command.label ?? command.key ?? command.command}] `
         const snapshot = verificationSnapshot(context, command)
         const old = previous?.valid && previous.kind === 'full' && previous.planHash === request.planHash && previous.candidateHash === candidateHash ? previous.commands.find(item => item.key === command.key && command.key !== undefined) : undefined
-        const reuse = snapshot.eligible && old?.snapshot?.eligible && old.exitCode === 0 && old.checkDefinitionHash === digest(canonical(command)) && old.snapshot.inputHash === snapshot.inputHash && old.snapshot.toolchainHash === snapshot.toolchainHash && old.environmentHash === environmentHash(verificationEnvironmentKeys(process.env, old.environmentOverrideKeys)) && old.environmentOverridesHash === digest(canonical(normalizeVerificationEnvironment(command.env ?? {})))
+        const reuse = snapshot.eligible && old?.snapshot?.eligible && old.exitCode === 0 && old.environmentPolicy === VERIFICATION_ENVIRONMENT_POLICY && old.checkDefinitionHash === digest(canonical(command)) && old.snapshot.inputHash === snapshot.inputHash && old.snapshot.toolchainHash === snapshot.toolchainHash && old.environmentHash === environmentHash(verificationEnvironmentKeys(process.env, old.environmentOverrideKeys)) && old.environmentOverridesHash === digest(canonical(normalizeVerificationEnvironment(command.env ?? {})))
         const evidenceId = digest(randomUUID())
         if (!reuse) {
           const pending: CommandReceipt = { repositoryId: command.repositoryId, key: command.key, label: command.label, command: command.command, args: command.args, cwd: command.cwd, environmentHash: '', environmentKeys: [], environmentOverrideKeys: [], environmentOverridesHash: '', evidenceId, pending: true, disposition: 'executed', outcome: 'interrupted', exitCode: -1, durationMs: 0, output: '' }
           await evidence.persistCheck(pending, (request.planHash as string | undefined) ?? digest(canonical(commands)), candidateHash)
           await options.onEvidence?.('check-started', { executionId: evidenceId, repositoryId: command.repositoryId, checkId: command.key ?? '', label: command.label ?? command.command })
         }
-        const result: CommandReceipt = reuse ? { ...old, evidenceId, disposition: 'reused', reusedFrom: old.evidenceId, durationMs: 0, snapshot, reuseReason: 'snapshot-local-identities-match' } : { ...await executeCheck(command, text => log(prefix + text), controller.signal, options.deadline, evidenceId, options.idleTimeoutMs), disposition: 'executed', snapshot, reuseReason: snapshot.eligible ? 'snapshot-local-no-current-match' : snapshot.reason }
+        const result: CommandReceipt = reuse ? { ...old, evidenceId, disposition: 'reused', reusedFrom: old.evidenceId, durationMs: 0, snapshot, reuseReason: 'snapshot-local-identities-match' } : { ...await executeCheck(command, verificationScratchRoot(context), text => log(prefix + text), controller.signal, options.deadline, evidenceId, options.idleTimeoutMs), disposition: 'executed', snapshot, reuseReason: snapshot.eligible ? 'snapshot-local-no-current-match' : snapshot.reason }
         const { env: _env, ...definition } = command
         result.checkDefinition = definition
         result.checkDefinitionHash = digest(canonical(command))

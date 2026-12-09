@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { validateGuardrailSettings } from './guardrails.js'
 import { readFileSync } from 'node:fs'
-import { BUILTIN_ROLES, BUILTIN_ROLE_POLICY, ENGINE_ROLE_POLICY, ROLE_ID, isBuiltinRole, isEngineRole, type RuntimeRoleConfig, type RoleDescriptor, type RuntimeAgentConfig, type RuntimeConfig, type RuntimeProviderConfig } from './executor-types.js'
+import { BUILTIN_ROLES, BUILTIN_ROLE_POLICY, EFFORT_MODES, ENGINE_ROLE_POLICY, ROLE_ID, isBuiltinRole, isEngineRole, type RuntimeRoleConfig, type RoleDescriptor, type RuntimeAgentConfig, type RuntimeConfig, type RuntimeProviderConfig } from './executor-types.js'
 import { DEFAULT_REVIEW_POLICY, REVIEW_ASPECTS, type ReviewAspect } from './graph/review-policy.js'
 
 const ROLES = [...BUILTIN_ROLES]
@@ -126,7 +126,7 @@ export function validateRuntimeConfig(input: unknown, options: { registeredProvi
   keys(rawAgents, ROLES, 'agents')
   const validateAgent = (raw: unknown, field: string): RuntimeAgentConfig => {
     const agent = object(raw, field)
-    keys(agent, ['provider', 'model', 'maxTurns', 'effort', 'thinking', 'escalation'], field)
+    keys(agent, ['provider', 'model', 'maxTurns', 'effort', 'effortMode', 'thinking', 'escalation'], field)
     const provider = identifier(agent.provider, `${field}.provider`)
     if (!known.has(provider)) fail(`${field}.provider`, `provider '${provider}' is not configured or registered`)
     if (agent.model !== undefined) {
@@ -136,6 +136,11 @@ export function validateRuntimeConfig(input: unknown, options: { registeredProvi
     if (agent.maxTurns !== undefined) positive(agent.maxTurns, `${field}.maxTurns`)
     if (agent.effort !== undefined) effort(agent.effort, `${field}.effort`)
     if (agent.thinking !== undefined) choices(agent.thinking, ['on', 'off'], `${field}.thinking`)
+    // effortPreference: how an unconfirmed effort is treated. It qualifies a level, so it needs one.
+    if (agent.effortMode !== undefined) {
+      choices(agent.effortMode, [...EFFORT_MODES], `${field}.effortMode`)
+      if (agent.effort === undefined && (agent.escalation as { effort?: unknown } | undefined)?.effort === undefined) fail(`${field}.effortMode`, 'requires an effort on the role or its escalation')
+    }
     if (agent.escalation !== undefined) {
       const escalation = object(agent.escalation, `${field}.escalation`)
       keys(escalation, ['model', 'effort'], `${field}.escalation`)

@@ -47,11 +47,21 @@ export type RuntimeProviderConfig =
       contextWindowTokens?: number
       /** Output budget (`max_tokens`) of one tool turn; a turn cut off by it is retried once at twice this. Always bounded by what still fits in the context window. Default 8192. */
       maxOutputTokens?: number }
+/**
+ * How a requested effort is treated when the transport cannot confirm it.
+ * `required` (the default: an explicit choice) refuses the run at admission, before any spend.
+ * `preference` (a host default, capability `effortPreference`) never fails anything: the role
+ * runs at the provider default and its invocation records what was applied.
+ */
+export type EffortMode = 'preference' | 'required'
+export const EFFORT_MODES: readonly EffortMode[] = ['preference', 'required']
 export interface RuntimeAgentConfig {
   provider: string
   model?: string
   maxTurns?: number
   effort?: string
+  /** Applies to `effort` and to `escalation.effort`. Unset ⇒ `required`. */
+  effortMode?: EffortMode
   /** OpenAI-compatible engines only: whether the model may think privately (`chat_template_kwargs.enable_thinking`). Default `off` — hidden reasoning spends the output budget and minutes per turn in a host-driven loop. */
   thinking?: 'on' | 'off'
   escalation?: { model: string; effort?: string }
@@ -142,6 +152,18 @@ export interface AgentRequest {
   allowedRoots: string[]
   model?: string
   effort?: string
+  /** Unset ⇒ `required`: an effort the transport cannot confirm refuses the invocation. */
+  effortMode?: EffortMode
+  /**
+   * The run's admission already confirmed this `required` effort (every engine role turn runs
+   * after one). A later probe that cannot answer no longer refuses the invocation: it would fail
+   * a run that has already spent. See `settleEffort`.
+   */
+  effortAdmitted?: boolean
+  /** Told once per invocation that requested an effort: what the provider is really asked for. */
+  onEffortSettled?: (settlement: import('./capabilities.js').EffortSettlement) => void
+  /** Set by `settleRequestEffort`: `effort` is already the settled level, so a wrapped executor sends it as is. */
+  effortSettled?: boolean
   /** Local engines: private thinking on/off for this invocation (see RuntimeAgentConfig.thinking). */
   thinking?: 'on' | 'off'
   maxTurns?: number
