@@ -16,6 +16,7 @@ import { LIMIT_REASONS } from './limit-stop.js'
 import { END_STOP_CODES } from './engine/pieces/control.js'
 import { REQUESTED_REVERIFY_LIMIT } from './engine/pieces/verify.js'
 import { validateRuntimeConfig } from './config.js'
+import { WRITE_CONTINUE_CODES } from './engine/write-turn.js'
 import { workflowDefinitionSchema } from './engine/definition-schema.js'
 import { PAUSE_OUTCOMES } from './engine/runs.js'
 import { PAUSE_REASON } from './engine/steering/inbox.js'
@@ -28,7 +29,7 @@ const contract = JSON.parse(readFileSync(new URL('../../integration-contract.jso
 
 describe('Desktop integration contract', () => {
   it('matches the runtime identity and ordered implementation phases', () => {
-    expect(contract.schemaVersion).toBe('5.21')
+    expect(contract.schemaVersion).toBe('5.22')
     expect(contract.agentRuntime.apiVersion).toBe(RUNTIME_API_VERSION)
     expect(contract.agentRuntime.workflowVersion).toBe(CORE_WORKFLOW_VERSION)
     expect(contract.agentRuntime.instructionsVersion).toBe(String(ROLE_INSTRUCTIONS_VERSION))
@@ -72,7 +73,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents structured question options as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.21')
+    expect(contract.schemaVersion).toBe('5.22')
     expect(contract.agentRuntime.questionOptions).toMatchObject({ version: 1, capability: 'questionOptions' })
     expect(contract.agentRuntime.questionOptions.answer).toContain('--option')
     expect(contract.agentRuntime.questionOptions.reject).toContain('--reject')
@@ -92,7 +93,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents fork route overrides as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.21')
+    expect(contract.schemaVersion).toBe('5.22')
     expect(contract.agentRuntime.forkRouteOverrides).toMatchObject({ version: 1, capability: 'forkRouteOverrides' })
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('runtime fork')
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('--route-overrides')
@@ -104,7 +105,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents effort mode as an additive capability the runtime advertises (contract 5.20)', async () => {
-    expect(contract.schemaVersion).toBe('5.21')
+    expect(contract.schemaVersion).toBe('5.22')
     expect(contract.agentRuntime.effortPreference).toMatchObject({ version: 1, capability: 'effortPreference' })
     expect(contract.agentRuntime.effortPreference.field).toContain("'preference' | 'required'")
     expect(contract.agentRuntime.effortPreference.evidence).toContain('appliedEffort')
@@ -241,7 +242,7 @@ describe('Desktop integration contract', () => {
     const schema = JSON.parse(readFileSync(new URL('../../schemas/agent-runtime.schema.json', import.meta.url), 'utf8'))
     const minimalConfig = { schemaVersion: 1, providers: [{ id: 'claude', kind: 'cli', cli: 'claude' }], agents: { architect: { provider: 'claude' }, developer: { provider: 'claude' }, reviewer: { provider: 'claude' } }, verification: [] }
     for (const name of ['stopRecord', 'endStopCode', 'nodeRetryCodes', 'schemaOnResume', 'awakeTimeLimits', 'limitReasons', 'verificationFlakyConfirm', 'verificationBaseline',
-      'verificationFailureSet', 'receiptCarry', 'archiveBinding', 'archiveAlreadyDoneFirst', 'requirementTrace', 'verificationReverify', 'requirementTraceUntestable'] as const) {
+      'verificationFailureSet', 'receiptCarry', 'archiveBinding', 'archiveAlreadyDoneFirst', 'requirementTrace', 'verificationReverify', 'requirementTraceUntestable', 'verificationBaselineCached'] as const) {
       expect(runtime[name], name).toMatchObject({ version: 1, capability: name })
       expect(capabilities[name], name).toBe(runtime[name].version)
       expect(typeof runtime[name].compatibility, name).toBe('string')
@@ -288,6 +289,17 @@ describe('Desktop integration contract', () => {
     const docs = readFileSync(new URL('../../docs/agent-runtime.md', import.meta.url), 'utf8'), pieces = readFileSync(new URL('../../docs/engine-v2/pieces.md', import.meta.url), 'utf8')
     for (const heading of ['### Typed stop record', '### Node retry', '### Structured replies', '### Resilience switches', '### Time and output limits of a role turn']) expect(docs, heading).toContain(heading)
     for (const word of ['flakyConfirm', 'baselineFrom', 'failureSet', 'carryReceipt', 'archiveFrom', 'stopCode', '### `requirement-trace`']) expect(pieces, word).toContain(word)
+  })
+
+  it('announces write-turn recovery with the codes the engine continues after', async () => {
+    const recovery = contract.agentRuntime.writeTurnRecovery
+    expect(recovery).toMatchObject({ version: 1, capability: 'writeTurnRecovery' })
+    expect(recovery.codes).toEqual([...WRITE_CONTINUE_CODES])
+    expect(recovery.field).toContain(`retry.writes: '${workflowDefinitionSchema.$defs.retry.properties.writes.enum[0]}'`)
+    const messages: unknown[] = []
+    expect(await runRuntimeCommand({}, ['api'], value => messages.push(value))).toBe(0)
+    expect((messages[0] as { capabilities: Record<string, unknown> }).capabilities.writeTurnRecovery).toBe(recovery.version)
+    expect(readFileSync(new URL('../../docs/agent-runtime.md', import.meta.url), 'utf8')).toContain('### Write-turn recovery')
   })
 
   it('announces finding locations and the runtime reports the capability', async () => {

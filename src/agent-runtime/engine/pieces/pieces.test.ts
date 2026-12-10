@@ -599,7 +599,7 @@ describe('project memory integration', () => {
       await f.run('verify', { commands: 'configured' })
       expect(f.evidence.filter(item => !item.pending)).toHaveLength(2)
       expect(f.receipts).toHaveLength(2)
-      expect((await memory.search(['verification', 'known-commands']))[0].value).toMatchObject({ observations: 2, lastValid: true })
+      expect((await memory.search(['verification', 'known-commands'])).find(item => 'observations' in item.value)?.value).toMatchObject({ observations: 2, lastValid: true })
       expect(f.requests).toHaveLength(0)
     } finally { memory.close() }
   })

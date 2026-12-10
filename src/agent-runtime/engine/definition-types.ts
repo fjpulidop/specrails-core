@@ -9,7 +9,7 @@ export interface DefinitionNode {
   kind: PieceKind
   params: JsonObject
   ends: Record<string, string | null>
-  retry?: { maxAttempts?: number; backoffMs?: number; retryOn?: string[] }
+  retry?: { maxAttempts?: number; backoffMs?: number; retryOn?: string[]; writes?: 'continue' }
   label?: string
 }
 

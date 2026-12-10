@@ -214,9 +214,9 @@ export async function runRuntimeCommand(flags: Record<string, string | boolean>,
         engineV2: 1, workflowAgentSteps: 1, implementationSteps: 1, workflowDefinitions: 1, fanOut: 1, fork: 1, forkIdempotency: 1, steeringInbox: 1, hostBlockers: 1, setupCommands: 1, environmentFacts: 1, verificationSummary: 1, sessions: 1, flowSessions: 1, reviewBrief: 1, deriveChange: 1, architectClarifications: 1, specTrace: 1, baselineOnTouch: 1, rulesInventory: 1, pauseRuns: 1, failureClassification: 5, findingLocations: 1, hostTasks: 1, hostTaskInline: 1, unlimitedTurns: 1, humanTasks: 1, roleDecisions: 1, reviewTriage: 2, environmentRepairSignal: 1, machineInstalls: 1, questionOptions: 1, routeOverrides: 1, forkRouteOverrides: 1, effortPreference: 1,
         // Contract 5.21 (loops phase 1). Everything a definition or configuration must ask for is opt-in behind its flag.
         stopRecord: 1, endStopCode: 1, nodeRetryCodes: 1, launchRetry: 1, structuredReemit: 1, toolIdleWindow: 1, schemaOnResume: 1, awakeTimeLimits: 1, limitReasons: 1,
-        verificationFlakyConfirm: 1, verificationBaseline: 1, verificationFailureSet: 1, receiptCarry: 1, archiveBinding: 1, archiveAlreadyDoneFirst: 1, requirementTrace: 1,
+        verificationFlakyConfirm: 1, verificationBaseline: 1, verificationBaselineCached: 1, verificationFailureSet: 1, receiptCarry: 1, archiveBinding: 1, archiveAlreadyDoneFirst: 1, requirementTrace: 1,
         // Params added after their piece's flag: each has its own, so a host never sends one to a Core that only has the earlier flag.
-        verificationReverify: 1, requirementTraceUntestable: 1 }, guardrails: GUARDRAIL_CATALOG })
+        verificationReverify: 1, requirementTraceUntestable: 1, writeTurnRecovery: 1 }, guardrails: GUARDRAIL_CATALOG })
     return 0
   }
   if (command === 'host') return runSessionHost(flags)

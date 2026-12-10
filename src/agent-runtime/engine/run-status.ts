@@ -1,7 +1,8 @@
 import { RunDatabase } from './checkpoint/database.js'
 import { leaseLive } from './checkpoint/lease.js'
 import { RunLedger } from './checkpoint/ledger.js'
-import { EngineError } from './contracts.js'
+import { EngineError, type DurableEngineEvent } from './contracts.js'
+import type { WriteTurnContinuation } from './write-turn.js'
 import type { WorkflowDefinition } from './definition-types.js'
 import { ledgerWorkflowState } from './invocation-context.js'
 import { runtimeEfficiency } from '../efficiency.js'
@@ -24,6 +25,14 @@ export function projectRunStatus(ledger: RunLedger, compact = true) {
     LEFT JOIN attempts a ON a.attempt_id=s.last_attempt_id AND a.run_id=s.run_id
     WHERE s.run_id=? ORDER BY s.node_path,s.scope_id`).all(ledger.runId)
   const failures = ledger.db.sqlite.prepare("SELECT node_path,scope_id,branch,status,attempt,visit,ended_at,error_code,error_message FROM attempts WHERE run_id=? AND status IN ('failed','interrupted','blocked') ORDER BY started_at DESC LIMIT 8").all(ledger.runId)
+  // Write-turn recovery: each attempt that continued an interrupted one, from its durable event.
+  const continued = ledger.db.sqlite.prepare("SELECT payload_json,inherited FROM events WHERE run_id=? AND type='step_continued' ORDER BY sequence").all(ledger.runId).map(row => {
+    const event = JSON.parse(String(row.payload_json)) as DurableEngineEvent & { payload: WriteTurnContinuation }
+    return { inherited: row.inherited === 1, nodePath: String(event.nodePath), scopeId: String(event.scopeId), ...(event.branchId ? { branch: event.branchId } : {}), visit: Number(event.visit), attempt: Number(event.attempt),
+      previousAttempt: event.payload.previousAttempt, code: event.payload.code, treeChanged: event.payload.treeChanged, at: event.timestamp }
+  })
+  // A fork's inherited attempts were continued too, but only this run's own continuations are its history.
+  const continuations = continued.filter(value => !value.inherited).map(({ inherited: _inherited, ...value }) => value)
   const lease = ledger.lease.current()
   const recoverable = ledger.db.sqlite.prepare("SELECT a.node_path,a.scope_id,a.attempt_id,a.status,v.effect FROM attempts a JOIN visits v ON a.visit_id=v.visit_id JOIN steps s ON s.last_attempt_id=a.attempt_id WHERE a.run_id=? AND a.terminal_digest IS NULL AND a.status IN ('running','interrupted') AND v.effect='write'").all(ledger.runId)
   // A requested pause (runtime pause) records its reason on the workflow_paused event.
@@ -50,8 +59,11 @@ export function projectRunStatus(ledger: RunLedger, compact = true) {
     lease: lease ? { owner: lease.owner, epoch: lease.epoch, expiresAt: lease.expiresAt, active: leaseLive(lease) } : null,
     recoverableSteps: recoverable.map(value => ({ nodePath: String(value.node_path), scopeId: String(value.scope_id), attemptId: String(value.attempt_id), status: String(value.status), effect: 'write' as const })),
     steering: new ControlInbox(ledger.db, ledger.runId).status(),
+    ...(continuations.length ? { continuations: continuations.slice(-8) } : {}),
     reservations: ledger.reservationStatus(), pendingInterrupts: pending, recentFailures: failures.map(failure => ({ nodePath: failure.node_path, scopeId: failure.scope_id, branch: failure.branch,
-      status: failure.status, attempt: failure.attempt, visit: failure.visit, at: failure.ended_at, error: { code: failure.error_code, message: String(failure.error_message ?? '').slice(-6000) } })),
+      status: failure.status, attempt: failure.attempt, visit: failure.visit, at: failure.ended_at, error: { code: failure.error_code, message: String(failure.error_message ?? '').slice(-6000) },
+      // The turn went on after this attempt: history, not why the run stopped.
+      ...(continued.some(value => value.nodePath === failure.node_path && value.scopeId === failure.scope_id && value.visit === failure.visit && value.previousAttempt === failure.attempt) ? { continued: true } : {}) })),
   }
   return { type: 'runtime-status' as const, engineVersion: 2, state,
     workflow: { id: definition.id, version: definition.version, source: String(row.source) },

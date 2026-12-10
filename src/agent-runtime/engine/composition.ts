@@ -21,7 +21,7 @@ export async function composeDefinitionRuntime(database: RunDatabase, ledger: Ru
   const deps = new RunPieceDependencies(admitted.request.context, admitted.request.config, admitted.registry, admitted.definition,
     ledger, path.dirname(database.filename), admitted.request.change, memory)
   const execution = new DefinitionExecution(ledger, stream, signal, admitted.definition.policies?.concurrency ?? 1,
-    (frame, result, effect) => deps.finalize(frame, result, effect))
+    (frame, result, effect) => deps.finalize(frame, result, effect), frame => deps.beginWriteTurn(frame))
   try {
     const saver = new SqliteRunSaver(database, ledger, { onEvents: events => execution.committed(events) })
     const graph = compileWorkflowDefinition(admitted.definition, createPieceRegistry(deps), execution, {

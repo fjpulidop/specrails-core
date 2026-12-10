@@ -56,7 +56,7 @@ export interface FailureSignals {
   /** Engine 1 step records or engine 2 compact step map, keyed by step id / node path. */
   steps?: Record<string, { status?: unknown; visits?: unknown; error?: unknown; kind?: unknown } | undefined>
   /** Engine 2 `recentFailures`, newest first. */
-  recentFailures?: Array<{ nodePath?: unknown; status?: unknown; visit?: unknown; attempt?: unknown; error?: unknown } | undefined>
+  recentFailures?: Array<{ nodePath?: unknown; status?: unknown; visit?: unknown; attempt?: unknown; error?: unknown; /** A later attempt of the same turn continued this one (capability `writeTurnRecovery`): never the cause of a stop. */ continued?: unknown } | undefined>
   nextStep?: unknown
   /** Engine 2 completion of a run that ended at a failure `end` node (contract 5.15): its reasons and host blocker. */
   completion?: { ok?: unknown; reasons?: unknown; blocker?: unknown; stopCode?: unknown } | null
@@ -237,7 +237,7 @@ const OWNER_LOST = 'owner_lost'
 const isCause = (error: unknown, skipOwnerLost: boolean): boolean => !skipOwnerLost || messageOf(error).code !== OWNER_LOST
 
 function failingPhase(signals: FailureSignals, skipOwnerLost = false): { phase?: string; attempt?: number; message: string; code: string } {
-  const recent = (signals.recentFailures ?? []).find(item => item && typeof item.nodePath === 'string' && ['failed', 'blocked', 'interrupted'].includes(text(item.status)) && isCause(item.error, skipOwnerLost))
+  const recent = (signals.recentFailures ?? []).find(item => item && item.continued !== true && typeof item.nodePath === 'string' && ['failed', 'blocked', 'interrupted'].includes(text(item.status)) && isCause(item.error, skipOwnerLost))
   if (recent) {
     const { code, message } = messageOf(recent.error)
     return { phase: recent.nodePath as string, ...(typeof recent.attempt === 'number' && Number.isFinite(recent.attempt) ? { attempt: recent.attempt } : {}), message, code }

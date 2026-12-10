@@ -83,7 +83,7 @@ For an authenticated endpoint, add `"apiKeyEnv":"MY_MODEL_API_KEY"` to its provi
 
 The configuration schema is [agent-runtime.schema.json](../schemas/agent-runtime.schema.json). `validateRuntimeConfig()` also checks relationships such as role-to-provider references and the review floors. Runtime configuration is separate from Desktop-owned profiles; it does not translate legacy profile routing into programmatic phases.
 
-The [integration contract](../integration-contract.json) is schema 5.21, API 1, legacy workflow 7 and role instructions 19. Its CLI operation catalog includes every machine operation, including offline `evaluate`; `help` is a presentation operation. This source also advertises engine 2, JSON definitions and the implemented piece catalog. Hosts must inspect the selected runtime's capabilities: older retained runtimes still report engine 1 and an empty piece catalog. Source capability support does not establish publication or rollout acceptance.
+The [integration contract](../integration-contract.json) is schema 5.22, API 1, legacy workflow 7 and role instructions 19. Its CLI operation catalog includes every machine operation, including offline `evaluate`; `help` is a presentation operation. This source also advertises engine 2, JSON definitions and the implemented piece catalog. Hosts must inspect the selected runtime's capabilities: older retained runtimes still report engine 1 and an empty piece catalog. Source capability support does not establish publication or rollout acceptance.
 
 Legacy resume identity is protected by `definitionFingerprint()` and `implementationWorkflowDefinition()`. The fingerprint fixture covers both normal and compact-developer transition budgets against the actual node descriptors, preserving declaration order, effects, retries and exits. Keep that fixture unchanged during additive engine work; existing runs must continue through their retained original runtime package.
 
@@ -580,10 +580,27 @@ An end node's completion may carry `stopCode` (`budget_stop`, `scope_decision`, 
 A node's `retry` object declares the engine's retry: `maxAttempts` (default 2 for a node that calls a provider, else 1), `backoffMs` (default 5000, doubled per attempt) and `retryOn`. The default `retryOn` is unchanged (`idle_timeout`, `provider_request_error`), so a definition that says nothing behaves as before. Since capability `nodeRetryCodes` a definition may also list the codes a provider CLI really fails with: `provider_unavailable`, `provider_execution_error`, `incomplete_response`. An outage is waited for by one layer only: a `provider_unavailable` whose message ends with `The provider stayed unavailable through N retries.` already used the CLI executor's own waits and is not retried by the node; one that cut a turn after it did work was not retried by the executor, and a read node that lists the code runs that turn again. A usage limit the provider only words (`provider_execution_error` with the limit sentence) is not retried either.
 
 - Only a `read` node is retried. Its failed attempt left nothing behind, so the next attempt is a fresh full turn with the same request, never a shortened re-ask.
-- A `write` node that fails mid-work is never re-run by the engine, whatever its `retry` lists.
+- A `write` node that fails mid-work is never re-run by the engine, whatever its `retryOn` lists, unless it is a role turn that opts into [write-turn recovery](#write-turn-recovery).
 - A deterministic failure is never retried, whatever the definition lists: a signed-out CLI, a configuration problem, an unsupported capability, a spent turn or budget limit.
 - `launch_failed` is never retried by a node and is not accepted in `retryOn`: the executor's launch retry already retried it, so one failure is never retried by two layers.
 - The bound is per visit and stored in the ledger: a resume replays a retried node from its committed attempts and never spends another one.
+
+### Write-turn recovery
+
+Capability `writeTurnRecovery`. A `role-turn` node whose role writes may set `retry.writes: "continue"`:
+
+```json
+"retry": { "writes": "continue", "maxAttempts": 2, "backoffMs": 5000 }
+```
+
+When a transient failure cuts such a turn off (`provider_unavailable`, `provider_execution_error`, `incomplete_response`, `idle_timeout` or `provider_request_error`; `retryOn` narrows the list and may name no other code), the engine opens another attempt of the same node on the tree as it is. Without the field nothing changes.
+
+- The turn's first attempt records a checkpoint before anything can write: the candidate hash and a digest of the artifact paths that hash leaves out (the OpenSpec change). It writes nothing to git. Files git ignores are not compared.
+- Nothing changed since the checkpoint: the same turn runs again. Something changed: the task also says that an earlier attempt was interrupted, that its partial edits are in the worktree, to inspect them with `git status` and `git diff` and finish, and never to assume they are complete. Operator messages the interrupted attempt received are given again, and a question the person already answered is not asked twice.
+- `maxAttempts` (default 2) bounds the visit's physical attempts, across resumes. An attempt a usage limit refused does not count.
+- Never continued: a cancellation, a usage limit (it holds), a sign-in or configuration failure, the total time limit, an output or turn limit, an invalid reply, `launch_failed`, an outage the CLI executor already waited for, or a run that would not admit another attempt (its budget, with what calls of unknown usage still reserve, or `failFast`). Those, and the last attempt, end as without the field. A process that dies mid-attempt still leaves an interrupted write that needs an authorized recovery.
+- The interrupted attempt stays `failed` in the ledger with its usage. It commits no output, and each admission of the turn drops the verified state as any write does, so the gates after the node judge only the finished tree. Artifact access is the same on every attempt.
+- A host sees `step_retrying` and then `step_continued` (`previousAttempt`, `code`, `treeChanged`), and `state.continuations` in `runtime status`. The continued attempt stays in `recentFailures` with `continued: true` and is never reported as the cause of a later stop.
 
 ### Structured replies
 

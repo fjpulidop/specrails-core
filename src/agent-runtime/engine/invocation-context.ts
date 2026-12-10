@@ -72,6 +72,9 @@ export function ledgerWorkflowState(ledger: RunLedger, definition: WorkflowDefin
   const pending = interruptions.find(item => !item.answered_at) ?? interruptions[0]
   const request = pending ? JSON.parse(String(pending.payload_json)) as { kind: string; prompt: string } : undefined
   const answer = pending?.answer_json ? JSON.parse(String(pending.answer_json)) as { answer?: string; approved?: boolean } : undefined
+  // A failed write attempt that a later attempt of its visit continued is history, never the step to resume.
+  const continued = (attempt: (typeof snapshot.attempts)[number]): boolean => attempt.status === 'failed' && definitionNodeAt(definition, attempt.frame.nodePath)?.retry?.writes === 'continue'
+    && snapshot.attempts.some(later => later.frame.visitId === attempt.frame.visitId && later.frame.attempt > attempt.frame.attempt)
   const events = ledger.events().filter(event => scopeId === '*' || !event.scopeId || event.scopeId === scopeId).flatMap(event => {
     const projected = projectDurableEvent(event)
     return projected.type === 'workflow-event' ? [projected.event as unknown as WorkflowState['events'][number]] : []
@@ -79,7 +82,7 @@ export function ledgerWorkflowState(ledger: RunLedger, definition: WorkflowDefin
   return { schemaVersion: 2, runId: ledger.runId, traceId: traceIdFor(ledger.runId), workflowId: definition.id,
     workflowVersion: definition.version, workflowFingerprint: definition.version, inputFingerprint: contentDigest(JSON.parse(String(row.request_json))),
     status: String(row.status) as WorkflowState['status'], createdAt: String(row.created_at), updatedAt: String(row.updated_at),
-    nextStep: pending && !pending.answered_at ? String(pending.node_path) : [...snapshot.attempts].reverse().find(attempt => ['running', 'interrupted', 'failed'].includes(attempt.status))?.frame.nodePath ?? null,
+    nextStep: pending && !pending.answered_at ? String(pending.node_path) : [...snapshot.attempts].reverse().find(attempt => ['running', 'interrupted', 'failed'].includes(attempt.status) && !continued(attempt))?.frame.nodePath ?? null,
     nextAttempt: history.length + 1, transitions: snapshot.transitions, executionCount: history.length, steps, history, events, budget: ledgerBudget(ledger),
     ...(pending && request?.kind === 'question' ? { pendingQuestion: { stepId: String(pending.node_path), requestedAt: String(pending.requested_at), question: request.prompt,
       ...(pending.answered_at ? { answeredAt: String(pending.answered_at), answer: typeof answer === 'string' ? answer : answer?.answer } : {}) } } : {}),
@@ -93,7 +96,8 @@ export function ledgerWorkflowState(ledger: RunLedger, definition: WorkflowDefin
 /** Adapter to the existing efficient role invoker; SQLite remains the sole journal. */
 export function invocationStepContext(ledger: RunLedger, definition: WorkflowDefinition, context: PieceExecutionContext, input: JsonValue = null): WorkflowStepContext {
   const budget = ledgerBudget(ledger)
-  const messages = new ControlInbox(ledger.db, ledger.runId).assigned(context.frame)
+  const inbox = new ControlInbox(ledger.db, ledger.runId)
+  const messages = definitionNodeAt(definition, context.frame.nodePath)?.retry?.writes === 'continue' ? inbox.assignedToVisit(context.frame) : inbox.assigned(context.frame)
   const pendingRow = ledger.db.sqlite.prepare('SELECT payload_json FROM interrupts WHERE run_id=? AND attempt_id=? ORDER BY requested_at DESC,interrupt_id DESC LIMIT 1').get(ledger.runId, context.frame.attemptId)
   const pending = pendingRow ? JSON.parse(String(pendingRow.payload_json)) as { kind: string; prompt: string } : undefined
   let offered: WorkflowBudget | undefined

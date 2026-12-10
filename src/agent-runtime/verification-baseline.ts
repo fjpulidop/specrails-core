@@ -114,6 +114,8 @@ export function baselineCacheable(facts: BaselineFacts): boolean {
 }
 
 const NOTE_LIMIT = 2000
+/** What a role reads when the baseline was asked for from the cache only and nothing was known. */
+export const BASELINE_NOT_MEASURED_NOTE = 'The configured checks were not run on the unchanged code, so no failure is known to predate this change.'
 /** The compact text a recipe hands to roles: what the unchanged code says, and that it waives nothing. */
 export function baselineNote(facts: BaselineFacts): string {
   if (facts.status === 'skipped') return 'No configured check exists for this project, so nothing ran on the unchanged code.'

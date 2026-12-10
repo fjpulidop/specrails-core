@@ -20,6 +20,7 @@ import { deriveImplementationBinding, type ImplementationBinding } from './piece
 import { carriedEvidence, carriedReceipt, carrySummary, compareWithVerification, confinedToArtifactTree, evaluateCarry, withdrawCarriedOutput,
   type CarriedVerification, type CarryComparison, type CarryDecision, type CarryMode, type CarryOutcome, type CarryScanLimits, type ReceiptCarryPort } from './receipt-carry.js'
 import { receiptPlanHash } from './receipt-carry.js'
+import { artifactDigest, type WriteTurnContinuation } from './write-turn.js'
 
 const json = (value: unknown): JsonValue => JSON.parse(JSON.stringify(value)) as JsonValue
 
@@ -197,6 +198,33 @@ export class RunPieceDependencies implements PieceDependencies, ReceiptCarryPort
       kind: 'carried', schemaVersion: 1, mode, carriedFrom: baseline.receiptId, fromCandidateHash, candidateHash, planHash, ...(configuredPlanHash ? { configuredPlanHash } : {}),
       reason: decision.reason, tree: decision.tree, changes: decision.changes, changeCount: decision.changeCount, ...(decision.scan ? { scan: decision.scan } : {}), completedAt: new Date().toISOString() })
     return { decision, receipt, candidateHash, confinedToArtifactTree: confined, summary: carrySummary(mode, decision, receipt) }
+  }
+
+  /** The tree as write-turn recovery compares it: the candidate, plus the artifact paths its hash leaves out (the OpenSpec change). No git write. */
+  private writeTurnCheckpoint(): { candidateHash: string; artifactsHash: string } {
+    const scope = this.candidateScope(), repositories = new Map(this.context.repositories.map(repository => [repository.id, repository.path]))
+    const artifactRepository = repositories.get(this.context.artifactRepositoryId)!
+    const roots = [...(this.change ? [path.join(this.context.artifactRoot, 'openspec', 'changes', this.change)] : []),
+      ...scope.artifactExclusions.map(relative => path.join(artifactRepository, relative)),
+      ...Object.entries(scope.repositoryExclusions ?? {}).flatMap(([id, paths]) => repositories.has(id) ? paths.map(relative => path.join(repositories.get(id)!, relative)) : [])]
+    return { candidateHash: fingerprintCandidate(scope), artifactsHash: artifactDigest(roots) }
+  }
+
+  /**
+   * writeTurnRecovery: the visit's first attempt records the tree it starts from; a later attempt of the
+   * same visit is told which attempt it continues and whether anything changed since. Decided once per
+   * attempt, so a replay after a question reads the same answer. A lost checkpoint counts as a changed tree.
+   */
+  beginWriteTurn(frame: AttemptFrame): WriteTurnContinuation | null {
+    const key = (name: string): string => 'memo:' + frame.visitId + ':write-turn:' + name
+    const decided = this.ledger.readPieceState(frame, key('attempt:' + frame.attempt)) as { continuation: WriteTurnContinuation | null } | undefined
+    if (decided) return decided.continuation
+    const checkpoint = this.writeTurnCheckpoint(), saved = this.ledger.readPieceState(frame, key('checkpoint'))
+    if (saved === undefined) this.ledger.writePieceState(frame, key('checkpoint'), checkpoint)
+    const previous = this.ledger.previousAttempt(frame)
+    const continuation: WriteTurnContinuation | null = previous ? { previousAttempt: previous.attempt, code: previous.code, treeChanged: saved === undefined || contentDigest(saved) !== contentDigest(checkpoint) } : null
+    this.ledger.recordWriteTurn(frame, key('attempt:' + frame.attempt), json({ continuation }), continuation ? json(continuation) : undefined)
+    return continuation
   }
 
   private receiptRows(candidateHash?: string): Array<{ id: string; attemptId: string; valid: boolean; candidateHash: string; scope: string; stored: { evidence: JsonValue } }> {
