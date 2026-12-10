@@ -172,6 +172,12 @@ export const workflowDefinitionSchema = {
         "effort": {
           "type": "string"
         },
+        "effortMode": {
+          "enum": [
+            "preference",
+            "required"
+          ]
+        },
         "thinking": {
           "enum": [
             "on",
@@ -202,9 +208,17 @@ export const workflowDefinitionSchema = {
               "timeout",
               "provider_request_error",
               "session_not_found",
-              "invalid_structured_output"
+              "invalid_structured_output",
+              "provider_unavailable",
+              "provider_execution_error",
+              "incomplete_response"
             ]
           }
+        },
+        "writes": {
+          "enum": [
+            "continue"
+          ]
         }
       }
     },
@@ -255,6 +269,7 @@ export const workflowDefinitionSchema = {
             "derive-change",
             "artifact-contract",
             "host-task",
+            "requirement-trace",
             "end"
           ]
         },

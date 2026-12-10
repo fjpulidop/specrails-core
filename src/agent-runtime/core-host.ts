@@ -8,7 +8,7 @@ import {
 } from '../pipeline/pipeline-state.js'
 import { normalizeRuntimeConfig, resolveRoleDescriptor, roleIds } from './config.js'
 import { createExecutorRegistry, type ExecutorRegistry } from './executors.js'
-import type { AgentEvent, AgentRole, RuntimeConfig, AgentEventRole } from './executor-types.js'
+import type { AgentEvent, AgentRole, RuntimeAgentConfig, RuntimeConfig, AgentEventRole } from './executor-types.js'
 import { archive, child, journal, parseAgentObject, SLUG } from './graph/artifacts.js'
 import { coreNodes } from './graph/nodes.js'
 import { resolveReviewPolicy } from './graph/review-policy.js'
@@ -47,7 +47,10 @@ export interface CoreWorkflowOptions {
 }
 
 /** Read-only admission: validate scope, limits and actual effort support before freezing a request. */
-export async function preflightCoreWorkflow(options: Pick<CoreWorkflowOptions, 'context' | 'config' | 'change' | 'registry'>) {
+export async function preflightCoreWorkflow(options: Pick<CoreWorkflowOptions, 'context' | 'config' | 'change' | 'registry'> & {
+  /** The run already has a checkpoint: its `required` efforts were confirmed when it started and are settled per invocation from now on. */
+  admittedEfforts?: boolean
+}) {
   const context = validatePipelineContext(options.context)
   const config = normalizeRuntimeConfig(options.config, { registeredProviderIds: options.registry?.ids() })
   if (context.ownership.git !== 'host') throw new Error('Programmatic runtime requires host-owned delivery; Core shipping is not implemented by this workflow')
@@ -57,12 +60,19 @@ export async function preflightCoreWorkflow(options: Pick<CoreWorkflowOptions, '
   // is completed by the architect (or left explicitly unverified) at run time.
   if (config.verification.length) validateVerificationRequest(context, { kind: 'scoped', commands: config.verification })
   const registry = options.registry ?? createExecutorRegistry(config)
-  for (const selected of roleIds(config).map(id => resolveRoleDescriptor(config, id))) {
-    registry.validateLimits(selected.provider, config.limits ?? {})
+  // Effort is refused only at admission and only when it is `required` (the default); a `preference`
+  // is settled per invocation and never refuses anything (capabilities.ts settleEffort).
+  const confirmEffort = async (selected: RuntimeAgentConfig): Promise<void> => {
+    if (selected.effortMode === 'preference' || options.admittedEfforts) return
     for (const tier of [selected, ...(selected.escalation ? [selected.escalation] : [])]) {
       if (tier.effort !== undefined) assertEffortSupported(tier, await registry.capabilities(selected.provider, tier.model))
     }
   }
+  for (const selected of roleIds(config).map(id => resolveRoleDescriptor(config, id))) {
+    registry.validateLimits(selected.provider, config.limits ?? {})
+    await confirmEffort(selected)
+  }
+  if (config.fixer) await confirmEffort(config.fixer)
   return { context, config, registry }
 }
 
@@ -87,7 +97,8 @@ export function implementationWorkflowDefinition(
  * evidence bound to the exact candidate, and an optional approval before archive.
  */
 export async function runCoreWorkflow(options: CoreWorkflowOptions): Promise<WorkflowState> {
-  const { context, config, registry } = await preflightCoreWorkflow(options)
+  // A resume continues a run whose efforts were confirmed before its request was frozen.
+  const { context, config, registry } = await preflightCoreWorkflow({ ...options, admittedEfforts: options.resume === true })
   const directory = path.join(pipelineStateDirectory(context), 'agent-workflow')
   const previous = await readWorkflowState(directory, context.runId)
   if (previous && previous.workflowVersion !== CORE_WORKFLOW_VERSION) throw new Error('This saved run requires its original runtime package. Restore the retained original Core runtime; its checkpoint has not been migrated.')

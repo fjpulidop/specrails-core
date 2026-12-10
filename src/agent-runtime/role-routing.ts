@@ -28,6 +28,6 @@ export function selectRoleRoute(role: AgentRole, selected: RuntimeAgentConfig, k
     provider: selected.provider, model: selected.escalation.model,
     ...(selected.maxTurns === undefined ? {} : { maxTurns: selected.maxTurns }),
     ...(selected.thinking === undefined ? {} : { thinking: selected.thinking }),
-    ...(selected.escalation.effort === undefined ? {} : { effort: selected.escalation.effort }),
+    ...(selected.escalation.effort === undefined ? {} : { effort: selected.escalation.effort, ...(selected.effortMode === undefined ? {} : { effortMode: selected.effortMode }) }),
   } }
 }

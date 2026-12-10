@@ -89,6 +89,11 @@ export class ControlInbox {
     return this.database.sqlite.prepare("SELECT * FROM control_inbox WHERE run_id=? AND kind='steer' AND consumed_by_attempt_id=? ORDER BY received_sequence,request_id").all(this.runId, frame.attemptId).map(project)
   }
 
+  /** Every message an attempt of this visit claimed so far: a continued write turn keeps what its interrupted attempt was told. */
+  assignedToVisit(frame: AttemptFrame): SteeringMessage[] {
+    return this.database.sqlite.prepare("SELECT c.* FROM control_inbox c JOIN attempts a ON a.attempt_id=c.consumed_by_attempt_id WHERE c.run_id=? AND c.kind='steer' AND a.visit_id=? ORDER BY c.received_sequence,c.request_id").all(this.runId, frame.visitId).map(project)
+  }
+
   /** Called inside attempt admission, after the attempt row exists and the lease was fenced. */
   claimForAttempt(frame: AttemptFrame): SteeringMessage[] {
     void this.database.transactionRevision

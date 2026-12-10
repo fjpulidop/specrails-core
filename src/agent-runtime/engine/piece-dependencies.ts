@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { candidateChangedReceipt, candidateManifest, candidateManifestHash, fingerprintCandidate, persistCheckEvidence, readCandidateScope, pipelineStateDirectory,
-  type CandidateScope, type PipelineContext, type VerificationEvidencePort, type VerificationReceipt } from '../../pipeline/pipeline-state.js'
+import { baselineInputIdentity, candidateChangedReceipt, candidateContentIdentity, candidateManifest, candidateManifestHash, fingerprintCandidate, persistCheckEvidence, readCandidateScope, pipelineStateDirectory,
+  type CandidateManifest, type CandidateScope, type PipelineContext, type VerificationEvidencePort, type VerificationReceipt } from '../../pipeline/pipeline-state.js'
 import { resolveRoleDescriptor } from '../config.js'
 import type { RuntimeConfig } from '../executor-types.js'
 import type { ExecutorRegistry } from '../executors.js'
@@ -17,12 +17,18 @@ import type { PieceDependencies, PieceStatePort } from './pieces/ports.js'
 
 import type { ProjectMemory, SqliteProjectStore } from './store/sqlite-store.js'
 import { deriveImplementationBinding, type ImplementationBinding } from './pieces/implementation-binding.js'
+import { carriedEvidence, carriedReceipt, carrySummary, compareWithVerification, confinedToArtifactTree, evaluateCarry, withdrawCarriedOutput,
+  type CarriedVerification, type CarryComparison, type CarryDecision, type CarryMode, type CarryOutcome, type CarryScanLimits, type ReceiptCarryPort } from './receipt-carry.js'
+import { receiptPlanHash } from './receipt-carry.js'
+import { artifactDigest, type WriteTurnContinuation } from './write-turn.js'
 
 const json = (value: unknown): JsonValue => JSON.parse(JSON.stringify(value)) as JsonValue
 
 /** Adapters are bound to one frozen project, definition and execution lease. */
-export class RunPieceDependencies implements PieceDependencies {
+export class RunPieceDependencies implements PieceDependencies, ReceiptCarryPort {
   readonly policies: PieceDependencies['policies']
+  /** Bounds of the receipt-carry reference scan; a test may tighten them, production never widens them. */
+  carryScanLimits?: CarryScanLimits
   constructor(readonly context: PipelineContext, readonly config: RuntimeConfig, readonly registry: ExecutorRegistry,
     private readonly definition: WorkflowDefinition, private readonly ledger: RunLedger, private readonly directory: string,
     readonly change?: string, private readonly projectMemory?: SqliteProjectStore) { this.policies = definition.policies }
@@ -105,6 +111,11 @@ export class RunPieceDependencies implements PieceDependencies {
     })
   }
 
+  candidateContent(_context: PieceExecutionContext): { candidateHash: string; contentHash: string; inputsHash: string | null } | null {
+    const scope = this.candidateScope(), manifest = candidateManifest(scope), contentHash = candidateContentIdentity(scope, manifest)
+    return contentHash ? { candidateHash: candidateManifestHash(manifest), contentHash, inputsHash: baselineInputIdentity(scope, manifest) } : null
+  }
+
   executionSnapshot(context: PieceExecutionContext) {
     const snapshot = this.ledger.scopeSnapshot(context.frame.scope.id), hash = this.fingerprint()
     const candidate = snapshot.candidate?.hash === hash ? snapshot.candidate : this.candidate(context.frame.transition, Number(this.ledger.run().candidate_revision) + 1)
@@ -115,10 +126,155 @@ export class RunPieceDependencies implements PieceDependencies {
   verifiedBeforeWrite(context: PieceExecutionContext) {
     const verified = context.state.$verified
     if (!verified || verified.candidateHash !== this.fingerprint()) return null
-    const receipt = this.ledger.db.get('receipts', { receipt_id: verified.receiptId })
-    if (!receipt || receipt.run_id !== this.ledger.runId || receipt.valid !== 1 || receipt.candidate_hash !== verified.candidateHash) return null
-    const evidence = JSON.parse(String(receipt.receipt_json)) as { scope?: string }
-    return evidence.scope === 'full' ? verified : null
+    return this.fullReceipt(verified.receiptId, verified.candidateHash) ? verified : null
+  }
+
+  /** A valid full verification receipt of this run for exactly that candidate, re-read from the ledger. */
+  private fullReceipt(receiptId: string, candidateHash: string): VerificationReceipt | null {
+    const receipt = this.ledger.db.get('receipts', { receipt_id: receiptId })
+    if (!receipt || receipt.run_id !== this.ledger.runId || receipt.valid !== 1 || receipt.candidate_hash !== candidateHash) return null
+    const stored = JSON.parse(String(receipt.receipt_json)) as { scope?: string; evidence?: VerificationReceipt }
+    return stored.scope === 'full' && stored.evidence && typeof stored.evidence === 'object' ? stored.evidence : null
+  }
+
+  private carryBaselineFile(context: PieceExecutionContext): string {
+    return path.join(this.directory, 'receipt-carry', contentDigest({ scope: context.frame.scope.id, node: context.frame.nodePath }) + '.json')
+  }
+
+  /**
+   * receiptCarry: the candidate as it stood when the archive's own checks passed,
+   * recorded before the archive writes. The manifest is self-authenticating (its
+   * hash is the candidate hash the ledger row names), so a retry after a crash
+   * between the move and the terminal commit decides from the same facts.
+   */
+  beginReceiptCarry(context: PieceExecutionContext): void {
+    const manifest = candidateManifest(this.candidateScope()), candidateHash = candidateManifestHash(manifest)
+    const verified = context.state.$verified
+    const receiptId = verified && verified.candidateHash === candidateHash && this.fullReceipt(verified.receiptId, candidateHash) ? verified.receiptId : null
+    const file = this.carryBaselineFile(context)
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    writeFileSync(file + '.tmp', JSON.stringify(manifest), { mode: 0o600 })
+    renameSync(file + '.tmp', file)
+    this.ledger.writePieceState(context.frame, 'carry:baseline', { visitId: context.frame.visitId, candidateHash, scopeHash: manifest.scopeHash, receiptId })
+  }
+
+  /** The manifest this node last recorded before an archive write, with whether the current visit recorded it. */
+  private carryBaseline(context: PieceExecutionContext): { manifest: CandidateManifest; receiptId: string | null; sameVisit: boolean } | null {
+    const record = this.ledger.readPieceState(context.frame, 'carry:baseline')
+    if (!record || typeof record !== 'object' || Array.isArray(record) || typeof record.visitId !== 'string' || typeof record.candidateHash !== 'string') return null
+    try {
+      const manifest = JSON.parse(readFileSync(this.carryBaselineFile(context), 'utf8')) as CandidateManifest
+      if (manifest?.schemaVersion !== 1 || !Array.isArray(manifest.repositories) || manifest.scopeHash !== record.scopeHash || candidateManifestHash(manifest) !== record.candidateHash) return null
+      return { manifest, receiptId: typeof record.receiptId === 'string' ? record.receiptId : null, sameVisit: record.visitId === context.frame.visitId }
+    } catch { return null }
+  }
+
+  /**
+   * archiveAlreadyDoneFirst: the self-authenticating manifest this node recorded behind its own
+   * conditions (any visit of it in this run) against the candidate as it is now. True only when
+   * every difference lies in the artifact tree: the archive moved, nothing else did.
+   */
+  archiveBaselineHolds(context: PieceExecutionContext): boolean {
+    const baseline = this.carryBaseline(context)
+    return baseline !== null && confinedToArtifactTree(this.context, baseline.manifest, candidateManifest(this.candidateScope()))
+  }
+
+  completeReceiptCarry(context: PieceExecutionContext, mode: Exclude<CarryMode, 'off'>): CarryOutcome {
+    const refused = (reason: CarryDecision['reason']): CarryDecision => ({ eligible: false, reason, changes: [], changeCount: 0 })
+    const baseline = this.carryBaseline(context)
+    if (!baseline) { const decision = refused('no_verified_candidate'); return { decision, candidateHash: null, confinedToArtifactTree: false, summary: carrySummary(mode, decision) } }
+    const after = candidateManifest(this.candidateScope()), candidateHash = candidateManifestHash(after)
+    // `confined` (the hash an `end` may bind to) holds for a baseline of any visit of this node; a
+    // receipt is only carried across the move of the very visit that recorded the baseline.
+    const confined = confinedToArtifactTree(this.context, baseline.manifest, after)
+    const fromCandidateHash = candidateManifestHash(baseline.manifest)
+    const original = baseline.sameVisit && baseline.receiptId ? this.fullReceipt(baseline.receiptId, fromCandidateHash) : null
+    const decision = original ? evaluateCarry({ context: this.context, before: baseline.manifest, after, receipt: original, ...(this.carryScanLimits ? { limits: this.carryScanLimits } : {}) }) : refused('no_verified_candidate')
+    if (!decision.eligible || !original || !baseline.receiptId || !decision.tree) return { decision, candidateHash, confinedToArtifactTree: confined, summary: carrySummary(mode, decision) }
+    const planHash = original.planHash ?? receiptPlanHash(this.context, original)
+    const configured = (original as { configuredPlanHash?: unknown }).configuredPlanHash
+    const configuredPlanHash = typeof configured === 'string' && /^[0-9a-f]{16,}$/.test(configured) ? configured : undefined
+    const receipt = carriedReceipt('carried-' + contentDigest({ carriedFrom: baseline.receiptId, candidateHash, visit: context.frame.visitId, mode }).slice(0, 40), {
+      kind: 'carried', schemaVersion: 1, mode, carriedFrom: baseline.receiptId, fromCandidateHash, candidateHash, planHash, ...(configuredPlanHash ? { configuredPlanHash } : {}),
+      reason: decision.reason, tree: decision.tree, changes: decision.changes, changeCount: decision.changeCount, ...(decision.scan ? { scan: decision.scan } : {}), completedAt: new Date().toISOString() })
+    return { decision, receipt, candidateHash, confinedToArtifactTree: confined, summary: carrySummary(mode, decision, receipt) }
+  }
+
+  /** The tree as write-turn recovery compares it: the candidate, plus the artifact paths its hash leaves out (the OpenSpec change). No git write. */
+  private writeTurnCheckpoint(): { candidateHash: string; artifactsHash: string } {
+    const scope = this.candidateScope(), repositories = new Map(this.context.repositories.map(repository => [repository.id, repository.path]))
+    const artifactRepository = repositories.get(this.context.artifactRepositoryId)!
+    const roots = [...(this.change ? [path.join(this.context.artifactRoot, 'openspec', 'changes', this.change)] : []),
+      ...scope.artifactExclusions.map(relative => path.join(artifactRepository, relative)),
+      ...Object.entries(scope.repositoryExclusions ?? {}).flatMap(([id, paths]) => repositories.has(id) ? paths.map(relative => path.join(repositories.get(id)!, relative)) : [])]
+    return { candidateHash: fingerprintCandidate(scope), artifactsHash: artifactDigest(roots) }
+  }
+
+  /**
+   * writeTurnRecovery: the visit's first attempt records the tree it starts from; a later attempt of the
+   * same visit is told which attempt it continues and whether anything changed since. Decided once per
+   * attempt, so a replay after a question reads the same answer. A lost checkpoint counts as a changed tree.
+   */
+  beginWriteTurn(frame: AttemptFrame): WriteTurnContinuation | null {
+    const key = (name: string): string => 'memo:' + frame.visitId + ':write-turn:' + name
+    const decided = this.ledger.readPieceState(frame, key('attempt:' + frame.attempt)) as { continuation: WriteTurnContinuation | null } | undefined
+    if (decided) return decided.continuation
+    const checkpoint = this.writeTurnCheckpoint(), saved = this.ledger.readPieceState(frame, key('checkpoint'))
+    if (saved === undefined) this.ledger.writePieceState(frame, key('checkpoint'), checkpoint)
+    const previous = this.ledger.previousAttempt(frame)
+    const continuation: WriteTurnContinuation | null = previous ? { previousAttempt: previous.attempt, code: previous.code, treeChanged: saved === undefined || contentDigest(saved) !== contentDigest(checkpoint) } : null
+    this.ledger.recordWriteTurn(frame, key('attempt:' + frame.attempt), json({ continuation }), continuation ? json(continuation) : undefined)
+    return continuation
+  }
+
+  private receiptRows(candidateHash?: string): Array<{ id: string; attemptId: string; valid: boolean; candidateHash: string; scope: string; stored: { evidence: JsonValue } }> {
+    const rows = candidateHash === undefined
+      ? this.ledger.db.sqlite.prepare('SELECT receipt_id,attempt_id,valid,candidate_hash,receipt_json FROM receipts WHERE run_id=? ORDER BY created_at DESC, rowid DESC').all(this.ledger.runId)
+      : this.ledger.db.sqlite.prepare('SELECT receipt_id,attempt_id,valid,candidate_hash,receipt_json FROM receipts WHERE run_id=? AND candidate_hash=? ORDER BY created_at DESC, rowid DESC').all(this.ledger.runId, candidateHash)
+    return rows.map(row => {
+      const stored = JSON.parse(String(row.receipt_json)) as { scope?: string; evidence: JsonValue }
+      return { id: String(row.receipt_id), attemptId: String(row.attempt_id), valid: row.valid === 1, candidateHash: String(row.candidate_hash), scope: String(stored.scope), stored }
+    })
+  }
+
+  /**
+   * receiptCarry: the only way a carried receipt certifies anything. Everything is
+   * re-read from the ledger at the moment of use: a trusted carried receipt this
+   * run's own archive node committed for exactly the current candidate, standing
+   * on a still-valid full receipt of the candidate it names, and not contradicted
+   * by any invalid receipt of the same candidate. A receipt inherited through a
+   * fork is not honoured: the forked run verifies its own candidate.
+   */
+  carriedVerification(_context: PieceExecutionContext): CarriedVerification | null {
+    const hash = this.fingerprint(), rows = this.receiptRows(hash)
+    if (rows.some(row => !row.valid)) return null
+    for (const row of rows) {
+      const evidence = carriedEvidence(row.stored)
+      if (!evidence || evidence.mode !== 'trusted' || evidence.candidateHash !== hash || row.scope !== 'scoped') continue
+      // A carried receipt that does not name its plan cannot be bound to one: it certifies nothing.
+      if (typeof evidence.planHash !== 'string' || !evidence.planHash) continue
+      const attempt = this.ledger.db.get('attempts', { attempt_id: row.attemptId })
+      if (!attempt || attempt.run_id !== this.ledger.runId || Number(attempt.inherited) === 1 || attempt.status !== 'succeeded') continue
+      if (this.ledger.db.get('visits', { visit_id: attempt.visit_id })?.kind !== 'openspec-archive') continue
+      if (!this.fullReceipt(evidence.carriedFrom, evidence.fromCandidateHash)) continue
+      return { receiptId: row.id, carriedFrom: evidence.carriedFrom, fromCandidateHash: evidence.fromCandidateHash, candidateHash: hash, planHash: evidence.planHash,
+        ...(typeof evidence.configuredPlanHash === 'string' && evidence.configuredPlanHash ? { configuredPlanHash: evidence.configuredPlanHash } : {}), changeCount: evidence.changeCount }
+    }
+    return null
+  }
+
+  /**
+   * receiptCarry audit: the run's latest carried receipt against every full
+   * verification of the same candidate. One failing command is a disagreement
+   * even when a later repetition passed, so a host never promotes on a flake.
+   */
+  carryComparison(_context: PieceExecutionContext): CarryComparison | null {
+    const carried = this.receiptRows().find(row => row.valid && carriedEvidence(row.stored))
+    const evidence = carried ? carriedEvidence(carried.stored) : undefined
+    if (!carried || !evidence) return null
+    const comparisons = this.receiptRows(evidence.candidateHash).filter(row => row.id !== carried.id && row.scope === 'full' && !carriedEvidence(row.stored))
+      .map(row => compareWithVerification({ id: carried.id, evidence }, { id: row.id, valid: row.valid, scope: row.scope, evidence: (row.stored.evidence ?? {}) as unknown as VerificationReceipt }, this.context))
+    return comparisons.find(value => value.result === 'disagreed') ?? comparisons.find(value => value.result === 'agreed') ?? comparisons[0] ?? null
   }
 
   /** Only the execution owner proposes protected candidate/receipt channels. */
@@ -128,10 +284,18 @@ export class RunPieceDependencies implements PieceDependencies {
       : snapshot.candidate ?? this.candidate(frame.transition, 1)
     const binding = this.implementationBindings().find(value => (frame.scope.id === value.scopeId || frame.scope.id.startsWith(value.scopeId + '/')) && (frame.nodePath === value.nodePath || frame.nodePath.startsWith(value.nodePath + '/')))
     const scoped = binding && binding.context.runId !== this.context.runId
-    if (scoped && result.receipt) result = { ...result, receipt: { ...result.receipt, candidateHash: hash, scope: 'scoped' }, verified: null }
-    const receipt = result.receipt
     const node = definitionNodeAt(this.definition, frame.nodePath)
     const kind = node?.kind ?? this.ledger.db.get('visits', { visit_id: frame.visitId })?.kind
+    // receiptCarry: a carried receipt never installs `$verified` and is never re-bound to another
+    // hash. Only an archive node may commit one, and only for the candidate it was computed for;
+    // otherwise it is withdrawn (kept as invalid evidence) and the archive's own outcome stands.
+    const carried = carriedEvidence(result.receipt)
+    if (carried && result.receipt) {
+      const stands = result.receipt.valid && String(kind) === 'openspec-archive' && !scoped && result.receipt.candidateHash === hash && carried.candidateHash === hash
+      result = stands ? { ...result, verified: null } : { ...result, verified: null, output: withdrawCarriedOutput(result.output),
+        receipt: { ...result.receipt, valid: false, evidence: json({ ...carried, valid: false, reason: 'Candidate changed before terminal commit' }) } }
+    } else if (scoped && result.receipt) result = { ...result, receipt: { ...result.receipt, candidateHash: hash, scope: 'scoped' }, verified: null }
+    const receipt = result.receipt
     const evidence = receipt?.evidence as { commands?: unknown[]; unverifiedRepositories?: unknown[] } | undefined
     const certifies = result.verified !== null && ['verify', 'implementation', 'implementation-step'].includes(String(kind)) && receipt?.valid && receipt.scope === 'full' && !!evidence?.commands?.length && !evidence.unverifiedRepositories?.length
     if (receipt?.valid && receipt.candidateHash !== hash) return { ...result, outcome: 'fail',
@@ -216,8 +380,9 @@ export class RunPieceDependencies implements PieceDependencies {
 
   verification(context: PieceExecutionContext): VerificationEvidencePort {
     const scope = this.candidateScope(), manifest = candidateManifest(scope), candidateHash = candidateManifestHash(manifest)
-    const row = this.ledger.db.sqlite.prepare("SELECT receipt_json FROM receipts WHERE run_id=? AND valid=1 AND candidate_hash=? ORDER BY created_at DESC LIMIT 1").get(this.ledger.runId, candidateHash)
-    const previous = row ? (JSON.parse(String(row.receipt_json)) as { evidence: VerificationReceipt }).evidence : undefined
+    // receiptCarry: a carried receipt is not a verification, so it is never offered as the previous receipt to reuse from.
+    const previous = this.ledger.db.sqlite.prepare("SELECT receipt_json FROM receipts WHERE run_id=? AND valid=1 AND candidate_hash=? ORDER BY created_at DESC").all(this.ledger.runId, candidateHash)
+      .map(row => JSON.parse(String(row.receipt_json)) as { evidence: VerificationReceipt }).find(stored => !carriedEvidence(stored as never))?.evidence
     return {
       candidateHash, candidateManifest: manifest, currentManifest: () => candidateManifest(this.candidateScope()), scopeHash: scope.scopeHash, ...(previous ? { previous } : {}),
       isCurrent: () => { this.ledger.lease.assert(this.ledger.token); return this.fingerprint() === candidateHash },

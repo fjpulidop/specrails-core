@@ -65,7 +65,7 @@ Save this as `.specrails/agent-runtime.json`, adapting the verification command 
 
 `setup` is an optional array with the same entry shape as `verification` (`repositoryId`, `command`, `args`, optional `cwd`, `env`, `timeoutMs`, `key`, `label`; `policy` is accepted and ignored). Validation applies the same rules, including the refusal of credential-like `env` keys and one `key` per check across both lists. The engine v2 `verify` piece runs these commands sequentially inside the admitted workspace before each verification plan (`setup: 'configured'` on the node); they must be idempotent and cheap because they run on every verify visit. A failing setup command blocks the run with a `setup` blocker instead of starting a correction round. Example: `"setup": [{ "repositoryId": "app", "command": "npx", "args": ["playwright", "install", "chromium"] }]`.
 
-`verification` may be an empty array. At run time Core builds the effective plan from the configured commands plus the architect's proposals for uncovered repositories; the plan is frozen in the graph state and reused by every verification and resume. A repository that neither covers gets its own standard check (`detectCheckCommand` in `src/agent-runtime/compact/environment.ts`: the `test` script of its `package.json` run with npm, pnpm or yarn by lockfile, `pytest`, `go test ./...` or `cargo test`), because a plan that leaves one repository out is scoped and a scoped receipt never certifies the candidate.
+`verification` may be an empty array. At run time Core builds the effective plan from the configured commands plus the architect's proposals for uncovered repositories; the plan is frozen in the graph state and reused by every verification and resume. A repository that neither covers gets its own standard check (`detectCheckCommand` in `src/agent-runtime/compact/environment.ts`: the `test` script of its `package.json` run with npm, pnpm or yarn by lockfile, `python3 -m pytest -q` for the whole suite, `go test ./...` or `cargo test`), because a plan that leaves one repository out is scoped and a scoped receipt never certifies the candidate.
 
 What happens when coverage is still missing depends on `hostBlockers`:
 - With `hostBlockers: true`, a plan with no command at all, or one that leaves a repository with no check, stops the `verify` piece as `blocked` before running anything. The `setup` blocker names the repositories and the check to add (`uncoveredRepositories` in its output). A host can route that outcome to its own path, for example Desktop's option to leave verification to CI.
@@ -83,7 +83,7 @@ For an authenticated endpoint, add `"apiKeyEnv":"MY_MODEL_API_KEY"` to its provi
 
 The configuration schema is [agent-runtime.schema.json](../schemas/agent-runtime.schema.json). `validateRuntimeConfig()` also checks relationships such as role-to-provider references and the review floors. Runtime configuration is separate from Desktop-owned profiles; it does not translate legacy profile routing into programmatic phases.
 
-The [integration contract](../integration-contract.json) is schema 5.14, API 1, legacy workflow 7 and role instructions 18. Its CLI operation catalog includes every machine operation, including offline `evaluate`; `help` is a presentation operation. This source also advertises engine 2, JSON definitions and the implemented piece catalog. Hosts must inspect the selected runtime's capabilities: older retained runtimes still report engine 1 and an empty piece catalog. Source capability support does not establish publication or rollout acceptance.
+The [integration contract](../integration-contract.json) is schema 5.22, API 1, legacy workflow 7 and role instructions 19. Its CLI operation catalog includes every machine operation, including offline `evaluate`; `help` is a presentation operation. This source also advertises engine 2, JSON definitions and the implemented piece catalog. Hosts must inspect the selected runtime's capabilities: older retained runtimes still report engine 1 and an empty piece catalog. Source capability support does not establish publication or rollout acceptance.
 
 Legacy resume identity is protected by `definitionFingerprint()` and `implementationWorkflowDefinition()`. The fingerprint fixture covers both normal and compact-developer transition budgets against the actual node descriptors, preserving declaration order, effects, retries and exits. Keep that fixture unchanged during additive engine work; existing runs must continue through their retained original runtime package.
 
@@ -177,6 +177,7 @@ Run and resume emit JSON lines: `workflow-event` (the durable ledger events; a s
 | `fork: 1` | `runtime fork` and `resume --invalidate` create a new run from a selected historical visit without modifying the original |
 | `forkIdempotency: 1` | `runtime fork --request-id` retries an interrupted fork safely (see [recovery](engine-v2/recovery.md)) |
 | `forkRouteOverrides: 1` | `runtime fork --route-overrides <file>` starts the next attempt of a settled run with roles moved to another provider (see [route overrides](#route-overrides)) |
+| `effortPreference: 1` | `effortMode: "preference" \| "required"` on role assignments, route overrides and prompt engines: a preferred effort the transport cannot confirm runs at the provider default instead of failing, a required one is refused only at admission, and every invocation records the applied effort (see [effort mode](#effort-mode)) |
 | `steeringInbox: 1` | `runtime signal --stdin` queues bounded operator messages claimed at the next AI attempt; `runtime cancel` is the idempotent cancellation inbox |
 | `pauseRuns: 1` | `runtime pause` asks a running workflow to stop cooperatively after its admitted attempts settle; the run is `paused` with a reason and resumable with `runtime resume` (see [Pausing a run](#pausing-a-run)) |
 | `hostTasks: 1` | The `host-task` piece pauses a definition on a machine interrupt for a host-owned effect; the host resumes it with `runtime resume --interrupt-id <id> --host-result <file>` (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#host-task), contract 5.11) |
@@ -187,6 +188,8 @@ Run and resume emit JSON lines: `workflow-event` (the durable ledger events; a s
 | `reviewTriage: 2` | A review `role-turn` (read role with `approved` and `issues`) moves issues the run cannot act on (host-only checks, regenerated lockfiles, frozen artifacts, criteria the person withdrew, and since version 2 findings the reviewer marked `[advice]` or `[out-of-scope]`) to the person's notes (`output.reviewNotes`) and re-judges a rejection made only of them once (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#role-turn), contract 5.17) |
 | `environmentRepairSignal: 1` | A failed `verify` output carries `environmentFailure: true` when the failure that survives the host's own repair is still environmental, so a host recipe can verify again after a correction role repaired the environment without changing the candidate (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#verify)) |
 | `machineInstalls: 1` | A blocker may name the exact machine-wide install (`install`, `tool`); with `machineInstalls: 'ask'` a write `role-turn` or `verify` asks the person once through an ordinary question interrupt (structured `options` and `data.kind: 'machine-install'`), the host runs the approved install outside the run and answers `installed`, and the node runs again (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#role-turn), contract 5.17) |
+| `verificationReverify: 1` | `verify` accepts `reverifyVars` and `personReverifyVars`: a recipe that sends a red result back on purpose names the `$vars` it sets to that result's receipt id; the requested visit does not count toward the no-progress stop when it fails the same way (at most three requests per identical failure) and a pass is recorded as `requested`, with who asked. Only a var listed in `personReverifyVars` (set from a person's own answer) lets a pass of a test the change owns through; any other request leaves it `intermittent` (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#verify)). Announced separately from `verificationFlakyConfirm` because the param was added after it |
+| `requirementTraceUntestable: 1` | `requirement-trace` accepts `untestableFrom`: requirements the author declared untestable are listed as `declaredUntestable` (outcome `attention`), never as a gap and never clean (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#requirement-trace)). Announced separately from `requirementTrace` because the param was added after it |
 | `unlimitedTurns: 1` | A role or engine without `maxTurns` runs with no turn limit (Claude gets no `--max-turns`; Codex, Gemini, Kimi and OpenAI-compatible loops stop counting). Older Cores applied a default of 100. Timeouts and cost budgets still bound the run |
 | `scopedRecovery: 1` | `runtime recovery --context <json> --stdin` (see [Scoped recovery API](#scoped-recovery-api)) |
 | `hostBlockers: 1` | The `verify` piece classifies host preconditions and environment failures before a correction round, repairs the environment once, and exposes a structured `blocker` (`kind`, `reason`, `command`, `args`, `cwd`, `requiredAction`) in its output; `hostBlockers: true` adds the `blocked` outcome and `end.blockerFrom` copies the blocker into `completion.blocker` |
@@ -227,6 +230,8 @@ Verification failures return to the fixer. `limits.maxAttempts` bounds fixer inv
 
 A verification command without its own `timeoutMs` runs for at most 15 minutes (`DEFAULT_VERIFICATION_TIMEOUT_MS`): tests, lint and type checks. An admitted proposal that runs a repository script (an acceptance check such as an uncached container build, migrations and a restart) gets 60 minutes (`ACCEPTANCE_SCRIPT_TIMEOUT_MS`). Either way, a command that prints nothing for 5 minutes is stopped (`SPECRAILS_VERIFY_IDLE_TIMEOUT_MS`, guardrail `verify-idle-timeout`).
 
+Both bounds count the time the machine was awake. A machine that sleeps in the middle of a suite did not let it run for that long, so the suspended time is left out, the silence bound restarts at the resume, and the live log says so (`[specrails] the machine was suspended for about …`). A command stopped by a bound carries a typed `limit` on its command receipt (`reason`: `total_timeout`, `idle_timeout` or `deadline_exhausted`, with `limitMs`, `awakeMs`, `suspendedMs` and `suspensions`), and any command that ran across a sleep carries `suspendedMs`. The reason of a time-limit stop does not claim a re-run will stop the same way: the same stop comes from a suite slower than its limit, from a hang and from a machine busy with other work.
+
 ## Environment facts
 
 Every role's repository reference starts with environment facts the host measures for the checkout (`environment-facts.ts`, capability `environmentFacts: 1`), cached for ten minutes:
@@ -251,6 +256,25 @@ The person keeps using the machine while a run works, so nothing a run starts ma
 | `NODE_OPTIONS=… --require <core>/dist/pipeline/electron-headless-guard.cjs` | A defensive layer for projects that do not honour the variable yet. Plain Node passes it on to asynchronously spawned children that still carry `SPECRAILS_HEADLESS=1` (Playwright's Electron launcher drops `NODE_OPTIONS`); in an Electron main process it creates windows hidden, then shows them without activation, transparent and click-through, makes `show`/`focus`/`moveTop`/`app.focus` non-activating and hides the Dock icon. Rendering, input, `capturePage` and Playwright keep working, and `isVisible()` stays true, so UI tests still run for real. |
 
 `CI` is deliberately not set: it changes test runners' retries, reporters and watch modes. An explicit `SPECRAILS_HEADLESS=0` in the host environment opts out. Not covered: apps started through LaunchServices (`open`), native toolkits other than Electron (Tauri, Qt, SwiftUI) unless the project honours the variable, Linux window opacity, and a test that launches Electron with an environment that drops `SPECRAILS_HEADLESS`. Roles are told the same rules in their boundaries.
+
+## Verification environment boundary
+
+A verification command runs the project's own code: a test suite, a build, a harness. The process that starts it carries the variables its host uses to operate the live installation, so a checked program that inherited them could talk to, or write into, the running installation instead of its own fixtures (a suite that resolves the Specrails home would overwrite the real one). Every command that goes through `executeCheck` in `src/pipeline/pipeline-state.ts` (`verifyPipeline`, `executeVerification` and the receipt-less `executeVerificationCommand` behind the engine's `shell` piece) therefore gets an environment built by `verificationEnvironment`, and so does the compact developer's group check (`runGroupCheck` in `compact/environment.ts`), which runs the repository's suite between task groups with a scratch home of its own in the system temporary directory:
+
+| Variables | Treatment |
+| --- | --- |
+| Agent transport identity (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `AI_AGENT`, …; `TRANSPORT_ENV_KEYS`) | Withheld |
+| `SPECRAILS_REGISTRY_HOME` | Redirected to an empty scratch home, `<backlogRoot>/.specrails/pipeline/<runId>/verification-home/<execution>`, created for that one execution and removed when it ends. It is never inherited and never left unset: without it a program resolves the user's home directory |
+| `SPECRAILS_HEADLESS`, `SPECRAILS_BROWSE`, `SPECRAILS_BROWSE_EVIDENCE`, `SPECRAILS_RUN_PORT`, `SPECRAILS_RUN_PORT_RANGE_START`, `SPECRAILS_RUN_PORT_RANGE_END`, `SPECRAILS_REPO_DIR`, `SPECRAILS_REPOSITORIES` (`VERIFICATION_HOST_PASSTHROUGH_ENV_KEYS`) | Inherited: the headless contract, the host browser tool, the port block leased to the run and the run's own checkouts (the browser tool reads them to decide which `file://` roots belong to the run) |
+| Every other `SPECRAILS_*` variable | Withheld. This covers the host's control and MCP ports, capability tokens, log directory, the run's journal, manifest, backlog, state and profile paths, bundled runtime paths and feature switches, and any variable a later host version adds: the namespace fails closed, so a new host variable is withheld until it is added to the list above |
+| Everything else (`PATH`, `HOME`, `PORT`, provider and application configuration) | Inherited |
+| `env` of the check definition | Applied last and always delivered, for any name. It is a recorded input of the check (`environmentOverrideKeys`, `environmentOverridesHash`), so a project that needs one of the withheld names in a check declares it there |
+
+Receipts bind what a check can observe. `environmentKeys` and `environmentHash` cover the inherited variables only: a withheld host variable cannot change a result, so changing it does not invalidate a receipt. The scratch home is engine-owned and identified by the policy name `environmentPolicy: "hermetic-host-v1"`; its per-execution path is not part of the hash, so reuse within a run and across runs keeps working. A receipt recorded under the previous policy (`isolated-transport-v1`, when checks still inherited the host variables) is not valid evidence for the current environment: inspection reports `Verification environment policy changed; run full verification again`, and snapshot reuse does not take a success from it.
+
+Limits: the boundary covers variables. A program that writes under `os.homedir()` without consulting `SPECRAILS_REGISTRY_HOME`, or that finds the host by a fixed port or path, is not contained by it. The agent processes Core starts (`agentProcessEnvironment`) are a separate boundary and still inherit the host's `SPECRAILS_*` variables; so do the planned dependency installs and the Playwright browser probes and downloads of `compact/environment.ts`, which run package managers rather than the project's suite.
+
+An agent's verification proposal cannot reopen the boundary: `admitVerificationProposals` ignores a proposal whose `env` names a withheld `SPECRAILS_*` variable. Only a configured check may declare one.
 
 ## Questions and approvals
 
@@ -382,7 +406,7 @@ Every OpenSpec requirement has a stable id and tests claim the requirements they
 
 | Location | Content |
 | --- | --- |
-| `<backlogRoot>/.specrails/pipeline/<runId>/spec-trace.json` | `{schemaVersion:1, generatedAt, changes, evidence: "receipt", receiptId, requirements, demonstrated[{id, name, tests}], undemonstrated[{id, name, reason, tests}], untagged[{tag, repositoryId, file, line, form}], touched, touchedUndemonstrated, scannedFiles}`. Desktop shows "Requirements demonstrated `demonstrated.length`/`requirements`" from it. |
+| `<backlogRoot>/.specrails/pipeline/<runId>/spec-trace.json` | `{schemaVersion:1, generatedAt, changes, evidence: "receipt", receiptId, requirements, demonstrated[{id, name, tests}], undemonstrated[{id, name, reason, tests}], untagged[{tag, repositoryId, file, line, form}], touched, touchedUndemonstrated, scannedFiles, truncated}` (`truncated`, since contract 5.21: a repository holds more test files than the scan bound of 20,000, or a test file was unreadable or larger than 1 MiB, so an absent tag may sit in a file that was not read). Desktop shows "Requirements demonstrated `demonstrated.length`/`requirements`" from it. |
 | `runtime-result.specTrace` (engine 1 `runtime run`/`resume`) | The same report, or `null` before the first passing verification. |
 
 **From the CLI or CI.**
@@ -460,7 +484,7 @@ A run that ends `failed` or `blocked` reports why in one typed record, so a host
 | `provider_unavailable` | The provider's service, or the network to it, failed for a moment and kept failing through the CLI executor's retries (contract 5.17): Codex's `workspace routing discovery failed` or `timed out`, `stream disconnected before completion`, `exceeded retry limit, last status: 5xx`, an overloaded API, a reset connection. Nothing about the work is wrong. `detail` names the provider's words; `resumablePhase` reruns the same step. A host continues the run after a short wait |
 | `environment` | The host environment cannot run verification: credentials, toolchain, a failing setup command, non-deterministic generated output, edits outside the scope |
 | `blocked` | A configured limit stopped the run: baseline characterization, attempt or budget limits, a reviewer rejecting the same change |
-| `timeout` | The total execution or active-duration limit elapsed, or a verification command hit its total or silence limit (`detail` names which) |
+| `timeout` | The total execution or active-duration limit elapsed, or a verification command hit its total or silence limit (`detail` names which). Limits count awake time: machine sleep is left out and named in `detail` |
 | `tool_inactivity` | The agent produced no tool call, reply or usage within the idle limit |
 | `crash` | The provider process, endpoint, lease or storage failed under the run |
 | `incomplete_tasks` | The run ended with approved tasks still unticked (a stall or an exhausted implementation budget). `incompleteTasks` (contract 5.15) names them, at most 20 |
@@ -476,9 +500,133 @@ A role turn that ends without its required OpenSpec steps is never failed at onc
 
 `write_artifact` takes the change-relative path (`proposal.md`, `design.md`, `specs/<capability>/spec.md`, `tasks.md`). It also accepts the repository-relative (`openspec/changes/<change>/proposal.md`) or absolute spelling of the same file of this change. A refused call says what to send instead: missing content, an artifact over 256 KB, or the accepted paths.
 
-A provider CLI that fails on a transient outage of its own service before its turn did any work (no tool call or reply was streamed) is re-run by the CLI executor after 15 s and again after 45 s, and the role's live output says so (`codex service unavailable (…); retrying in 15 s`). A turn that already did work is never re-run by the executor. When the outage outlasts the waits, the executor fails with error code `provider_unavailable` and the run is classified `provider_unavailable`, not `crash`. A usage limit (`provider_limit`) or a signed-out CLI (`environment`, including Codex's `workspace routing discovery unauthorized`) is never treated as an outage.
+A provider CLI invocation that fails before the provider did any work is re-run by the CLI executor after 15 s and again after 45 s (the outage case always; the dead-launch case when the run's configuration sets `resilience.launchRetry`, see [Resilience switches](#resilience-switches)), and the role's live output says so (`codex service unavailable (…); retrying in 15 s`, `claude stopped before doing any work (exit 1, no diagnostic); launch retry 1 of 2 in 15 s`). This is the launch retry (capability `launchRetry`), and the executor is the only layer that owns it. Two cases are re-run:
 
-A fatal argument or configuration error (a run that never started) carries no classification. The capability is announced as `failureClassification: 4` by `runtime api` and as `agentRuntime.failureClassification` in `integration-contract.json` (since schema 5.8; version 2 in 5.15, version 3 with `workflow_protocol` in 5.16, version 4 with `provider_unavailable` in 5.17). The change is additive: a host that does not know the field ignores it, and an older Core never emits it.
+- a transient outage of the provider's own service that refused the turn (no model turn, no tool call started);
+- a provider process that died at launch without reporting a failure in its own protocol: no model turn, no tool call started, no reply text, no output token, no failure event and no terminal result. A failed MCP bridge handshake and an exit with no diagnostic are this case.
+
+"No work" is read from the invocation's own stream record, never from the error text, so the retry is safe for a write role too: such an invocation cannot have changed the candidate. A turn that did any work is never re-run by the executor, and neither is a deterministic failure: a usage limit (`provider_limit`), a signed-out CLI, a configuration problem (a missing key, an untrusted project configuration that is the error and not Codex's start-up warning) or a failure the provider reported in its protocol. When the outage outlasts the waits the executor fails with error code `provider_unavailable` (classified `provider_unavailable`, not `crash`) and the message gains the sentence `The provider stayed unavailable through N retries.`, which the engine's node retry reads so it does not wait for the same outage again; when a launch keeps failing it fails with `launch_failed`. The failure message otherwise keeps its form (`<provider> execution failed (exit N). <diagnostic>`), so `kind` stays what an older host maps. A signed-out CLI now fails with error code `provider_auth` and a configuration problem with `provider_configuration`, with the same message as before. `CliExecutor` option `launchRetry: false` keeps only the outage retry.
+
+A fatal argument or configuration error (a run that never started) carries no classification. The capability is announced as `failureClassification: 5` by `runtime api` and as `agentRuntime.failureClassification` in `integration-contract.json` (since schema 5.8; version 2 in 5.15, version 3 with `workflow_protocol` in 5.16, version 4 with `provider_unavailable` in 5.17, version 5 with the typed cause below). The change is additive: a host that does not know the field ignores it, and an older Core never emits it.
+
+### Typed stop record
+
+Since `failureClassification: 5` the failure record also carries the typed cause: `code`, `nodeId`, `attempt`, `retryable` and `actor`. `kind` stays the coarse family; a host that ignores the new fields loses nothing.
+
+Every run that is not running, whatever its status, also carries one stop record (capability `stopRecord`): `runtime-result.stop`, and the same record from `stopOfRun(directory)` for a later reader. It covers `failed`, `blocked`, `interrupted`, `cancelled`, `paused` and `succeeded`:
+
+```json
+{ "code": "idle_timeout", "nodeId": "developer", "attempt": 1, "retryable": true, "actor": "host", "detail": "Agent produced no output for 900000 ms (idle timeout)" }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `code` | One value of the closed list below |
+| `nodeId` | The node path (engine 2) or step id (engine 1): the failing or interrupted node, the end node, or the node that asks |
+| `attempt` | The physical attempt of that node's visit |
+| `retryable` | Running the same step again, with nothing changed by a person, can succeed. `unknown` is never retryable |
+| `actor` | Who has to act for the work to go on: `engine` (nobody, the run finished), `host` (the host can continue on its own: resume, recover, re-run the step), `provider` (the provider's service has to recover; the host waits and retries), `person` (a person must decide or repair something) |
+| `cause` | The raw error code when it is another word than `code` (`timeout`, `provider_spawn_error`, `owner_lost`), or `text:<kind>` when no typed code existed and the cause was read from the run's sentences |
+| `reason` | An end node's declared reason, or a pause reason, passed through verbatim (at most 600 characters) |
+| `detail` | One bounded sentence for display. Never parse it |
+
+| `code` | When | `actor` | `retryable` |
+| --- | --- | --- | --- |
+| `succeeded` | The run reached a success end | engine | no |
+| `question` | The run waits for a person's answer, approval or gate | person | no |
+| `host_task` | The run waits for an effect only the host can perform | host | no |
+| `paused` | A requested pause; `reason` is the pause reason | host | yes |
+| `idle_timeout` | The provider went silent for the idle limit, a tool-call window included | host | yes |
+| `total_timeout` | A role turn reached its total execution limit (error code `timeout`) | host | yes |
+| `output_limit` | The provider's output passed the transport's cap | host | yes |
+| `max_turns` | The provider reached the configured turn limit | person | no |
+| `provider_unavailable` | The provider's service, or the network to it, failed for a moment | provider | yes |
+| `provider_execution_error` | The provider failed after its turn had started work, for no reason Core can type (also the API executor's `provider_request_error`) | provider | yes |
+| `incomplete_response` | The provider exited without a final result | provider | yes |
+| `provider_limit` | A usage, rate or quota limit; retryable after the reset | provider | yes |
+| `provider_auth` | The provider CLI is signed out or its credentials expired | person | no |
+| `provider_configuration` | A deterministic configuration failure: CLI not installed, missing key, unsupported capability or limit, untrusted project configuration | person | no |
+| `launch_failed` | The invocation failed before any work and kept failing through the launch retries | provider | yes |
+| `invalid_role_output` | The reply did not match the role's schema after the repair turn and the re-emit turn | host | yes |
+| `workflow_protocol` | The role skipped its required OpenSpec steps, also after the corrective turn | host | yes |
+| `definition_invalid` | The definition, a parameter, an expression, a template or a piece outcome is invalid | host | no |
+| `engine_error` | An engine invariant failed (missing completion, corrupt storage, terminal conflict), a piece met a state its tooling should never produce (`openspec_invalid_output`, `invalid_piece_output`), or a reply to an interrupt was not acceptable (`invalid_resume`) | host | no |
+| `lease_lost` | Another owner took the run, or the owning process died mid-attempt | host | yes |
+| `recover_required` | An interrupted write attempt needs `--recover` before the run continues | host | yes |
+| `cancelled_by_signal` | The owning process was told to stop | host | no |
+| `cancelled_by_person` | Cancellation was requested through `runtime cancel` | person | no |
+| `budget_exhausted` | The run's own budget (tokens, cost, active duration, transitions) is spent | person | no |
+| `retry_exhausted` | The visit used every physical attempt the definition allows | person | no |
+| `verification_failed` | The change does not pass verification (also the verify node's own stop after three identical failures on an unchanged candidate, `cause: "verification_no_progress"`), or a node requires the verified, reviewed candidate and there is none or it is another one (`unverified`, `unverified_candidate`, `candidate_changed`) | person | no |
+| `verification_environment` | Verification cannot run in this environment | person | no |
+| `verification_timeout` | A verification command reached its own limit | host | yes |
+| `host_blocker` | A role or the host reported a precondition only the host or the person can repair; also a failed OpenSpec command (`openspec_command_failed`), a failed host task (`host_task_failed`) and a derivation with no change to derive (`empty_change_set`) | person | no |
+| `budget_stop` | A recipe budget stopped the run (the end node declares it, or its id ends in `exhausted` or names a `budget`) | person | no |
+| `scope_decision` | The run stopped for a person's scope decision (end node `scope-decision`) | person | no |
+| `policy_end` | Another deliberate policy end the recipe declares, or a decider that stopped on its own no-progress bound (`cause: "no_progress"`) | person | no |
+| `recipe_end` | A failure end with no typed code: `nodeId` is the end node and `reason` its sentence | person | no |
+| `unknown` | No documented signal explains the stop. Never continue it automatically | person | no |
+
+The record is a pure function of what the run already stored: what it waits for, a success end, the end node's own declaration, the run-level typed error, then the failing or interrupted attempt's typed error. Text is read only where a provider CLI reports its cause as a sentence and nothing typed exists (a limit, a sign-in, a configuration problem, an outage), and for a run whose error is a sentence without a code (engine 1, a piece that threw a plain error); the second case is marked `cause: "text:<kind>"`. The engine's own facts are never guessed: the stopping process records who cancelled and which engine limit ended the run, and writes the record on the run's `workflow_failed` or `workflow_cancelled` event (`payload.stop`), so the ledger alone answers why.
+
+A write node that a limit or a lost lease cut mid-work stays `interrupted`, as before, and resuming it still needs an authorized recovery. Its record now names the cause and is `retryable: true` with `actor: "host"`, so a host can continue it without a person. A deterministic cause (`provider_auth`, `provider_configuration`) never becomes retryable because the run was interrupted.
+
+Every error code a piece can end its node with has a stop code (a test fails for one that has none), so a node that failed with no route is recorded with its `nodeId`, its `attempt` and the piece's own message in `detail`; the raw code is in `cause`. A code Core does not know still keeps the node and the attempt, with `code: "unknown"`.
+
+An end node's completion may carry `stopCode` (`budget_stop`, `scope_decision`, `policy_end`, `recipe_end`, `host_blocker`, `verification_failed`, `budget_exhausted`); it then decides `code`. Without it the end node's id is the recipe's identifier of the end and its reason is passed through unparsed.
+
+### Node retry
+
+A node's `retry` object declares the engine's retry: `maxAttempts` (default 2 for a node that calls a provider, else 1), `backoffMs` (default 5000, doubled per attempt) and `retryOn`. The default `retryOn` is unchanged (`idle_timeout`, `provider_request_error`), so a definition that says nothing behaves as before. Since capability `nodeRetryCodes` a definition may also list the codes a provider CLI really fails with: `provider_unavailable`, `provider_execution_error`, `incomplete_response`. An outage is waited for by one layer only: a `provider_unavailable` whose message ends with `The provider stayed unavailable through N retries.` already used the CLI executor's own waits and is not retried by the node; one that cut a turn after it did work was not retried by the executor, and a read node that lists the code runs that turn again. A usage limit the provider only words (`provider_execution_error` with the limit sentence) is not retried either.
+
+- Only a `read` node is retried. Its failed attempt left nothing behind, so the next attempt is a fresh full turn with the same request, never a shortened re-ask.
+- A `write` node that fails mid-work is never re-run by the engine, whatever its `retryOn` lists, unless it is a role turn that opts into [write-turn recovery](#write-turn-recovery).
+- A deterministic failure is never retried, whatever the definition lists: a signed-out CLI, a configuration problem, an unsupported capability, a spent turn or budget limit.
+- `launch_failed` is never retried by a node and is not accepted in `retryOn`: the executor's launch retry already retried it, so one failure is never retried by two layers.
+- The bound is per visit and stored in the ledger: a resume replays a retried node from its committed attempts and never spends another one.
+
+### Write-turn recovery
+
+Capability `writeTurnRecovery`. A `role-turn` node whose role writes may set `retry.writes: "continue"`:
+
+```json
+"retry": { "writes": "continue", "maxAttempts": 2, "backoffMs": 5000 }
+```
+
+When a transient failure cuts such a turn off (`provider_unavailable`, `provider_execution_error`, `incomplete_response`, `idle_timeout` or `provider_request_error`; `retryOn` narrows the list and may name no other code), the engine opens another attempt of the same node on the tree as it is. Without the field nothing changes.
+
+- The turn's first attempt records a checkpoint before anything can write: the candidate hash and a digest of the artifact paths that hash leaves out (the OpenSpec change). It writes nothing to git. Files git ignores are not compared.
+- Nothing changed since the checkpoint: the same turn runs again. Something changed: the task also says that an earlier attempt was interrupted, that its partial edits are in the worktree, to inspect them with `git status` and `git diff` and finish, and never to assume they are complete. Operator messages the interrupted attempt received are given again, and a question the person already answered is not asked twice.
+- `maxAttempts` (default 2) bounds the visit's physical attempts, across resumes. An attempt a usage limit refused does not count.
+- Never continued: a cancellation, a usage limit (it holds), a sign-in or configuration failure, the total time limit, an output or turn limit, an invalid reply, `launch_failed`, an outage the CLI executor already waited for, or a run that would not admit another attempt (its budget, with what calls of unknown usage still reserve, or `failFast`). Those, and the last attempt, end as without the field. A process that dies mid-attempt still leaves an interrupted write that needs an authorized recovery.
+- The interrupted attempt stays `failed` in the ledger with its usage. It commits no output, and each admission of the turn drops the verified state as any write does, so the gates after the node judge only the finished tree. Artifact access is the same on every attempt.
+- A host sees `step_retrying` and then `step_continued` (`previousAttempt`, `code`, `treeChanged`), and `state.continuations` in `runtime status`. The continued attempt stays in `recentFailures` with `continued: true` and is never reported as the cause of a later stop.
+
+### Structured replies
+
+A role's structured reply is validated by the host on every provider. Three steps stand between a malformed reply and an `invalid` turn:
+
+1. On Codex the role's schema also constrains a resumed turn when the installed CLI lists `--output-schema` for `codex exec resume` (probed once per process; `runtime capabilities` reports `schemaOnResume: true` for such a transport). An older CLI resumes unconstrained, as before.
+2. One repair turn in the role's own session (unchanged).
+3. One fresh re-emit turn (capability `structuredReemit`, only when the run's configuration sets `resilience.structuredReemit`; without it the reply is `invalid` after step 2, as before). A new session with read access, no role instructions, no artifact access and no OpenSpec binding is given the invalid reply and must re-emit it in the schema, with no new work. It answers `{"impossible": [...], "result": {...}}`: a value the reply does not state, or states outside an enumeration, goes in `impossible` and the reply stays invalid. The host then checks that every verdict of the re-emitted object, at any depth, is in the reply it came from: every boolean (`true` or `false`), number and enumerated string, and the length of every list, because a dropped finding or an invented score decides a review as much as `approved` does. When the reply is a JSON object, a value is grounded by the same value at the same place in it and a list by a list of the same length there. A top-level value may also be grounded by the reply's text: a boolean needs the reply to state it (`approved: true`) and nowhere to state the opposite, an enumerated value needs that exact word and no other value of the same enumeration, a number needs that number. A list in a reply that is not JSON cannot be counted and is never grounded. The role's own validation still decides, and no value is coerced. An accepted re-emitted value is flagged on the node output (`evidenceFlags: ["structured_reemit"]`). The turn is on the record: a line in the run log, its usage, and a provider invocation with `kind: "repair"` and the route reason `Fresh read-only re-emit of an invalid structured reply`.
+
+A turn that submitted several different structured results is ambiguous rather than malformed and is not re-emitted. A re-emit turn that itself fails (a provider outage, a transport without a read-only mode) leaves the reply invalid with its own cause, error code `invalid_role_output`.
+
+### Resilience switches
+
+Three recovery behaviours of a role turn are opt-in, so a host that does not ask for them gets exactly the behaviour of a Core that predates them. They live in the runtime configuration and each is announced by a capability of the same name in `runtime api`:
+
+```json
+{ "resilience": { "launchRetry": true, "structuredReemit": true, "toolIdleWindow": true } }
+```
+
+| Switch | Capability | Effect when `true` |
+| --- | --- | --- |
+| `launchRetry` | `launchRetry: 1` | The CLI executor also re-runs (15 s, 45 s) an invocation whose provider process died before any work, for read and write roles; when spent, the step fails with `launch_failed`. Without it only a provider outage is waited for. |
+| `structuredReemit` | `structuredReemit: 1` | A structured reply still invalid after its repair turn gets the one fresh read-only re-emit turn described under [Structured replies](#structured-replies). An accepted re-emitted value is flagged on the `role-turn` output as `evidenceFlags: ["structured_reemit"]`. |
+| `toolIdleWindow` | `toolIdleWindow: 1` | While a tool call a CLI role started has produced no further output, the silence limit is the longest configured verification or setup command timeout (default 15 min) plus 2 min, at most 60 min, instead of the plain idle limit. See [Time and output limits of a role turn](#time-and-output-limits-of-a-role-turn). |
+
+An older Core rejects the unknown `resilience` key, so a host sends a switch only when the capability is advertised. Every switch defaults to `false`. The typed error codes `provider_auth` and `provider_configuration`, the typed stop record and the awake-time limits are not switches: they change no outcome of a run that was not asleep.
 
 ## Route overrides
 
@@ -493,7 +641,7 @@ specrails-core runtime resume --context <json> --route-overrides moves.json
   "routes": { "developer": { "provider": "claude", "model": "haiku", "effort": "low" }, "fixer": { "provider": "claude", "model": "haiku" } } }
 ```
 
-- `routes` names roles (`architect`, `developer`, `reviewer`, `fixer` or a configured custom role) and their new `provider`, optional `model` and `effort`. The moved selection keeps only the role's `maxTurns`; `escalation` and `thinking` belong to the old engine. An unknown role is `invalid_route_override`.
+- `routes` names roles (`architect`, `developer`, `reviewer`, `fixer` or a configured custom role) and their new `provider`, optional `model` and `effort`. An `effort` may carry `effortMode` ([effort mode](#effort-mode)): a `required` level the new transport does not confirm refuses the override, a `preference` never does. The moved selection keeps only the role's `maxTurns`; `escalation` and `thinking` belong to the old engine. An unknown role is `invalid_route_override`.
 - `providers` may add CLI connections (`{ id, kind: "cli", cli }`) the frozen configuration lacks. API connections cannot be added.
 - The frozen request (`agent-runtime-request.json`, the ledger's `request_json`) is never rewritten. The accepted request is a durable `routes_overridden` ledger event, also streamed as a `workflow-event`; every later admission of the run applies the recorded overrides in order on top of the frozen configuration and validates the result as a new run would (configured provider, confirmed effort).
 - The resumed run re-runs the stopped step on the new route; later steps of those roles use it too. Worktree, candidate and evidence are kept. A role session never carries across providers: the session identity includes the selection, so the moved role starts a fresh session with its full context.
@@ -546,6 +694,39 @@ The reviewer may anchor a finding to a place in the change with `acceptance.find
 | `limits.maxCostUsd` | Accepted by the built-in Claude executor through its native dollar limit; rejected by built-in Codex and OpenAI-compatible executors |
 
 Do not configure `maxCostUsd` for a mixed-provider run unless every selected custom executor can enforce the requested cap. An observed token limit cannot guarantee that an opaque CLI stops before spending those tokens. Provider spend is accounted the moment each call returns, so a pause or failure after a call never loses it. Unknown usage stays `null`; known spend is tracked as a lower bound, never fabricated as zero. Local endpoints can report zero cost, but absent billing data remains unknown.
+
+### Time and output limits of a role turn
+
+Every limit that can end a role turn counts awake time and has a typed cause.
+
+| Limit | Default | `AgentExecutionError.code` | `limit.reason` |
+|---|---|---|---|
+| Idle: no output (CLI) or no tool call, reply or usage (OpenAI-compatible) | 15 min for CLI providers | `idle_timeout` (CLI), `timeout` (OpenAI-compatible) | `idle_timeout` |
+| Idle while a tool call is in flight | the idle limit, unless the caller passes a longer tool window (hard ceiling 60 min) | `idle_timeout` | `tool_idle_timeout` |
+| Total execution | none for CLI providers unless `timeoutMs` is set | `timeout` | `total_timeout` |
+| Buffered stdout of one CLI turn | 8 MiB | `output_limit` | `output_limit` |
+| Stdout streamed by a truncating CLI turn | 256 MiB | `output_limit` | `stream_limit` |
+
+The tool window is installed only when the run's configuration sets [`resilience.toolIdleWindow`](#resilience-switches): the role invoker then passes the longest configured verification or setup command timeout plus 2 min, and the CLI executor marks each tool call the provider's stream announces. Without the switch no tool call is tracked and a silent turn ends with `limit.reason: idle_timeout` exactly as before.
+
+The codes are the ones hosts already map; the finer cause is `AgentLimitError.limit` (`limitStopOf(error)`), with the limit's value, the awake and silent time counted, and `suspendedMs` / `suspensions` when machine sleep was seen. The error message says the same in words.
+
+**Machine sleep.** Limits are measured by a ticker that never lets more than five seconds pass between two observations while the host runs (`AwakeWatch`, `src/agent-runtime/liveness-clock.ts`). An observation that arrives more than ten seconds after its timer was due means the host was suspended: that gap is not counted as elapsed or silent time, and the silence window restarts, because a provider needs a moment to notice the network is back. Where the timer clock itself stands still during sleep, the divergence from the wall clock reports the same resume. A machine that keeps dozing cannot keep a hung turn alive for ever: awake silence since the last real output is capped at twice the idle limit. `CliProcessOptions.onLimitEvent` reports each resume as `suspended_resume`, and `CliProcessResult.suspendedMs` / `suspensions` record it on a turn that completed. The clock is injectable (`CliProcessOptions.clock`, `OpenAICompatibleOptions.clock`, `executeVerificationCommand(…, { clock })`); `manualLivenessClock()` drives it in tests and sleep fixtures.
+
+**Tool calls.** A role that runs a long check inside its turn prints nothing while the check runs. `CliProcessOptions.liveness` hands the transport a control: `toolStarted()` marks the line just read as the start of a tool call, and until the next output line the silence limit is `toolIdleTimeoutMs`. `toolIdleWindowMs(idleTimeoutMs, longestCheckMs)` derives that window from the longest check the project allows plus a two-minute margin, never shorter than the idle limit and never longer than 60 minutes; without a known check it is the idle limit, so a stuck tool is not waited for longer than before. What each transport can signal:
+
+| Transport | Tool start | Tool end |
+|---|---|---|
+| Claude Code CLI (`stream-json`) | `assistant` message with a `tool_use` block | not reported as such; the next line (the `user` tool result or the next message) closes the window |
+| Codex CLI (`--json`) | `item.started` for shell, MCP, function and file-change items | not parsed as a tool end; the next line (normally `item.completed`) closes the window |
+| Gemini CLI (`stream-json`) | `tool_use` event | not parsed; the next line closes the window |
+| Kimi CLI print mode | assistant message with `tool_calls` | not reported; the next line closes the window |
+| Kimi ACP | `session/update` tool calls arrive as lines, so they reset the idle limit; the ACP transport does not mark tool starts today | same |
+| OpenAI-compatible | the host runs the tools: the tool event and the tool's return both reset the idle limit | the tool's return |
+
+The window is bound to output, not to a tool-end event, so stderr noise does not close it and any stdout line does. A turn stopped inside the window reports `tool_idle_timeout`.
+
+**Output cap.** By default a turn whose stdout exceeds 8 MiB ends with `output_limit`; every line read until then has reached `onLine`, so usage and the session id are kept. A caller that takes its totals from `onLine` can pass `outputOverflow: 'truncate'`: every line still reaches `onLine`, and the buffered result keeps the first whole lines (about 1 MiB) and a rolling tail of whole lines, so the session line and the terminal result line survive (`stdoutTruncated`, `stdoutDroppedBytes`, event `output_truncated`). A single line larger than the cap, or more than 256 MiB in one turn, still ends the turn, typed.
 
 ## Embed and extend
 
@@ -657,7 +838,7 @@ The summary contains `total` and `phases` (architect, developer, verify, reviewe
 - The Core host persists each completed provider call and its reported usage on the current attempt before continuing. A process killed inside an opaque provider call can still lose unreported usage; completed calls are not a hard upper bound on that provider's bill. In engine v2, the next fenced owner closes abandoned calls as interrupted and emits their unknown usage exactly once, retaining unreported budget reservations. Older attempts without invocation metadata show incomplete measurements rather than fabricated zeros.
 - Total execution duration accumulates active workflow time, excluding time parked for human approval between invocations. Phase time includes phase overhead; do not add agent time to phase time. A phase without an end timestamp has unknown duration.
 
-Role instructions are version 18 (`ROLE_INSTRUCTIONS_VERSION`). Frozen runs reject an incompatible instruction/runtime identity; finish them with their original Core version or start a new run. New metrics are additive and need no database migration.
+Role instructions are version 19 (`ROLE_INSTRUCTIONS_VERSION`). Frozen runs reject an incompatible instruction/runtime identity; finish them with their original Core version or start a new run. New metrics are additive and need no database migration.
 
 To evaluate the first efficiency changes, select a fixed set of representative tasks and reset each task to the same base revision. Keep provider/model settings and acceptance criteria fixed. Save status JSON for every run, including failures and manual recovery, and compare:
 
@@ -740,6 +921,10 @@ Advancement requires an observed official skill/instructions tool trace, nonempt
 Deterministic tests cover the real CLI, real stdio MCP, API function calls, adapter configuration, main-spec merging and interrupted archive recovery. Native model-backed end-to-end certification is a separate check; help/argv tests alone do not establish model behavior or support every installed CLI version.
 
 For developer and reviewer, the agent’s `load_skill` request also runs the official read-only `status` and `instructions apply` commands and returns their unmodified JSON under `planning`. Successful prerequisite queries are recorded with `via: load_skill`; failed or cancelled loading records no participation. The agent must still read the context files and implement or review according to the official skill. This avoids a redundant model correction solely for an omitted planning query; host validation does not count as role participation.
+
+For apply and verify roles the role invoker executes `load_skill` itself at the start of every turn and inlines the result under `## Host-loaded official apply|verify workflow`. That request carries `hostLoaded` on its OpenSpec context (per request only: it is not part of a saved context or of the session identity), and two things follow from it. The workflow binding states that the skill is already loaded and must not be loaded again, for built-in and custom roles and on both tool transports; a planner, or any request the host did not preload, keeps the binding that asks for the load. And the role's first `load_skill` after the host's returns `alreadyLoaded: true` with a note, the current `planning` and `savedProgress`, without the skill text; a second one returns the complete text, so a role whose context no longer holds the skill can always recover it. Each repeated load is still recorded as participation.
+
+Saved implementation progress is a handoff between write sessions, not evidence. The file keeps the `blockers` a session wrote, but every reader (`load_skill`'s `savedProgress`, `read_progress`) receives them as `previouslyReportedBlockers` together with a notice that gives the time they were recorded and requires each to be reproduced in the current turn before it is reported or acted on. They are relabelled rather than removed: a removed blocker that still holds would be rediscovered late or not probed at all, while a relabelled one costs one re-run of its command. The developer and fixer instructions say the same, and tell the role to write under `blockers` only what it reproduced in its own turn.
 
 Tool activity includes untruncated target paths and an explicit working directory when the provider supplies them. Desktop uses the admitted repository map to label multi-repository actions in persisted logs and narration; unknown targets stay unattributed and role identity does not imply a fixed repository.
 
@@ -831,6 +1016,25 @@ Optional schema-version-1 settings:
 These defaults are normalized once at admission and frozen. `full` disables the corresponding adaptive policy. Incremental context requires a compatible session and a transport that explicitly guarantees continuation. Claude CLI reports continuation as supported (a missing session fails explicitly), Codex CLI as supported with full context resent, Gemini CLI as unknown and Kimi as unsupported; stateless API transports cannot receive a partial packet. They receive full context. A smaller prompt in the offline continuation fixture does **not** imply the same saving on every provider.
 
 Each role optionally accepts `effort` and one `escalation: { model, effort? }` within the same provider. Query actual installed support with `specrails-core runtime capabilities --config config.json`; this never runs inference. Unknown effort support rejects an explicit value at admission. Omitting effort leaves the provider default. No economic tier is selected automatically.
+
+#### Effort mode
+
+Capability `effortPreference: 1` (contract 5.20). A role assignment (`agents.<role>`, `roles.<id>`, `fixer`), a route override (`routes.<role>`) and a prompt node's engine accept `effortMode: "preference" | "required"`. It says what happens when the transport cannot confirm the requested level, and it needs an effort to qualify (on a role it covers `effort` and `escalation.effort`). Unset means `required`.
+
+| | At admission (`runtime run`; a role moved by `--route-overrides` on resume or fork) | After admission (a resume, every role turn and prompt) |
+| --- | --- | --- |
+| `required` (default: an explicit choice) | An unconfirmed level refuses the run before anything is frozen or spent (`provider_capability_unsupported`) | Never refuses. A probe that cannot answer keeps the level the admission confirmed (`unverified`); a transport that now positively lacks it runs at the provider default (`provider-default`) |
+| `preference` (a host default) | Never refuses and is not probed | Never refuses. Confirmed: the level is sent; otherwise the role runs at the provider default (`provider-default`) |
+
+A `required` level used to be asserted again by every resume and every invocation, so a probe that failed after the run had started (for Codex the check depends on `codex debug models` or a cache file younger than 24 hours) failed a run that had already spent. It is now refused only where refusing is free. A level nobody admitted keeps the strict contract: a direct `ExecutorRegistry.execute` or executor call without `effortAdmitted` rejects an unconfirmed `required` effort as before. Each tier is confirmed the way it is sent: the base `effort` against the role's model, and `escalation.effort` alone against the escalation model (the base effort never travels with the escalation model, so an escalation without its own effort confirms nothing). The rules inventory's classification call is such a direct call: it carries the architect's effort with its mode, so a `preference` classifies at the provider default and an unconfirmed `required` level leaves the rules unclassified with the reason.
+
+Behaviour change for every host, with or without `effortMode`: the fixer engine (`fixer`, base and escalation tier) is now confirmed at admission together with the developer it stands in for. Its `required` effort used to be judged only when a correction round reached it, after the run had spent; a configuration whose fixer effort the transport cannot confirm is now refused at launch, including runs that would never have needed a correction round. Remove the fixer effort, pick a confirmed level or mark it `preference`.
+
+One decision per invocation: the executor registry settles the request (`settleEffort`, on capabilities memoised per process), hands the executor the applied level and nothing else, and reports the settlement to the caller. Each invocation that requested an effort records `role`, `requestedEffort`, `appliedEffort` (`null` = the provider default), `effortMode`, `effortOutcome` (`confirmed`, `unverified`, `provider-default`) and `effortReason` (`unsupported`, `unknown`, `not-listed`) in its durable record and in its `runtime-efficiency-event` (`kind: "role-context"`). An outcome other than `confirmed` is also said once in the run log (`agent-event`, text), for example `Reasoning effort: requested 'high' (preference), applied provider default (support not confirmed: codex-cli did not report its effort levels).` The efficiency summary's role rows carry `appliedEffort` and `effortOutcome` of the role's latest settled call.
+
+A host sends `effortMode` only when `runtime api` advertises the capability: an older Core rejects the unknown key. A host that never sends it keeps the `required` behaviour at admission, with the one change above: its fixer effort is confirmed at launch instead of at the first correction round.
+
+CLI capability probes (`<cli> --help`, and for Codex its resume help and model catalog) are memoised per process (`memoizedCliCapabilities`): one probe per provider, Codex model and binary/catalog environment, shared by concurrent role turns. Confirmed effort evidence is re-read after 10 minutes and an unconfirmed answer after 30 seconds; a later probe that cannot confirm does not at once replace effort evidence the process already confirmed, so a busy machine does not fail a running workflow. Only the effort answer is carried over (continuation is always the latest probe's), it is probed again every 30 seconds, and the third consecutive probe that cannot confirm replaces it, so a CLI that was removed or lost a level is reported as unconfirmed about a minute after the confirmed evidence expired. `resolveEffortSupport(selection, capability)` is the non-throwing form of the admission check: it returns `{ outcome: 'not-requested' | 'confirmed' | 'unconfirmed', requested, applied }` (plus `reason`, `transport` and `supportedEfforts` when unconfirmed) and `assertEffortSupported` keeps the strict rejection. `settleEffort` is the per-invocation decision built on both: it applies the request's [effort mode](#effort-mode) and whether the run was already admitted.
 
 Architect escalation is limited to the existing deepen pass. Developer escalation can begin on the third permitted candidate, after two failed outcomes; it adds no attempt to the configured limit. Reviewer escalation repairs malformed responses only, never a valid code rejection. Selected tiers and role session identities persist across interruption. All calls, including repairs, consume the existing budgets.
 

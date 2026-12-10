@@ -6,6 +6,7 @@ import { EngineError, type AttemptFrame, type DurableEngineEvent, type EngineUsa
 import { appendRunEvent, RunDatabase, type DatabaseRow } from './database.js'
 import { RunLease } from './lease.js'
 import { isProviderLimitError } from '../../failure-classification.js'
+import { remainingBudget } from '../budget.js'
 import { ControlInbox } from '../steering/inbox.js'
 
 export interface FrozenLedgerInput {
@@ -81,6 +82,17 @@ export class RunLedger {
       (budget.max_duration_ms !== null && duration >= Number(budget.max_duration_ms))) throw new EngineError('budget_exhausted', 'Run budget is exhausted')
   }
 
+  /** Whether one more attempt would be admitted once the current one counts as a failure (a requested pause is not a refusal: it resumes). */
+  admitsAfterFailure(): boolean {
+    if (this.options.failFast && Number(this.run().consecutive_failures) + 1 >= this.options.failFast) return false
+    // The next attempt also needs unreserved headroom: an attempt whose usage is unknown keeps its reservation.
+    const budget = this.db.get('budget', { run_id: this.runId })!, held = this.reservationStatus()
+    const limits = { ...(budget.max_tokens === null ? {} : { maxTokens: Number(budget.max_tokens) }), ...(budget.max_cost_usd === null ? {} : { maxCostUsd: Number(budget.max_cost_usd) }) }
+    const left = remainingBudget(this.usage(), limits, 0, { tokens: held.knownTokens, costUsd: held.knownCostUsd })
+    if (left.maxTokens === 0 || left.maxCostUsd === 0) return false
+    try { this.checkAdmission(); return true } catch (error) { if (error instanceof EngineError) return false; throw error }
+  }
+
   enter(input: NodeAdmission): AttemptFrame {
     return this.db.transaction('attempt-admitted', () => {
       this.lease.assert(this.token)
@@ -122,7 +134,7 @@ export class RunLedger {
       // reset and resumes, and that retry must not spend the visit's attempt budget (a second
       // refusal used to end the run as "Maximum physical attempts reached").
       const afterUsageLimit = !!prior && ['failed', 'interrupted'].includes(String(prior.status)) && isProviderLimitError(String(prior.error_code ?? ''), String(prior.error_message ?? ''))
-      if (attempt > input.retry.maxAttempts && !prior?.recovery_authorized && !afterUsageLimit) throw new EngineError('retry_exhausted', 'Maximum physical attempts reached for this visit')
+      if ((input.retry.continuesWrites ? this.spentAttempts(visit.visit_id as string, attempt) : attempt) > input.retry.maxAttempts && !prior?.recovery_authorized && !afterUsageLimit) throw new EngineError('retry_exhausted', 'Maximum physical attempts reached for this visit')
       const frame: AttemptFrame = { runId: this.runId, nodePath: input.nodePath, scope: input.scope, task: input.task,
         visitId: String(visit.visit_id), visit: Number(visit.local_visit), transition: Number(visit.global_transition), attemptId: randomUUID(), attempt, leaseEpoch: this.token.epoch }
       this.db.put('attempts', { attempt_id: frame.attemptId, visit_id: frame.visitId, run_id: this.runId, node_path: frame.nodePath, scope_id: frame.scope.id,
@@ -442,6 +454,31 @@ export class RunLedger {
   }
   writePieceState(frame: AttemptFrame, key: string, value: JsonValue): void {
     this.db.transaction('piece-state-updated', () => { this.assertFrame(frame); this.storePieceState(frame, key, value) })
+  }
+
+  /** `attempt` without the earlier attempts of its visit a usage limit refused: they did not use the visit's bound. */
+  spentAttempts(visitId: string, attempt: number): number {
+    const refused = this.db.sqlite.prepare("SELECT error_code,error_message FROM attempts WHERE visit_id=? AND attempt<? AND status IN ('failed','interrupted')").all(visitId, attempt)
+      .filter(row => isProviderLimitError(String(row.error_code ?? ''), String(row.error_message ?? '')))
+    return attempt - refused.length
+  }
+  answeredQuestions(visitId: string): Array<{ request: JsonValue; answer: JsonValue }> {
+    return this.db.sqlite.prepare('SELECT interrupt_id,payload_json,answer_json FROM interrupts WHERE run_id=? AND visit_id=? AND answer_json IS NOT NULL').all(this.runId, visitId)
+      .sort((a, b) => interruptOccurrence(String(a.interrupt_id)) - interruptOccurrence(String(b.interrupt_id)))
+      .map(row => ({ request: JSON.parse(String(row.payload_json)) as JsonValue, answer: JSON.parse(String(row.answer_json)) as JsonValue }))
+  }
+  /** The attempt of the same visit before this one, with the error it ended on. */
+  previousAttempt(frame: AttemptFrame): { attempt: number; code: string } | undefined {
+    const row = this.db.sqlite.prepare('SELECT attempt,error_code FROM attempts WHERE visit_id=? AND attempt<? ORDER BY attempt DESC LIMIT 1').get(frame.visitId, frame.attempt)
+    return row ? { attempt: Number(row.attempt), code: String(row.error_code ?? 'unknown') } : undefined
+  }
+  /** Write-turn recovery: what this attempt continues, with its durable event, once per attempt. */
+  recordWriteTurn(frame: AttemptFrame, key: string, value: JsonValue, event?: JsonValue): void {
+    this.db.transaction('write-turn-recorded', () => {
+      this.assertFrame(frame)
+      this.storePieceState(frame, key, value)
+      if (event !== undefined) this.event(frame, 'step_continued', event)
+    })
   }
 
   private sessionOwner(frame: AttemptFrame, ownerNodePath: string, key: string): string {

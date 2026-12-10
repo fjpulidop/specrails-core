@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -128,5 +128,208 @@ describe('toolchain checks next to configured checks', () => {
       ]
       expect(admitVerificationProposals(context(root), configured(root), refused, command => command)).toEqual([])
     } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
+describe('one subprocess appears once in the plan', () => {
+  // The shape that ran `npm test` twice per verify node: the check is configured without a cwd
+  // and the architect proposes it again with the checkout's absolute path.
+  const scripts = JSON.stringify({ scripts: { test: 'vitest run', 'test:e2e': 'playwright test' } })
+  const repo = () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'dedupe-'))
+    writeFileSync(path.join(root, 'package.json'), scripts)
+    mkdirSync(path.join(root, 'packages/api'), { recursive: true })
+    writeFileSync(path.join(root, 'packages/api/package.json'), scripts)
+    writeFileSync(path.join(root, 'check.sh'), 'exit 0\n')
+    return root
+  }
+  const context = (...repositories: Array<{ id: string; path: string; scope?: string[] }>) => ({ repositories: repositories.map(repository => ({ name: repository.id, ...repository })) }) as unknown as PipelineContext
+  const identity = <T>(command: T): T => command
+  const cleanup = (...roots: string[]) => { for (const root of roots) rmSync(root, { recursive: true, force: true }) }
+
+  it('drops a proposal that repeats a configured command with another spelling of the same directory', () => {
+    const root = repo()
+    try {
+      const planned = [{ repositoryId: 'app', command: 'npm', args: ['test'] }]
+      const repeats = [
+        { repositoryId: 'app', command: 'npm', args: ['test'] },
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: root },
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: realpathSync(root) },
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: root + path.sep },
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: '.' },
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: './' },
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: 'packages/..' },
+        { repositoryId: 'app', command: 'npm', args: ['test'], env: {} },
+      ]
+      expect(admitVerificationProposals(context({ id: 'app', path: root }), planned, repeats, identity)).toEqual([])
+      // The other direction: configured with the absolute path, proposed without one.
+      expect(admitVerificationProposals(context({ id: 'app', path: root }), [{ repositoryId: 'app', command: 'npm', args: ['test'], cwd: root }], [{ repositoryId: 'app', command: 'npm', args: ['test'] }], identity)).toEqual([])
+    } finally { cleanup(root) }
+  })
+
+  it('compares a symlinked checkout and its real location as one directory', () => {
+    const root = repo()
+    const link = `${root}-link`
+    try {
+      symlinkSync(root, link, 'dir')
+      const planned = [{ repositoryId: 'app', command: 'npm', args: ['test'] }]
+      expect(admitVerificationProposals(context({ id: 'app', path: link }), planned, [{ repositoryId: 'app', command: 'npm', args: ['test'], cwd: realpathSync(root) }], identity)).toEqual([])
+    } finally { cleanup(link, root) }
+  })
+
+  it('keeps a nested directory distinct from the root and dedupes its own spellings', () => {
+    const root = repo()
+    try {
+      const planned = [{ repositoryId: 'app', command: 'npm', args: ['test'] }]
+      const nested = { repositoryId: 'app', command: 'npm', args: ['test'], cwd: 'packages/api' }
+      const proposals = [
+        nested,
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: path.join(root, 'packages', 'api') },
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: './packages/api/' },
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: root },
+      ]
+      expect(admitVerificationProposals(context({ id: 'app', path: root }), planned, proposals, identity)).toEqual([nested])
+      // Configured in the nested package: the root run is another command, the nested one is a repeat.
+      expect(admitVerificationProposals(context({ id: 'app', path: root }), [nested], [{ repositoryId: 'app', command: 'npm', args: ['test'], cwd: path.join(root, 'packages/api') }, { repositoryId: 'app', command: 'npm', args: ['test'] }], identity))
+        .toEqual([{ repositoryId: 'app', command: 'npm', args: ['test'] }])
+    } finally { cleanup(root) }
+  })
+
+  it('resolves a missing cwd to the scope directory of a scoped repository', () => {
+    const root = repo()
+    try {
+      const scoped = context({ id: 'app', path: root, scope: ['packages/api'] })
+      // Configured commands reach admission scope-defaulted; a raw one without cwd runs in the same place.
+      const planned = [{ repositoryId: 'app', command: 'npm', args: ['test'], cwd: 'packages/api' }]
+      const proposals = [
+        { repositoryId: 'app', command: 'npm', args: ['test'] },
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: path.join(root, 'packages/api') },
+      ]
+      expect(admitVerificationProposals(scoped, planned, proposals, identity)).toEqual([])
+      expect(admitVerificationProposals(scoped, [{ repositoryId: 'app', command: 'npm', args: ['test'] }], proposals, identity)).toEqual([])
+    } finally { cleanup(root) }
+  })
+
+  it('never merges the same command across repositories', () => {
+    const app = repo()
+    const api = repo()
+    try {
+      const both = context({ id: 'app', path: app }, { id: 'api', path: api })
+      const planned = [{ repositoryId: 'app', command: 'npm', args: ['test'] }, { repositoryId: 'api', command: 'npm', args: ['run', 'test:e2e'] }]
+      const proposals = [
+        { repositoryId: 'app', command: 'npm', args: ['test'], cwd: app }, // repeat in app
+        { repositoryId: 'api', command: 'npm', args: ['test'] }, // new in api: only app runs it
+        { repositoryId: 'api', command: 'npm', args: ['test'], cwd: api }, // repeat of the previous proposal
+        { repositoryId: 'api', command: 'npm', args: ['run', 'test:e2e'], cwd: '.' }, // repeat in api
+        { repositoryId: 'app', command: 'npm', args: ['run', 'test:e2e'] }, // new in app: only api runs it
+      ]
+      expect(admitVerificationProposals(both, planned, proposals, identity)).toEqual([
+        { repositoryId: 'api', command: 'npm', args: ['test'] },
+        { repositoryId: 'app', command: 'npm', args: ['run', 'test:e2e'] },
+      ])
+    } finally { cleanup(app, api) }
+  })
+
+  it('dedupes proposals of a repository without configured checks among themselves', () => {
+    const root = repo()
+    try {
+      const proposals = [
+        { repositoryId: 'app', command: 'npx', args: ['vitest', 'run'] },
+        { repositoryId: 'app', command: 'npx', args: ['vitest', 'run'], cwd: root },
+        { repositoryId: 'app', command: 'npx', args: ['vitest', 'run', '--coverage'] },
+      ]
+      expect(admitVerificationProposals(context({ id: 'app', path: root }), [], proposals, identity)).toEqual([proposals[0], proposals[2]])
+    } finally { cleanup(root) }
+  })
+
+  it('keeps commands that differ in executable, arguments or environment', () => {
+    const root = repo()
+    try {
+      const planned = [{ repositoryId: 'app', command: 'npm', args: ['test'] }]
+      // No configured check for this repository in the second call, so arbitrary executables are admitted
+      // and only the identity decides.
+      const variants = [
+        { repositoryId: 'app', command: 'env', args: ['SPECRAILS_HEADLESS=1', 'npm', 'test'], cwd: root }, // env-prefixed: another executable
+        { repositoryId: 'app', command: 'npm', args: ['test'], env: { SPECRAILS_HEADLESS: '1' } }, // env override
+        { repositoryId: 'app', command: 'npm', args: ['test'], env: { SPECRAILS_HEADLESS: '0' } }, // another value
+        { repositoryId: 'app', command: 'npm', args: ['test', '--silent'] }, // another flag
+        { repositoryId: 'app', command: 'pnpm', args: ['test'] }, // another executable
+      ]
+      const other = context({ id: 'app', path: root }, { id: 'docs', path: root })
+      expect(admitVerificationProposals(other, [{ repositoryId: 'docs', command: 'npm', args: ['test'] }, { repositoryId: 'docs', command: 'true', args: [] }], variants, identity)).toEqual(variants)
+      // Next to the configured `npm test`: the env override still runs (it declares the `test` script), the plain repeat does not.
+      const withEnv = { repositoryId: 'app', command: 'npm', args: ['test'], env: { SPECRAILS_HEADLESS: '1' } }
+      expect(admitVerificationProposals(context({ id: 'app', path: root }), planned, [withEnv, { ...withEnv, cwd: root, env: { SPECRAILS_HEADLESS: '1' } }, { repositoryId: 'app', command: 'npm', args: ['test'], cwd: root }], identity)).toEqual([withEnv])
+      // The order of environment keys is not a difference.
+      const two = { repositoryId: 'app', command: 'npm', args: ['test'], env: { A: '1', B: '2' } }
+      expect(admitVerificationProposals(context({ id: 'app', path: root }), planned, [two, { ...two, env: { B: '2', A: '1' } }], identity)).toEqual([two])
+    } finally { cleanup(root) }
+  })
+
+  it('drops a proposal without env that repeats a configured command declaring one', () => {
+    const root = repo()
+    try {
+      const only = context({ id: 'app', path: root })
+      // The role output schemas cannot express `env`, so this proposal could never equal the configured
+      // check; admitted, the suite ran twice and the second run lacked the configured environment.
+      const configured = { key: 'unit', repositoryId: 'app', command: 'npm', args: ['test'], env: { NODE_ENV: 'test', DATABASE_URL: 'postgres://localhost/test' } }
+      const plain = { repositoryId: 'app', command: 'npm', args: ['test'] }
+      expect(admitVerificationProposals(only, [configured], [plain, { ...plain, cwd: root }, { ...plain, env: {} }, { ...plain, cwd: '.', timeoutMs: 60_000 }], identity)).toEqual([])
+      // The same environment, in any key order, is the same command too.
+      expect(admitVerificationProposals(only, [configured], [{ ...plain, env: { DATABASE_URL: 'postgres://localhost/test', NODE_ENV: 'test' } }], identity)).toEqual([])
+      // An explicit, different environment is another command (and `npm test` is a declared script).
+      const other = { ...plain, env: { NODE_ENV: 'production' } }
+      expect(admitVerificationProposals(only, [configured], [other], identity)).toEqual([other])
+      // Only configured commands absorb an env-less repeat: between proposals the environment still tells them apart.
+      const e2e = { repositoryId: 'app', command: 'npm', args: ['run', 'test:e2e'] }
+      expect(admitVerificationProposals(only, [configured], [{ ...e2e, env: { HEADED: '1' } }, e2e], identity)).toEqual([{ ...e2e, env: { HEADED: '1' } }, e2e])
+    } finally { cleanup(root) }
+  })
+
+  it('ignores a proposal whose env names a host installation variable', () => {
+    const root = repo()
+    try {
+      const only = context({ id: 'app', path: root })
+      const e2e = { repositoryId: 'app', command: 'npm', args: ['run', 'test:e2e'] }
+      for (const name of ['SPECRAILS_REGISTRY_HOME', 'SPECRAILS_PORT', 'SPECRAILS_HOST_CONTROL_TOKEN', 'specrails_registry_home']) {
+        expect(admitVerificationProposals(only, [], [{ ...e2e, env: { [name]: '/somewhere' } }], identity)).toEqual([])
+        expect(admitVerificationProposals(only, [{ repositoryId: 'app', command: 'npm', args: ['test'] }], [{ ...e2e, env: { CI: '1', [name]: '/somewhere' } }], identity)).toEqual([])
+      }
+      // The names verification passes through, and ordinary application variables, are not host variables.
+      const allowed: Array<typeof e2e & { env: Record<string, string> }> = [{ ...e2e, env: { SPECRAILS_HEADLESS: '1' } }, { ...e2e, env: { SPECRAILS_RUN_PORT: '4310' } }, { ...e2e, env: { DATABASE_URL: 'x' } }]
+      expect(admitVerificationProposals(only, [], allowed, identity)).toEqual(allowed)
+    } finally { cleanup(root) }
+  })
+
+  it('lets the configured command win whatever timeout the repeat names', () => {
+    const root = repo()
+    try {
+      const only = context({ id: 'app', path: root })
+      const configured = { key: 'unit', label: 'Unit tests', repositoryId: 'app', command: 'npm', args: ['test'], timeoutMs: 10 * 60_000 }
+      const repeat = (timeoutMs?: number) => ({ repositoryId: 'app', command: 'npm', args: ['test'], cwd: root, ...(timeoutMs === undefined ? {} : { timeoutMs }) })
+      // No opinion, the same limit, a looser one or a stricter one: the configured entry (with its key,
+      // label and limit) is the only run. A stricter repeat used to be dropped as well; admitting it ran
+      // the suite twice, the second time under a limit the project never configured.
+      expect(admitVerificationProposals(only, [configured], [repeat(), repeat(10 * 60_000), repeat(60 * 60_000), repeat(60_000), repeat(5 * 60_000)], identity)).toEqual([])
+      // A configured command without a timeout runs under the 15-minute default; a shorter proposed limit does not add a run.
+      expect(admitVerificationProposals(only, [{ repositoryId: 'app', command: 'npm', args: ['test'] }], [repeat(15 * 60_000), repeat(30 * 60_000), repeat(600_000)], identity)).toEqual([])
+    } finally { cleanup(root) }
+  })
+
+  it('keeps the first of repeated proposals exactly as written', () => {
+    const root = repo()
+    try {
+      const only = context({ id: 'app', path: root })
+      const planned = [{ repositoryId: 'app', command: 'npm', args: ['test'] }]
+      const e2e = (extra: Record<string, unknown> = {}) => ({ repositoryId: 'app', command: 'npm', args: ['run', 'test:e2e'], ...extra })
+      // A later repeat never tightens or loosens the first one's limit.
+      expect(admitVerificationProposals(only, planned, [e2e({ label: 'E2E', timeoutMs: 20 * 60_000 }), e2e({ cwd: root, timeoutMs: 5 * 60_000 }), e2e({ cwd: '.', timeoutMs: 30 * 60_000 }), e2e()], identity))
+        .toEqual([e2e({ label: 'E2E', timeoutMs: 20 * 60_000 })])
+      expect(admitVerificationProposals(only, planned, [e2e(), e2e({ cwd: root, timeoutMs: 60_000 })], identity)).toEqual([e2e()])
+      // A repository script without a timeout gets the acceptance limit; a repeat does not change it.
+      const script = { repositoryId: 'app', command: 'bash', args: ['check.sh'] }
+      expect(admitVerificationProposals(only, planned, [script, { ...script, cwd: root }], identity)).toEqual([{ ...script, timeoutMs: 60 * 60_000 }])
+      expect(admitVerificationProposals(only, planned, [script, { ...script, cwd: root, timeoutMs: 120_000 }], identity)).toEqual([{ ...script, timeoutMs: 60 * 60_000 }])
+    } finally { cleanup(root) }
   })
 })

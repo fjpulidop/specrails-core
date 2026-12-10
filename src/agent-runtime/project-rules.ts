@@ -532,7 +532,8 @@ export async function runRulesInventory(options: RulesInventoryOptions): Promise
       const result = await registry.execute(agent.provider, {
         role: 'prompt', instructions: 'none', artifacts: 'none', access: 'read',
         prompt: classificationPrompt(gates, pending), cwd: root, allowedRoots: [root],
-        ...(agent.model ? { model: agent.model } : {}), ...(agent.effort ? { effort: agent.effort } : {}),
+        // The architect's effort keeps its mode: a preference the transport cannot confirm classifies at the provider default instead of failing.
+        ...(agent.model ? { model: agent.model } : {}), ...(agent.effort ? { effort: agent.effort, ...(agent.effortMode ? { effortMode: agent.effortMode } : {}) } : {}),
         maxTurns: 4, timeoutMs: options.timeoutMs ?? config.limits?.timeoutMs ?? 10 * 60_000,
         outputSchema: RULES_CLASSIFICATION_SCHEMA as unknown as Record<string, unknown>,
         ...(options.signal ? { signal: options.signal } : {}),

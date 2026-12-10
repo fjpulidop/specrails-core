@@ -4,12 +4,47 @@ import type { ComponentBody, RoleCatalog, WorkflowDefinition } from './definitio
 import { validateWorkflowDefinition } from './definition-validator.js'
 import { interpolateParams } from './expressions.js'
 import type { PieceRegistry } from './piece-registry.js'
+import { contentDigest } from './canonical-json.js'
+import { writeContinueAllowed } from './write-turn.js'
 import { definitionStateSchema, initialDefinitionState, mergeHistory } from './state.js'
 import { boundPieceOutput } from './output.js'
 import { compileImplementationGraph, implementationContext, implementationInput } from './implementation-compiler.js'
 import type { ImplementationAdapter } from './pieces/implementation.js'
 import type { JsonObject } from './contracts.js'
-import { isProviderLimitError } from '../failure-classification.js'
+import { isDeterministicProviderFailure, isProviderLimitError, outageRetriesSpent } from '../failure-classification.js'
+
+/**
+ * Error codes a node retries when its definition does not say (`retry.retryOn`). Unchanged since
+ * contract 5.0 so an older host's definitions behave as before: a recipe opts into the provider
+ * CLI codes (`provider_unavailable`, `provider_execution_error`, `incomplete_response`) per node,
+ * gated on capability `nodeRetryCodes`.
+ */
+export const DEFAULT_RETRY_CODES: readonly string[] = ['idle_timeout', 'provider_request_error']
+/**
+ * Whether the engine re-runs a failed attempt of a node (the ONE node-level retry policy).
+ *
+ * - Only a `read` node is retried here (`retrySafe`): its attempt left nothing behind, so the
+ *   next attempt is a fresh full turn with the same inputs. A `write` node that fails mid-work
+ *   is not re-run by this policy; it stops as `interrupted` or `failed` with its typed cause,
+ *   unless its definition opts into write-turn recovery (`write-turn.ts`).
+ * - A failure before the provider did any work (`launch_failed`) is NOT retried here: the CLI
+ *   executor owns that retry (it alone holds the invocation record that proves no work was
+ *   done), for read and write nodes alike, so the two layers never retry the same failure.
+ * - A provider outage the CLI executor already waited for (`outageRetriesSpent`) is not retried
+ *   here either. An outage that cut a turn after it did work was not retried there, so a read
+ *   node that lists `provider_unavailable` runs that turn again.
+ * - A deterministic failure (sign-in, configuration, an unsupported capability, a spent limit,
+ *   typed or only worded by the provider) is never retried, whatever the definition lists: it
+ *   would fail the same way, later.
+ */
+export function nodeRetryAllowed(input: { code: string; message: string; attempt: number; maxAttempts: number; retryOn?: readonly string[] }): boolean {
+  if (input.attempt >= input.maxAttempts) return false
+  if (input.code === 'launch_failed' || isDeterministicProviderFailure(input.code, input.message)) return false
+  // A usage limit the provider only words is as deterministic as a typed one, and an outage the
+  // executor already waited for (its own retries are spent) is not waited for again here.
+  if (isProviderLimitError(input.code, input.message) || outageRetriesSpent(input.code, input.message)) return false
+  return (input.retryOn ?? DEFAULT_RETRY_CODES).includes(input.code)
+}
 
 class ClassifiedRetry extends Error {
   constructor(public readonly cause: unknown) { super(cause instanceof Error ? cause.message : String(cause)); this.name = 'ClassifiedRetry' }
@@ -49,7 +84,8 @@ export function compileWorkflowDefinition(definition: WorkflowDefinition, regist
       const branchName = '_core_map_' + id
       const mapPredecessor = node.kind === 'join' ? Object.entries(body.nodes).find(([, value]) => value.kind === 'map' && value.ends.next === id)?.[0] : undefined
       const requiresAI = piece.descriptor.requiresAI && !(node.kind === 'implementation-step' && ['verify', 'archive'].includes(String(node.params.phase)))
-      const retry = { maxAttempts: node.retry?.maxAttempts ?? (requiresAI ? 2 : 1), retrySafe: effect === 'read', initialIntervalMs: node.retry?.backoffMs ?? 5000 }
+      const continuesWrites = node.kind === 'role-turn' && effect === 'write' && node.retry?.writes === 'continue'
+      const retry = { maxAttempts: node.retry?.maxAttempts ?? (requiresAI ? 2 : 1), retrySafe: effect === 'read', initialIntervalMs: node.retry?.backoffMs ?? 5000, ...(continuesWrites ? { continuesWrites } : {}) }
       graph.addNode(id, async (state: CoreDefinitionState, config: LangGraphRunnableConfig) => {
         const info = config.executionInfo
         if (!info?.threadId) throw new EngineError('execution_identity_missing', 'Durable definitions require public task identity and a checkpoint thread')
@@ -60,6 +96,9 @@ export function compileWorkflowDefinition(definition: WorkflowDefinition, regist
         let result: PieceResult
         let childEvidence: Pick<CoreDefinitionState, '$candidate' | '$verified'> | undefined
         let mapPlan: CoreDefinitionState['$maps'][string] | undefined
+        // LangGraph replays a task's answers by position and forgets those of a try it retried, so a turn that may
+        // be continued takes its answers from the ledger, each one only for the very question it answered.
+        const answered = continuesWrites ? execution.answeredQuestions?.(frame).map(entry => ({ ...entry, key: questionKey(entry.request) })) : undefined
         try {
           const interpolated = interpolateParams(node.params, state.$vars, state)
           const params = node.kind === 'end' && root ? { ...interpolated, requiresVerified: interpolated.requiresVerified === true || frozen.delivery?.requiresVerified === true } : interpolated
@@ -100,7 +139,15 @@ export function compileWorkflowDefinition(definition: WorkflowDefinition, regist
               ...(frame.scope.branchId ? { branch: frame.scope.branchId } : {}),
               attemptId: frame.attemptId, attempt: frame.attempt, visit: frame.visit,
             } }),
-            interrupt: request => interrupt(request) as JsonValue,
+            interrupt: request => {
+              if (!answered) return interrupt(request) as JsonValue
+              const key = questionKey(request), at = answered.findIndex(entry => entry.key === key)
+              if (at >= 0) return answered.splice(at, 1)[0]!.answer
+              // A question the ledger holds no answer for is a new one: whatever LangGraph still has answers an
+              // earlier question, so it is used up until the interrupt is really raised.
+              for (;;) interrupt(request)
+            },
+            ...(continuesWrites ? { writeTurn: () => execution.writeTurn?.(frame) ?? null } : {}),
           }))
           if (!outcomes.includes(result.outcome) && node.kind !== 'end' && result.status !== 'failed') throw new EngineError('invalid_piece_outcome', `Piece ${id} returned undeclared outcome ${result.outcome}`)
           result = { ...result, ...(result.output !== undefined ? { output: boundPieceOutput(result.output) } : {}),
@@ -109,6 +156,8 @@ export function compileWorkflowDefinition(definition: WorkflowDefinition, regist
           if (isGraphInterrupt(error)) { await execution.interrupted(frame, error); throw error }
           if (child || implementationChild) { await execution.interrupted(frame, error); throw error }
           const code = error instanceof EngineError || (error && typeof error === 'object' && 'code' in error) ? String((error as { code: string }).code) : 'piece_failed'
+          if (continuesWrites && writeContinueAllowed({ error, code, message: error instanceof Error ? error.message : String(error), attempt: execution.spentAttempts?.(frame) ?? frame.attempt, maxAttempts: retry.maxAttempts, retryOn: node.retry?.retryOn })
+            && (await execution.failed(frame, error, { retry: false, continueWrite: true })).retryable) throw new ClassifiedRetry(error)
           if (effect === 'write' && ['aborted', 'timeout', 'idle_timeout', 'lease_lost'].includes(code)) {
             await execution.interrupted(frame, error)
             throw error
@@ -119,8 +168,7 @@ export function compileWorkflowDefinition(definition: WorkflowDefinition, regist
             await execution.interrupted(frame, error)
             throw error
           }
-          const allowedCodes = node.retry?.retryOn ?? ['idle_timeout', 'provider_request_error']
-          const failure = await execution.failed(frame, error, { retry: frame.attempt < retry.maxAttempts && allowedCodes.includes(code) })
+          const failure = await execution.failed(frame, error, { retry: nodeRetryAllowed({ code, message: error instanceof Error ? error.message : String(error), attempt: frame.attempt, maxAttempts: retry.maxAttempts, retryOn: node.retry?.retryOn }) })
           if (failure.retryable) throw new ClassifiedRetry(error)
           result = { outcome: 'failed', status: 'failed', error: { code, message: error instanceof Error ? error.message : String(error) } }
         }
@@ -139,7 +187,7 @@ export function compileWorkflowDefinition(definition: WorkflowDefinition, regist
             transition: frame.transition, completion, status: marker.result.status ?? 'succeeded', ...(result.error ? { error: result.error } : {}) }
         }
         return patch
-      }, { ...(implementationChild ? { subgraphs: [implementationChild] } : child && node.kind !== 'map' ? { subgraphs: [child] } : {}), ...(node.kind === 'join' ? { defer: true } : {}), retryPolicy: { maxAttempts: retry.maxAttempts, initialInterval: retry.initialIntervalMs, jitter: false, retryOn: error => error instanceof ClassifiedRetry } })
+      }, { ...(implementationChild ? { subgraphs: [implementationChild] } : child && node.kind !== 'map' ? { subgraphs: [child] } : {}), ...(node.kind === 'join' ? { defer: true } : {}), retryPolicy: { maxAttempts: retry.maxAttempts, initialInterval: retry.initialIntervalMs, jitter: false, ...(continuesWrites ? { logWarning: false } : {}), retryOn: error => error instanceof ClassifiedRetry } })
       if (node.kind === 'map' && child && componentBody) {
         graph.addNode(branchName, async (task: MapTask, config: LangGraphRunnableConfig) => {
           const input = componentInput(task.seed, task.frame, undefined, componentBody)
@@ -185,6 +233,12 @@ export function compileWorkflowDefinition(definition: WorkflowDefinition, regist
     }
     return edges.compile(root ? { checkpointer: options.checkpointer } : {})
   }
+}
+
+/** A question's identity across the attempts of its visit: everything it asked, except which attempt asked. */
+function questionKey(request: unknown): string {
+  const { attemptId: _attempt, ...asked } = JSON.parse(JSON.stringify(request)) as JsonObject
+  return contentDigest(asked)
 }
 
 function resultPatch(id: string, frame: AttemptFrame, result: PieceResult, marker: CoreDefinitionState['$commit']): Partial<CoreDefinitionState> {

@@ -108,6 +108,85 @@ An `end` with `blockerFrom: <nodeId>` copies that node's committed blocker
 (`output.blocker`, or a correction role's `output.structured.blocker`) into
 `completion.blocker`.
 
+### Receipt carry across the archive
+
+`openspec-archive` is a write, so the candidate hash changes and the receipt of
+the verified candidate no longer matches. `carryReceipt` (`off` by default,
+`compare`, `trusted`) lets the engine prove that the archive moved nothing but
+the artifact tree and keep the receipt instead of running the whole plan again.
+The logic lives in `../receipt-carry.ts`; every rule fails closed.
+
+A carry is eligible only when all of this holds:
+
+- the candidate held a valid **full** receipt in the ledger when the archive's
+  own checks passed (its manifest is recorded before the archive writes);
+- every path that differs afterwards lies under `openspec/` of the frozen
+  artifact root, in the artifact repository (the real prefix, never a literal
+  `openspec/`; a path in another repository never qualifies);
+- no command of the verified plan names the tree or declares it, or a directory
+  containing it, among its `policy.inputs`/`toolchainInputs`;
+- a bounded byte-level scan of the candidate (all repositories, 50,000 files,
+  256 MiB, 10 s) finds no file that names the tree. Prose (`.md`, `.rst`, …;
+  never `.txt`, which covers `CMakeLists.txt` and inputs of checks) and agent
+  instruction roots are skipped. A cap, an unreadable entry, a link
+  into the tree or a nested repository means "cannot tell", which is not eligible.
+
+`output.carry` always says what was decided (`eligible`, `reason`, the
+offending path or command, scan counts). An eligible carry commits a receipt of
+the distinct kind `carried` (stored with scope `scoped`, so nothing reads it as
+a verification) recording the source receipt, both candidate hashes and the path
+difference. It never installs `$verified`.
+
+- `trusted`: `output.carried` is `true` and an `end` accepts the archived
+  candidate. The `end` re-reads the ledger every time: the carried receipt must
+  be this run's own (not inherited through a fork), committed by an archive
+  node for exactly the current candidate, stand on a still-valid full receipt,
+  and not be contradicted by any invalid receipt of the same candidate. The
+  completion carries `evidenceFlags: ['carried_receipt']` and
+  `receiptCarry.carried`, which always names the plan the receipt stands on
+  (`planHash`); a carried receipt without it is not accepted. `planHash`
+  includes the commands a role proposed for this change; `configuredPlanHash`
+  (present when the full receipt came from a `verify` node) leaves them out, so
+  it is the same for every change of a project whose own checks did not change.
+- `compare`: the same receipt is recorded but certifies nothing and
+  `output.carried` stays `false`, so the recipe's post-archive `verify` still
+  runs and still blocks. The `end` (success or failure) reports how that full
+  verification compared: `evidenceFlags: ['carry_compare_agreed' | 'carry_compare_disagreed' | 'carry_compare_inconclusive']`
+  and `receiptCarry.comparison`. One failing command is a disagreement even if a
+  repetition passed; a verification that reused every command is inconclusive. A
+  host promotes a project to `trusted` only after enough agreeing deliveries,
+  and keeps sampling with `compare` afterwards.
+- not eligible, or `off`: today's behaviour. Route on
+  `$outputs.<archive>.carried == true` and keep the post-archive `verify` on the
+  `false` side.
+
+The static scan cannot see a check that finds the tree without naming it (a
+repository-wide linter, a computed path). That is what `compare` is for; do not
+start a project on `trusted`.
+
+With `allowArchived`, the node records the candidate manifest behind its own
+conditions before it writes (also with `carryReceipt: off`). An archive that
+already happened is then decided first, before `requiresVerified` and the bound
+`reviewedCandidate`/`approvedCandidate`, only while that manifest proves that
+every difference from the current candidate lies in the artifact tree: a retried
+or resumed archive finds the candidate moved by its own earlier write and by
+nothing else. Without that proof (another run, a fork, a file edited during the
+pause) the conditions are judged on the current candidate, so a changed
+candidate goes back through verification, review and approval. The skip
+certifies nothing. A receipt is carried only across the move of the visit that
+recorded the manifest; `output.candidateHash` is published for a baseline of any
+visit of the node, and for an archive found already done whose current
+candidate passed the node's reviewed/approved conditions again.
+
+`end` takes `archiveFrom: <archive nodeId>` (with `carryReceipt` other than
+`off` on that node, which publishes `output.candidateHash`). A success then
+requires the current candidate to be the archived one, or the one named by
+`reviewedCandidate` (bind it to the output of a review that ran after the
+archive); otherwise it ends `unreviewed_after_archive`. Without it the engine
+does not stop a recipe from delivering a candidate that a correction changed
+after the archive on the strength of a new verification alone, so every recipe
+that routes a post-archive failure to a correction must set it.
+
 Failed check outputs include bounded verbatim failure facts and immutable evidence
 IDs. Native/legacy implementation feedback uses the same fact extractor, retaining
 the expected assertion and application location even when a suite's source dump

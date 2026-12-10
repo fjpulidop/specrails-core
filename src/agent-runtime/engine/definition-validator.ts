@@ -5,6 +5,7 @@ import { workflowDefinitionSchema } from './definition-schema.js'
 import type { ComponentBody, DefinitionGraph, DefinitionIssue, DefinitionNode, DefinitionValidation, RoleCatalog, WorkflowDefinition, WorkflowDefinitionDraft } from './definition-types.js'
 import { boundedPattern, parseExpression, validateInterpolations } from './expressions.js'
 import type { PieceRegistry } from './piece-registry.js'
+import { WRITE_CONTINUE_CODES } from './write-turn.js'
 
 const ajv = new Ajv2020({ allErrors: true, strict: true, validateFormats: false, ownProperties: true })
 const draftSchema = { ...workflowDefinitionSchema, required: workflowDefinitionSchema.required.filter(key => key !== 'version') }
@@ -96,6 +97,13 @@ export function validateWorkflowDefinition(input: unknown, registry: PieceRegist
             if (node.kind === 'decider' && typeof roleId === 'string' && roles[roleId]?.access !== 'read') add('invalid_role_access', path + '/params/roleId', 'Decider role must be read-only')
             // A correction round edits code. Portable (structural) validation cannot know an unresolved role's access; execution validates again.
             if (node.kind === 'role-turn' && node.params.stance === 'fixer' && typeof roleId === 'string' && Object.hasOwn(roles, roleId) && !unresolved.includes(roleId) && roles[roleId]?.access !== 'write') add('invalid_role_access', path + '/params/stance', 'The fixer stance requires a role with write access')
+          }
+          // Write-turn recovery continues a role's write turn only; nothing else knows how to continue a partial tree.
+          if (node.retry?.writes !== undefined) {
+            if (node.kind !== 'role-turn') add('invalid_retry', path + '/retry/writes', 'retry.writes is accepted only on a role-turn node')
+            else if (typeof roleId === 'string' && Object.hasOwn(roles, roleId) && !unresolved.includes(roleId) && roles[roleId]?.access !== 'write') add('invalid_role_access', path + '/retry/writes', 'retry.writes requires a role with write access')
+            const refused = (node.retry.retryOn ?? []).filter(code => !WRITE_CONTINUE_CODES.includes(code))
+            if (refused.length) add('invalid_retry', path + '/retry/retryOn', `A write turn is never continued after ${refused.join(', ')}`)
           }
           // derive-change always invokes Core's engine role `deriver`.
           if (node.kind === 'derive-change') {

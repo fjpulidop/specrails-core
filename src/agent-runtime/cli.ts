@@ -1,4 +1,4 @@
-import { classifyFailure, type FailureClassification } from './failure-classification.js'
+import { classifyFailure, stopField, type FailureClassification, type StopRecord } from './failure-classification.js'
 import { isDefinitionCommand, NODE_KINDS_VERSION, runDefinitionCommand } from './engine/cli.js'
 import { validationPieceRegistry } from './engine/pieces/index.js'
 import type { FrozenWorkflowIdentity } from './engine/runs.js'
@@ -96,6 +96,10 @@ async function readStdin(): Promise<unknown> {
 export function failureField(state: WorkflowState | null): { failure?: FailureClassification } {
   const failure = state ? classifyFailure({ status: state.status, error: state.error, steps: state.steps, nextStep: state.nextStep }) : undefined
   return failure ? { failure } : {}
+}
+/** `stop` (capability `stopRecord`): the typed record of why an engine 1 run that is not running stopped. */
+export function stopRecordField(state: WorkflowState | null): { stop?: StopRecord } {
+  return state ? stopField({ status: state.status, error: state.error, steps: state.steps, nextStep: state.nextStep, pendingQuestion: state.pendingQuestion, pendingApproval: state.pendingApproval }) : {}
 }
 /** The host-facing summary: phase status, pending interrupts and usage without accumulated outputs. */
 export function compactState(state: WorkflowState | null) {
@@ -207,7 +211,12 @@ export async function runRuntimeCommand(flags: Record<string, string | boolean>,
     emit({ type: 'runtime-api', apiVersion: RUNTIME_API_VERSION, coreVersion: CORE_PACKAGE_VERSION, runtimeIdentity: coreRuntimeIdentity(), workflowVersions: [CORE_WORKFLOW_VERSION],
       engineVersion: 2, engines: RUNTIME_ENGINES, nodeKindsVersion: NODE_KINDS_VERSION, nodeKinds: validationPieceRegistry().kinds(),
       capabilities: { openRoles: 1, scopedRecovery: 1, efficientRoleExecution: 1, reproducibleVerification: 1, implementationEfficiencyMetrics: 1, compactAgentLoop: 1, configurableGuardrails: 1, compactOutputBudget: 1, roleThinkingControl: 1, repositoryScope: 1,
-        engineV2: 1, workflowAgentSteps: 1, implementationSteps: 1, workflowDefinitions: 1, fanOut: 1, fork: 1, forkIdempotency: 1, steeringInbox: 1, hostBlockers: 1, setupCommands: 1, environmentFacts: 1, verificationSummary: 1, sessions: 1, flowSessions: 1, reviewBrief: 1, deriveChange: 1, architectClarifications: 1, specTrace: 1, baselineOnTouch: 1, rulesInventory: 1, pauseRuns: 1, failureClassification: 4, findingLocations: 1, hostTasks: 1, hostTaskInline: 1, unlimitedTurns: 1, humanTasks: 1, roleDecisions: 1, reviewTriage: 2, environmentRepairSignal: 1, machineInstalls: 1, questionOptions: 1, routeOverrides: 1, forkRouteOverrides: 1 }, guardrails: GUARDRAIL_CATALOG })
+        engineV2: 1, workflowAgentSteps: 1, implementationSteps: 1, workflowDefinitions: 1, fanOut: 1, fork: 1, forkIdempotency: 1, steeringInbox: 1, hostBlockers: 1, setupCommands: 1, environmentFacts: 1, verificationSummary: 1, sessions: 1, flowSessions: 1, reviewBrief: 1, deriveChange: 1, architectClarifications: 1, specTrace: 1, baselineOnTouch: 1, rulesInventory: 1, pauseRuns: 1, failureClassification: 5, findingLocations: 1, hostTasks: 1, hostTaskInline: 1, unlimitedTurns: 1, humanTasks: 1, roleDecisions: 1, reviewTriage: 2, environmentRepairSignal: 1, machineInstalls: 1, questionOptions: 1, routeOverrides: 1, forkRouteOverrides: 1, effortPreference: 1,
+        // Contract 5.21 (loops phase 1). Everything a definition or configuration must ask for is opt-in behind its flag.
+        stopRecord: 1, endStopCode: 1, nodeRetryCodes: 1, launchRetry: 1, structuredReemit: 1, toolIdleWindow: 1, schemaOnResume: 1, awakeTimeLimits: 1, limitReasons: 1,
+        verificationFlakyConfirm: 1, verificationBaseline: 1, verificationBaselineCached: 1, verificationFailureSet: 1, receiptCarry: 1, archiveBinding: 1, archiveAlreadyDoneFirst: 1, requirementTrace: 1,
+        // Params added after their piece's flag: each has its own, so a host never sends one to a Core that only has the earlier flag.
+        verificationReverify: 1, requirementTraceUntestable: 1, writeTurnRecovery: 1 }, guardrails: GUARDRAIL_CATALOG })
     return 0
   }
   if (command === 'host') return runSessionHost(flags)
@@ -243,7 +252,7 @@ export async function runRuntimeCommand(flags: Record<string, string | boolean>,
     const pipeline = previous ? inspectPipeline(context) : null
     const requestPath = path.join(pipelineStateDirectory(context), 'agent-runtime-request.json')
     const config = existsSync(requestPath) ? (read(requestPath) as { config?: RuntimeConfig }).config : undefined
-    emit({ type: 'runtime-status', ...failureField(previous), state: flags.compact ? compactState(previous) : previous, pipeline: flags.compact ? compactPipeline(pipeline) : pipeline, ...(previous ? { metrics: runtimeEfficiency(previous), efficiencySummary: efficiencySummary(previous, context, config, pipeline?.completion, pipeline ?? undefined) } : {}) })
+    emit({ type: 'runtime-status', ...failureField(previous), ...stopRecordField(previous), state: flags.compact ? compactState(previous) : previous, pipeline: flags.compact ? compactPipeline(pipeline) : pipeline, ...(previous ? { metrics: runtimeEfficiency(previous), efficiencySummary: efficiencySummary(previous, context, config, pipeline?.completion, pipeline ?? undefined) } : {}) })
     return 0
   }
   const requestFile = path.join(pipelineStateDirectory(context), 'agent-runtime-request.json')
@@ -284,7 +293,7 @@ export async function runRuntimeCommand(flags: Record<string, string | boolean>,
     })
     let inspection: ReturnType<typeof inspectPipeline> | undefined
     try { inspection = inspectPipeline(context) } catch { /* A failed scope inspection must not erase recorded spend. */ }
-    emit({ type: 'runtime-result', runId: state.runId, traceId: state.traceId, status: state.status, nextStep: state.nextStep, error: state.error, pendingApproval: state.pendingApproval, pendingQuestion: state.pendingQuestion, usage: state.usage, invocationUsage: invocationUsage(state, previous?.history.length ?? 0), metrics: runtimeEfficiency(state), efficiencySummary: efficiencySummary(state, context, request.config as RuntimeConfig, inspection?.completion, inspection), reviewBrief: readReviewBriefRecord(context), clarifications: readClarificationsRecord(context), specTrace: readSpecTraceReport(context), baseline: readBaselineRecord(context), ...failureField(state) })
+    emit({ type: 'runtime-result', runId: state.runId, traceId: state.traceId, status: state.status, nextStep: state.nextStep, error: state.error, pendingApproval: state.pendingApproval, pendingQuestion: state.pendingQuestion, usage: state.usage, invocationUsage: invocationUsage(state, previous?.history.length ?? 0), metrics: runtimeEfficiency(state), efficiencySummary: efficiencySummary(state, context, request.config as RuntimeConfig, inspection?.completion, inspection), reviewBrief: readReviewBriefRecord(context), clarifications: readClarificationsRecord(context), specTrace: readSpecTraceReport(context), baseline: readBaselineRecord(context), ...failureField(state), ...stopRecordField(state) })
     return state.status === 'succeeded' ? 0 : state.status === 'paused' ? 2 : 1
   } finally { process.off('SIGINT', abort); process.off('SIGTERM', abort) }
 }

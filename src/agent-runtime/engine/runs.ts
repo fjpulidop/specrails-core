@@ -19,10 +19,12 @@ import { ControlInbox, PAUSE_REASON } from './steering/inbox.js'
 import { ledgerBudget } from './invocation-context.js'
 import { composeDefinitionRuntime } from './composition.js'
 import { createEngineTelemetry } from './otel.js'
+import { recordChangeBaseAtStart } from '../change-scope.js'
 import { describeDefinition } from './graph-description.js'
 import { validateHostTaskResult } from './pieces/host-task.js'
 import { offeredOptions } from './question-options.js'
 import { applyRouteOverrides, recordedRouteOverrides, routeOverrideRecorded, ROUTE_OVERRIDE_EVENT, type RouteOverrideRequest } from './route-overrides.js'
+import { classifyStop, STOP_CODES, type StopCode, type StopRecord, type StopSignals } from '../failure-classification.js'
 
 export const definitionRunDirectory = (context: PipelineContext): string => path.join(pipelineStateDirectory(context), 'agent-workflow')
 /** Frozen request shared with the legacy runtime (contracts.md section 9); `workflow.engine` selects the resume engine. */
@@ -70,6 +72,51 @@ export interface ResumeDefinitionOptions extends RunObservers {
   routeOverride?: RouteOverrideRequest
 }
 type Admitted = Awaited<ReturnType<typeof preflightDefinition>>
+type RunStatus = ReturnType<typeof projectRunStatus>
+/** Facts only the stopping process knows; everything else of a stop record is read from the ledger. */
+type StopHint = NonNullable<StopSignals['hint']>
+/** The engine's own duration budget stopped the run: a budget stop, not a role turn's time limit. */
+const DURATION_BUDGET_STOP = { stop: 'budget_exhausted' } as const
+
+/**
+ * The typed stop record of a projected run (capability `stopRecord`): why it is not running.
+ * `error` is the run-level error of the process that stopped it, when there is one.
+ */
+export function runStop(status: Pick<RunStatus, 'state' | 'completion'>, options: { error?: unknown; hint?: StopHint } = {}): StopRecord | undefined {
+  const state = status.state as RunStatus['state'] & { status?: string; pause?: { reason?: unknown } }
+  return classifyStop({ status: String(state.status ?? ''), error: options.error, steps: state.steps, recentFailures: state.recentFailures as StopSignals['recentFailures'],
+    nextStep: state.nextStep, completion: status.completion as StopSignals['completion'], pendingInterrupts: state.pendingInterrupts, pause: state.pause ?? null, ...(options.hint ? { hint: options.hint } : {}) })
+}
+
+/** The stop record the stopping process wrote on the run's last terminal event, when it is still the run's last word. */
+function recordedStop(database: RunDatabase, runId: string): StopRecord | undefined {
+  const row = database.sqlite.prepare("SELECT type,payload_json FROM events WHERE run_id=? AND type LIKE 'workflow_%' ORDER BY sequence DESC LIMIT 1").get(runId)
+  if (!row || !['workflow_failed', 'workflow_cancelled'].includes(String(row.type))) return undefined
+  try {
+    const stop = (JSON.parse(String(row.payload_json)) as { payload?: { stop?: unknown } }).payload?.stop as Partial<StopRecord> | undefined
+    return stop && typeof stop === 'object' && (STOP_CODES as readonly string[]).includes(String(stop.code)) && typeof stop.retryable === 'boolean' && typeof stop.actor === 'string' ? stop as StopRecord : undefined
+  } catch { return undefined }
+}
+
+/**
+ * `state.stop` of a run read from its ledger: the record its stopping process wrote, else the
+ * one its durable rows give. A later reader (`runtime status`) reports the same record as the
+ * process that stopped the run.
+ */
+function withStop<T extends RunStatus>(database: RunDatabase, status: T, options: { error?: unknown; hint?: StopHint } = {}): T & { state: T['state'] & { stop?: StopRecord } } {
+  const runId = String((status.state as { runId?: unknown }).runId ?? observeLedger(database).runId)
+  const cancelled = (status.state as { status?: string }).status === 'cancelled'
+  // A cancellation someone asked for through the inbox stays recorded there, consumed or not.
+  const hint = options.hint ?? (cancelled && database.sqlite.prepare("SELECT 1 FROM control_inbox WHERE run_id=? AND kind='cancel'").get(runId) ? { cancelledBy: 'person' as const } : undefined)
+  const stop = (options.error === undefined && !options.hint ? recordedStop(database, runId) : undefined) ?? runStop(status, { ...options, ...(hint ? { hint } : {}) })
+  return { ...status, state: { ...status.state, ...(stop ? { stop } : {}) } }
+}
+
+/** `runtime status` with the typed stop record (`state.stop`); read-only like `statusRun`. */
+export async function stopOfRun(directory: string): Promise<StopRecord | undefined> {
+  const database = await RunDatabase.open(path.join(directory, 'run.sqlite'), { readOnly: true })
+  try { return withStop(database, projectRunStatus(observeLedger(database))).state.stop } finally { database.close() }
+}
 
 export async function createRun(input: DefinitionRunInput & RunObservers) {
   const admitted = await preflightDefinition(input)
@@ -82,8 +129,11 @@ export async function createRun(input: DefinitionRunInput & RunObservers) {
     RunLedger.initialize(database, { runId: admitted.request.context.runId, workflowId: admitted.definition.id,
       definitionHash: admitted.definition.version, definition: admitted.definition, request: admitted.request,
       runtimeIdentity: coreRuntimeIdentity(), source: 'definition', budget: admitted.budget })
+    // The base every later node measures the change against, recorded before any node can write:
+    // a base first recorded mid-run would list the run's own new files as present before it.
+    try { recordChangeBaseAtStart(admitted.request.context) } catch { /* not a git checkout: the change stays unmeasured */ }
     const result = await execute(database, admitted, { ...input, context: admitted.request.context }, false)
-    return { ...projectRunStatus(observeLedger(database)), ...('error' in result ? { error: result.error } : {}) }
+    return { ...withStop(database, projectRunStatus(observeLedger(database)), stopOptions(result)), ...('error' in result ? { error: result.error } : {}) }
   } finally { database.close() }
 }
 
@@ -101,17 +151,25 @@ export async function resumeRun(directory: string, options: ResumeDefinitionOpti
     if ((row.completion_json || row.status === 'cancelled') && options.routeOverride) throw new EngineError('invalid_route_override', 'A finished run cannot change its routes')
     if (row.completion_json || row.status === 'cancelled') {
       new EngineEventStream(cursor => view.events(cursor), options.onEvent ?? (() => {})).send(describeDefinition(view.runId, JSON.parse(String(row.definition_json))))
-      return projectRunStatus(view)
+      return withStop(database, projectRunStatus(view))
     }
     // Route overrides: the frozen request stays as written; accepted overrides apply on top, in order.
     const recorded = recordedRouteOverrides(database)
     const routeOverride = options.routeOverride && !routeOverrideRecorded(recorded, options.routeOverride) ? options.routeOverride : undefined
     const overrides = routeOverride ? [...recorded, routeOverride] : recorded
     const config = overrides.length ? applyRouteOverrides(request.config, overrides) : request.config
-    const admitted = await preflightDefinition({ ...request, config, definition: JSON.parse(String(row.definition_json)), registry: options.registry })
+    // The run was admitted when it started: only the roles a new override moves are a fresh effort choice.
+    const admitted = await preflightDefinition({ ...request, config, definition: JSON.parse(String(row.definition_json)), registry: options.registry,
+      admittedEfforts: { exceptRoles: routeOverride ? Object.keys(routeOverride.routes) : [] } })
     const result = await execute(database, admitted, { ...options, routeOverride }, true)
-    return { ...projectRunStatus(observeLedger(database)), ...('error' in result ? { error: result.error } : {}) }
+    return { ...withStop(database, projectRunStatus(observeLedger(database)), stopOptions(result)), ...('error' in result ? { error: result.error } : {}) }
   } finally { database.close() }
+}
+
+/** What `execute` learned about the stop that the ledger does not hold. */
+function stopOptions(result: object): { error?: unknown; hint?: StopHint } {
+  const { error, stopHint } = result as { error?: unknown; stopHint?: StopHint }
+  return { ...(error !== undefined ? { error } : {}), ...(stopHint ? { hint: stopHint } : {}) }
 }
 
 /** Every effect runs under one lease and cancellation domain; the saver owns settlement. */
@@ -131,7 +189,7 @@ async function execute(database: RunDatabase, admitted: Admitted, options: Resum
     try {
       if (inbox.cancellationRequested()) controller.abort(new EngineError('aborted', 'Cancellation requested'))
       const limit = ledgerBudget(ledger).maxDurationMs
-      if (limit !== undefined && ledger.activeDurationMs() >= limit) controller.abort(new EngineError('timeout', 'Workflow active-duration budget exhausted'))
+      if (limit !== undefined && ledger.activeDurationMs() >= limit) controller.abort(new EngineError('timeout', 'Workflow active-duration budget exhausted', DURATION_BUDGET_STOP))
     } catch (error) { controller.abort(error) }
   }, 250)
   controlTimer.unref()
@@ -186,6 +244,9 @@ async function execute(database: RunDatabase, admitted: Admitted, options: Resum
     const pause = controller.signal.aborted ? undefined : pauseOf(error)
     const code = pause ? 'paused' : reason instanceof EngineError || reason && typeof reason === 'object' && 'code' in reason ? String((reason as { code: unknown }).code) : 'execution_failed'
     const message = reason instanceof Error ? reason.message : String(reason)
+    // The typed cause of the stop: who cancelled, or the engine limit that ended the run.
+    const stopHint: StopHint | undefined = code === 'aborted' ? { cancelledBy: inbox.cancellationRequested() ? 'person' : 'signal' }
+      : reason instanceof EngineError && reason.details === DURATION_BUDGET_STOP ? { code: DURATION_BUDGET_STOP.stop satisfies StopCode } : undefined
     let settled: string | undefined
     database.transaction('execution-stopped', () => {
       lease.assert(token)
@@ -197,12 +258,17 @@ async function execute(database: RunDatabase, admitted: Admitted, options: Resum
       if (pause) {
         inbox.consumePauses()
         appendRunEvent(database, runId, 'workflow_paused', { requestId: pause.requestId, reason: pause.reason })
-      } else appendRunEvent(database, runId, status === 'cancelled' ? 'workflow_cancelled' : 'workflow_failed', { error: { code, message } })
+      } else {
+        // The stop record is written with the terminal event, so the ledger alone answers "why".
+        let stop: StopRecord | undefined
+        try { stop = runStop(projectRunStatus(ledger), { error: { code, message }, ...(stopHint ? { hint: stopHint } : {}) }) } catch { /* The record is evidence; settlement never depends on it. */ }
+        appendRunEvent(database, runId, status === 'cancelled' ? 'workflow_cancelled' : 'workflow_failed', { error: { code, message }, ...(stop ? { stop: JSON.parse(JSON.stringify(stop)) as JsonValue } : {}) })
+      }
     })
     if (inbox.cancellationRequested()) inbox.acknowledgeCancellation(token)
     const status = projectRunStatus(ledger)
     // A requested pause is a resumable stop, not a failure.
-    return settled === 'paused' ? status : { ...status, error: { code, message } }
+    return settled === 'paused' ? status : { ...status, error: { code, message }, ...(stopHint ? { stopHint } : {}) }
   } finally {
     clearInterval(controlTimer); stopHeartbeat(); options.signal?.removeEventListener('abort', abort)
     runtime?.close(); stream.flush(); lease.release(token); await telemetry?.close()
@@ -266,7 +332,10 @@ export async function cancelRun(directory: string, requestId?: string) {
         // lease acquisition must not rewrite terminal truth or duplicate it.
         if (run.status === 'cancelled' || run.status === 'succeeded' || run.completion_json) return
         database.put('runs', { ...run, status: 'cancelled', active_duration_ms: ledger.activeDurationMs(), active_started_at: null })
-        appendRunEvent(database, runId, 'workflow_cancelled', {})
+        // No process owned the run: the cancellation is the request itself (`runtime cancel`).
+        let stop: StopRecord | undefined
+        try { stop = runStop(projectRunStatus(ledger), { hint: { cancelledBy: 'person' } }) } catch { /* The record is evidence; settlement never depends on it. */ }
+        appendRunEvent(database, runId, 'workflow_cancelled', stop ? { stop: JSON.parse(JSON.stringify(stop)) as JsonValue } : {})
       })
       inbox.acknowledgeCancellation(token)
     } finally { lease.release(token) }

@@ -9,11 +9,11 @@
 // installs once per ecosystem, and only then hands a real failure to the model.
 import type { SpawnSyncOptionsWithStringEncoding, SpawnSyncReturns } from 'node:child_process'
 import crossSpawn from 'cross-spawn'
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import semver from 'semver'
-import { headlessEnvironment, packageManagerFallback, projectCommandEnvironment } from '../../pipeline/pipeline-state.js'
+import { headlessEnvironment, packageManagerFallback, projectCommandEnvironment, verificationEnvironment } from '../../pipeline/pipeline-state.js'
 
 // npm/pnpm/yarn are `.cmd` shims on Windows: a bare `spawnSync('npm')` is
 // ENOENT there, which read as an environment failure of its own and sent the
@@ -585,7 +585,9 @@ export function detectCheckCommand(root: string): { command: string; args: strin
       }
     } catch { /* fall through */ }
   }
-  if (has('pytest.ini') || has('pyproject.toml') || has('setup.cfg') || has('tests') && has('requirements.txt')) return { command: process.platform === 'win32' ? 'python' : 'python3', args: ['-m', 'pytest', '-q', '-x'] }
+  // No `-x`: stopping at the first failure made each correction round discover one failure at a time.
+  // One run reports the complete failure set, like the npm, go and cargo commands here do.
+  if (has('pytest.ini') || has('pyproject.toml') || has('setup.cfg') || has('tests') && has('requirements.txt')) return { command: process.platform === 'win32' ? 'python' : 'python3', args: ['-m', 'pytest', '-q'] }
   if (has('go.mod')) return { command: 'go', args: ['test', './...'] }
   if (has('Cargo.toml')) return { command: 'cargo', args: ['test', '-q'] }
   return undefined
@@ -597,19 +599,39 @@ interface GroupCheckOutcome { ran: boolean; ok: boolean; command?: string; outpu
  * timeout), returning the bounded output tail. Used between developer task
  * groups (`verify-per-group`) so a broken group is fixed while its context is
  * still fresh instead of surfacing as five failed suites at the end.
+ *
+ * It runs the project's suite, so it gets the environment of a verification
+ * command (`verificationEnvironment`): no host installation variables, and the
+ * Specrails home redirected to an empty directory that lives for this one run.
+ * Without that directory the check does not run.
+ *
+ * pytest stops at its first failure here (`-x`), unlike in the verify plan: it
+ * prints failure details only when the session ends, so a long suite killed at
+ * the time limit would hand the developer dots and no traceback. This check
+ * feeds one in-place fix; the host verify still reports the complete set.
  */
 export async function runGroupCheck(roots: readonly string[], io: { spawn?: HostSpawn; timeoutMs?: number; onEvent?: (event: { kind: 'tool-start' | 'tool-end' | 'text'; tool?: string; detail?: string; text?: string }) => void } = {}): Promise<GroupCheckOutcome> {
   const spawn = io.spawn ?? defaultSpawn
   for (const root of roots) {
-    const check = detectCheckCommand(root)
-    if (!check) continue
+    const detected = detectCheckCommand(root)
+    if (!detected) continue
+    const check = detected.args.includes('pytest') ? { command: detected.command, args: [...detected.args, '-x'] } : detected
     const label = `${check.command} ${check.args.join(' ')}`
-    io.onEvent?.({ kind: 'tool-start', tool: check.command, detail: `${check.args.join(' ')} (${path.basename(root)}, group check)` })
-    const result = await runHost(spawn, check.command, check.args, { cwd: root, encoding: 'utf8', timeout: io.timeoutMs ?? 3 * 60_000, killSignal: 'SIGKILL', windowsHide: true, env: { ...headlessEnvironment(projectCommandEnvironment(process.env)), CI: '1', FORCE_COLOR: '0' }, maxBuffer: 8 * 1024 * 1024 })
-    io.onEvent?.({ kind: 'tool-end', tool: check.command })
-    const timedOut = result.error?.message?.includes('ETIMEDOUT') || result.signal === 'SIGKILL'
-    const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`.replace(/\u001b\[[0-9;]*m/g, '').trim().slice(-6000)
-    return { ran: true, ok: result.status === 0 && !timedOut, command: label, output: timedOut ? `${output}\n[group check timed out after ${Math.round((io.timeoutMs ?? 180_000) / 1000)} s and was killed]` : output, timedOut }
+    let scratchHome: string
+    try { scratchHome = mkdtempSync(path.join(tmpdir(), 'specrails-group-check-')) } catch (error) {
+      io.onEvent?.({ kind: 'text', text: `Group check skipped (${label}): no scratch home could be created (${error instanceof Error ? error.message : String(error)}); the host verify will run it.` })
+      return { ran: false, ok: true, output: '' }
+    }
+    try {
+      io.onEvent?.({ kind: 'tool-start', tool: check.command, detail: `${check.args.join(' ')} (${path.basename(root)}, group check)` })
+      const result = await runHost(spawn, check.command, check.args, { cwd: root, encoding: 'utf8', timeout: io.timeoutMs ?? 3 * 60_000, killSignal: 'SIGKILL', windowsHide: true, env: { ...verificationEnvironment(headlessEnvironment(projectCommandEnvironment(process.env)), {}, process.platform, scratchHome), CI: '1', FORCE_COLOR: '0' }, maxBuffer: 8 * 1024 * 1024 })
+      io.onEvent?.({ kind: 'tool-end', tool: check.command })
+      const timedOut = result.error?.message?.includes('ETIMEDOUT') || result.signal === 'SIGKILL'
+      const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`.replace(/\u001b\[[0-9;]*m/g, '').trim().slice(-6000)
+      return { ran: true, ok: result.status === 0 && !timedOut, command: label, output: timedOut ? `${output}\n[group check timed out after ${Math.round((io.timeoutMs ?? 180_000) / 1000)} s and was killed]` : output, timedOut }
+    } finally {
+      try { rmSync(scratchHome, { recursive: true, force: true, maxRetries: 2 }) } catch { /* disposable */ }
+    }
   }
   return { ran: false, ok: true, output: '' }
 }

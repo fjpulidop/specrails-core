@@ -5,6 +5,7 @@ import { EngineError, type AttemptFrame, type DurableEngineEvent, type EngineEff
 import { ConcurrencyGate, RepositoryEffectGate } from './concurrency.js'
 import type { RunLedger } from './checkpoint/ledger.js'
 import type { EngineEventStream } from './events.js'
+import type { WriteTurnContinuation } from './write-turn.js'
 
 const COORDINATORS = new Set(['component', 'map', 'join', 'implementation'])
 const UNCERTAIN_EFFECT = new Set(['aborted', 'timeout', 'idle_timeout', 'lease_lost'])
@@ -23,7 +24,8 @@ export class DefinitionExecution implements NodeExecutionPort {
 
   constructor(readonly ledger: RunLedger, private readonly stream: EngineEventStream,
     private readonly signal: AbortSignal, concurrency = 1,
-    private readonly finalize?: (frame: AttemptFrame, result: PieceResult, effect: EngineEffect) => PieceResult) { this.agents = new ConcurrencyGate(concurrency) }
+    private readonly finalize?: (frame: AttemptFrame, result: PieceResult, effect: EngineEffect) => PieceResult,
+    private readonly beginWriteTurn?: (frame: AttemptFrame) => WriteTurnContinuation | null) { this.agents = new ConcurrencyGate(concurrency) }
 
   async enter(input: NodeAdmission): Promise<AttemptFrame> {
     if (this.signal.aborted) throw new EngineError('aborted', 'Execution cancelled before node admission')
@@ -78,9 +80,12 @@ export class DefinitionExecution implements NodeExecutionPort {
     // effect window until that transaction; process shutdown releases it too.
   }
 
-  async failed(frame: AttemptFrame, error: unknown, options: { retry: boolean }): Promise<{ retryable: boolean }> {
+  async failed(frame: AttemptFrame, error: unknown, options: { retry: boolean; continueWrite?: boolean }): Promise<{ retryable: boolean }> {
     const input = this.admissions.get(frame.attemptId), details = errorDetails(error)
-    const retryable = options.retry && input?.retry.retrySafe === true && !['aborted', 'lease_lost'].includes(details.code) && !(input.effect === 'write' && UNCERTAIN_EFFECT.has(details.code))
+    // Write-turn recovery: never past a cancellation or abort, whatever error it surfaced as, and only when the
+    // run would admit another attempt (budget, fail-fast); otherwise the failure settles exactly as without it.
+    const continued = options.continueWrite === true && input?.effect === 'write' && !this.signal.aborted && this.ledger.admitsAfterFailure()
+    const retryable = continued || options.retry && input?.retry.retrySafe === true && !['aborted', 'lease_lost'].includes(details.code) && !(input.effect === 'write' && UNCERTAIN_EFFECT.has(details.code))
     if (retryable) {
       this.ledger.fail(frame, details, true)
       this.release(frame.attemptId)
@@ -89,6 +94,15 @@ export class DefinitionExecution implements NodeExecutionPort {
     // A final failure stays running until its atomic terminal marker commits.
     return { retryable }
   }
+
+  writeTurn(frame: AttemptFrame): WriteTurnContinuation | null {
+    const continuation = this.beginWriteTurn?.(frame) ?? null
+    this.stream.flush()
+    return continuation
+  }
+
+  spentAttempts(frame: AttemptFrame): number { return this.ledger.spentAttempts(frame.visitId, frame.attempt) }
+  answeredQuestions(frame: AttemptFrame) { return this.ledger.answeredQuestions(frame.visitId) }
 
   committed(events: DurableEngineEvent[]): void {
     for (const event of events) if (event.attemptId && /^step_(?:succeeded|failed|blocked|paused|interrupted)$/.test(event.type)) this.release(event.attemptId)

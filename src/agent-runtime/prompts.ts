@@ -7,7 +7,7 @@ import { CLARIFICATIONS_SCHEMA, CLARIFICATION_LIMIT, DEFAULT_CLARIFICATION_POLIC
 import type { ProjectRulesContext } from './project-rules.js'
 
 /** Bump whenever the wording changes: the version is part of the frozen run identity. */
-export const ROLE_INSTRUCTIONS_VERSION = '18'
+export const ROLE_INSTRUCTIONS_VERSION = '19'
 const OUTPUT_TAIL = 6_000
 /** One senior engineer, rendered once per role prompt (never repeated inside it): the identity the implement pipeline's roles share. */
 const ENGINEER = 'a T-shaped principal engineer with decades of delivery across web, mobile and backend systems: deep in software design and testing, broad across product, UX, data, security, infrastructure and operations; fluent in hexagonal (ports and adapters) architecture, SOLID, design patterns, Clean Code, The Pragmatic Programmer, refactoring, legacy-code seams and AI-assisted development. You work for the user, the operator and the next maintainer, and you treat AI-generated code, including your own, with the scepticism owed to any untrusted contribution.'
@@ -47,6 +47,8 @@ export interface RoleInstructionOptions {
   adoptedOutputs?: AdoptedOutput[]
   /** The run's `derive-change` coverage report (derivation.json), rendered for the reviewer. */
   derivation?: DerivationReport
+  /** The committed `requirement-trace` output of the candidate under review (engine 2, capability `requirementTrace`), rendered for the reviewer. */
+  requirementTrace?: RequirementTraceContext
   /** Requirement ids (`capability/slug`) the change adds, modifies or renames: the developer tags one test for each. */
   requirementTags?: string[]
   /** Baseline on touch: characterization tests that passed on the base code before the change (developer and reviewer). */
@@ -54,6 +56,8 @@ export interface RoleInstructionOptions {
   /** `.specrails/rules.json`: discovered gates (architect, as the default verification proposal) and `humanOnly` rules (reviewer, as human checks). */
   projectRules?: ProjectRulesContext
 }
+/** What the reviewer is given of a host-computed requirement trace; `summary` is the piece's own text, verbatim. */
+export interface RequirementTraceContext { summary: string; status: string; mode: 'static' | 'receipt'; receiptId: string | null }
 export interface BaselineContext { receiptId?: string; tests: string[]; uncovered: string[] }
 export interface AdoptedOutput { repositoryId?: string; path: string }
 /** The derivation.json fields the reviewer reads; written by the `derive-change` piece, never by a role. */
@@ -322,8 +326,8 @@ function developerTail(verification: VerificationCommand[] | undefined): string[
     '',
     '## Durable implementation progress',
     '',
-    'When loading the official apply skill, read its savedProgress handoff before repeating investigation. Reconcile it with the current diff and tasks; it is advisory history, never accepted verification evidence. Preserve completed work and previously discovered test commands or environment blockers. Recheck a blocker only when its relevant condition changed.',
-    'After each completed task, and whenever the next action or a blocker changes, call the scoped workflow action write_progress with progress: {summary, completedTasks, nextTasks, checks: [{command, outcome}], blockers}. Replace the previous handoff with a concise current account (at most 8 KB); include exact focused test commands, original exit outcomes, relevant paths and the next discriminating action. Keep nextTasks concrete enough for a fresh session to continue unfinished work. Do not include full logs, credentials or claims that old checks authorize acceptance. The host persists this record outside the frozen OpenSpec artifacts. Use read_progress to refresh it. If interrupted, the next session receives it from load_skill; do not write runtime files directly.',
+    'Read the savedProgress handoff that comes with the official apply skill before repeating investigation. Reconcile it with the current diff and tasks; it is advisory history, never accepted verification evidence. Preserve completed work and previously discovered test commands. Its previouslyReportedBlockers are an earlier session\'s claims about an environment that may have changed: use them to know what to probe first, and reproduce one in this turn (run its command or probe again) before you report it or leave a task undone because of it. A blocker you did not reproduce in this turn is not a blocker.',
+    'After each completed task, and whenever the next action or a blocker changes, call the scoped workflow action write_progress with progress: {summary, completedTasks, nextTasks, checks: [{command, outcome}], blockers}. Replace the previous handoff with a concise current account (at most 8 KB); include exact focused test commands, original exit outcomes, relevant paths and the next discriminating action. Keep nextTasks concrete enough for a fresh session to continue unfinished work. List under blockers only what you reproduced in this turn, each with its failing command and outcome; drop an earlier one that no longer reproduces. Do not include full logs, credentials or claims that old checks authorize acceptance. The host persists this record outside the frozen OpenSpec artifacts. Use read_progress to refresh it. If interrupted, the next session receives it with the apply skill; do not write runtime files directly.',
     '',
     '## Output contract',
     '',
@@ -685,6 +689,27 @@ export const DERIVED_SCOPE_RULE: readonly string[] = [
   '- A change no request or decision supports is an "unrequested change": report it as such (the task says where), with the file and the behaviour, for the PERSON to decide whether to keep it (recorded as a requirement) or revert it. Never ask the fixer or the deriver to revert it yourself.',
 ]
 
+/**
+ * The host's requirement trace is evidence about tags, never a verdict: a tag proves a test claims
+ * a requirement, not that the test demonstrates it, so the reviewer's own judgement stays in force.
+ */
+function requirementTraceSection(trace: RequirementTraceContext | undefined): string[] {
+  if (!trace) return []
+  const partial = trace.status === 'incomplete'
+  return [
+    '',
+    '## Requirement trace (host-computed)',
+    trace.mode === 'receipt'
+      ? `Core crossed the requirement tags of this change with the tests the host verification executed${trace.receiptId ? ` (receipt ${trace.receiptId})` : ''}. Result: ${trace.status}.`
+      : `Core read the requirement tags of this change statically, without running anything. Result: ${trace.status}.`,
+    'A tag proves that a test claims a requirement, not that the test demonstrates it: open each tagged test and judge it. "The test does not demonstrate the requirement" remains a valid blocking issue whatever this trace says.',
+    'Give a verdict on every entry the trace lists as hollow, deleted, renamed or weakened, and on every changed file outside the declared scope: either it is justified by the change (say why) or it is an issue.',
+    ...(partial ? ['This trace is incomplete (the reasons are listed in it): for whatever it does not cover, check the requirement tags yourself as you would without it.'] : []),
+    '',
+    trace.summary,
+  ]
+}
+
 function derivationSection(derivation: DerivationReport | undefined): string[] {
   if (!derivation) return []
   const unexplained = derivation.unexplainedFiles.slice(0, 200)
@@ -738,6 +763,7 @@ export function roleInstructions(roleOrDescriptor: AgentRole | RoleDescriptor, c
     ...baselineSection(role, options.baseline),
     ...(role === 'reviewer' ? reReviewSection(options.reReview) : []),
     ...(role === 'reviewer' ? derivationSection(options.derivation) : []),
+    ...(role === 'reviewer' ? requirementTraceSection(options.requirementTrace) : []),
     ...(role === 'architect' ? projectGatesSection(context, options.projectRules, options.verification) : []),
     ...(role === 'reviewer' ? humanRulesSection(options.projectRules) : []),
     ...adoptedOutputSection(role, adopted),

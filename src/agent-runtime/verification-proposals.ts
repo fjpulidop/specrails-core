@@ -15,9 +15,15 @@
 // `swift build`, `go vet ./...`, `node --check web/main.js`): those run the
 // repository's manifests like the configured check does, so refusing them
 // only left a reviewer asking for evidence the host would never produce.
-import { existsSync, readFileSync, statSync } from 'node:fs'
+//
+// A proposal that repeats a command the plan already holds is dropped, so one
+// suite never runs twice per verification. "The same command" means the same
+// subprocess (repository, resolved directory, executable, arguments,
+// environment); how the directory was spelled does not matter. A proposal that
+// names no environment also repeats a configured check that declares one.
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
-import { ACCEPTANCE_SCRIPT_TIMEOUT_MS, type PipelineContext, type VerificationCommand } from '../pipeline/pipeline-state.js'
+import { ACCEPTANCE_SCRIPT_TIMEOUT_MS, isHostOnlyVerificationKey, repositoryWorkingDirectory, type PipelineContext, type PipelineRepository, type VerificationCommand } from '../pipeline/pipeline-state.js'
 
 /** The package script a command runs (`npm test`, `npm run x`, `pnpm [run] x`, `yarn [run] x`), when it runs exactly one with no extra arguments. */
 export function packageScriptOf(command: Pick<VerificationCommand, 'command' | 'args'>): string | undefined {
@@ -122,28 +128,87 @@ function declaresScript(directory: string, script: string): boolean {
   } catch { return false }
 }
 
-const planKey = (command: VerificationCommand): string => JSON.stringify([command.repositoryId, command.cwd ?? '', command.command, command.args])
+/** The real location of a path when it exists (so a symlinked checkout and its target compare equal), else its lexical form. */
+function realPath(target: string): string {
+  try { return realpathSync.native(target) } catch { return path.resolve(target) }
+}
+
+/**
+ * The directory a command runs in, relative to its repository root with `/` separators
+ * (`''` is the root). It resolves the way command validation does: no `cwd` means the
+ * repository's working directory (its first scope directory, else the root); a relative
+ * `cwd` resolves against the root; an absolute one is taken as is. `npm test` without
+ * `cwd`, with `cwd: '.'` and with the checkout's absolute path are therefore one place.
+ */
+function planDirectory(repository: Pick<PipelineRepository, 'path' | 'scope'>, cwd: string | undefined): string {
+  const root = realPath(repository.path)
+  const target = realPath(cwd === undefined ? repositoryWorkingDirectory(repository) : path.resolve(repository.path, cwd))
+  return path.relative(root, target).split(path.sep).join('/')
+}
+
+/**
+ * What makes two plan entries the same subprocess: repository, resolved directory,
+ * executable, arguments and environment overrides. Anything that differs in one of them
+ * stays a separate command: another script, another flag, a nested package directory,
+ * `env HEADLESS=1 npm test` (another executable) or an explicit `env` override.
+ * The timeout is not part of the identity. `withEnv: false` gives the identity without
+ * the environment, used to match a proposal that names none against a configured check.
+ */
+function planKey(repository: Pick<PipelineRepository, 'path' | 'scope'>, command: VerificationCommand, withEnv = true): string {
+  const env = withEnv ? Object.entries(command.env ?? {}).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)) : []
+  return JSON.stringify([command.repositoryId, planDirectory(repository, command.cwd), command.command, command.args, env])
+}
+
+/** True when a proposal's `env` names a variable of the host installation, which verification withholds from checked programs. */
+const namesHostVariable = (command: VerificationCommand): boolean => Object.keys(command.env ?? {}).some(key => isHostOnlyVerificationKey(key.toUpperCase()))
 
 /**
  * The proposals to append to `planned` (already scope-defaulted). `normalize`
  * applies the caller's scope default; proposals are expected to be
  * structurally valid.
+ *
+ * One subprocess appears once in the plan (same repository, resolved directory,
+ * executable, arguments and environment, see `planKey`), so a suite the architect
+ * re-proposes with an explicit `cwd` does not run twice per verification:
+ * - The earlier entry wins and stays as written. `planned` comes first, so a
+ *   configured command always wins over a proposal and keeps its own key, label,
+ *   policy, environment and timeout; among proposals the first one stays. A repeat
+ *   is dropped whatever timeout it names: a proposal never adds a second run of a
+ *   command, nor changes the limit of the entry it repeats.
+ * - A proposal that names no environment repeats a configured command with the same
+ *   repository, directory, executable and arguments whatever `env` that command
+ *   declares: the configured check decides how its suite runs, and the role output
+ *   schemas cannot express `env` at all. Only an explicit, different `env` in the
+ *   proposal makes it another command.
+ * - A proposal whose `env` names a host installation variable (`SPECRAILS_*` outside
+ *   the verification passthrough list) is ignored: only a configured check may hand
+ *   one of those to a checked program.
  */
 export function admitVerificationProposals(context: PipelineContext, planned: readonly VerificationCommand[], proposals: readonly VerificationCommand[], normalize: (command: VerificationCommand) => VerificationCommand): VerificationCommand[] {
   const configured = new Set(planned.map(command => command.repositoryId))
-  const seen = new Set(planned.map(planKey))
   const admitted: VerificationCommand[] = []
+  const seen = new Set<string>()
+  // Configured commands by what they run, whatever environment they declare.
+  const configuredRuns = new Set<string>()
+  for (const command of planned) {
+    const repository = context.repositories.find(repo => repo.id === command.repositoryId)
+    if (!repository) continue
+    seen.add(planKey(repository, command))
+    configuredRuns.add(planKey(repository, command, false))
+  }
   for (const raw of proposals) {
     const repository = context.repositories.find(repo => repo.id === raw.repositoryId)
     if (!repository) continue
     const command = normalize(raw)
+    if (namesHostVariable(command)) continue
     if (configured.has(raw.repositoryId)) {
       const script = packageScriptOf(command)
       const packageScript = !!script && declaresScript(path.resolve(repository.path, command.cwd ?? '.'), script)
       if (!packageScript && !runsRepositoryScript(repository.path, command) && !runsToolchainCheck(repository.path, command)) continue
     }
-    const key = planKey(command)
+    const key = planKey(repository, command)
     if (seen.has(key)) continue
+    if (!Object.keys(command.env ?? {}).length && configuredRuns.has(key)) continue
     seen.add(key)
     // A repository script is an acceptance check (a container build, a restart): it gets the longer
     // limit. Tests and package scripts keep the ordinary default.

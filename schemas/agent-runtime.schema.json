@@ -13,6 +13,11 @@
       "verification": { "type": "object", "additionalProperties": false, "properties": { "maxConcurrency": { "type": "integer", "minimum": 1, "maximum": 4 } } }
     } },
     "guardrails": { "type": "object", "additionalProperties": false, "properties": { "plan-validation": { "type": "boolean" }, "genuine-blocking-question": { "type": "boolean" }, "plan-language-hint": { "type": "boolean" }, "frozen-plan-writes": { "type": "boolean" }, "primary-language": { "type": "boolean" }, "duplicate-sibling": { "type": "boolean" }, "one-test-per-module": { "type": "boolean" }, "empty-write": { "type": "boolean" }, "evidence-gated-ticking": { "type": "boolean" }, "inventory-retry": { "type": "boolean" }, "synthetic-corrections": { "type": "boolean" }, "silent-group-closure": { "type": "boolean" }, "verify-per-group": { "type": "boolean" }, "test-reachability": { "type": "boolean" }, "exit-code-honesty": { "type": "boolean" }, "environment-repair": { "type": "boolean" }, "lockfile-repair": { "type": "boolean" }, "verify-idle-timeout": { "type": "boolean" }, "verification-output-adoption": { "type": "boolean" } } },
+    "resilience": { "type": "object", "additionalProperties": false, "description": "Opt-in recovery behaviours of a role turn; every switch defaults to false. Send a switch only when runtime api advertises the capability of the same name.", "properties": {
+      "launchRetry": { "type": "boolean", "description": "A CLI invocation whose provider process died before any work is re-run after 15 s and 45 s before it fails with launch_failed." },
+      "structuredReemit": { "type": "boolean", "description": "A structured reply still invalid after its repair turn gets one fresh read-only re-emit turn before the turn is declared invalid." },
+      "toolIdleWindow": { "type": "boolean", "description": "While a tool call is in flight a CLI role may stay silent for the longest configured verification command timeout plus two minutes (ceiling 60 minutes) instead of the plain idle limit." }
+    } },
     "rolePrompts": { "type": "object", "propertyNames": { "pattern": "^[a-z][a-z0-9-]{0,63}$" }, "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 20000, "pattern": "\\S" }, "properties": {
       "architect": { "type": "string", "minLength": 1, "maxLength": 20000, "pattern": "\\S" },
       "developer": { "type": "string", "minLength": 1, "maxLength": 20000, "pattern": "\\S" },
@@ -59,6 +64,9 @@
         "properties": {
           "effort": {
             "$ref": "#/definitions/effort"
+          },
+          "effortMode": {
+            "$ref": "#/definitions/effortMode"
           },
           "thinking": {
             "type": "string",
@@ -159,6 +167,7 @@
       "timeoutMs": { "$ref": "#/definitions/positiveInteger" }
     } },
     "effort": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+    "effortMode": { "enum": ["preference", "required"], "description": "Capability effortPreference. How an effort the transport cannot confirm is treated: required (default) refuses the run at admission; preference runs the role at the provider default and records it. Applies to effort and escalation.effort; needs one of them." },
     "inputList": { "type": "array", "maxItems": 256, "items": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S" } },
     "checkPolicy": { "type": "object", "additionalProperties": false, "properties": {
       "reuse": { "enum": ["never", "snapshot-local"] }, "inputs": { "$ref": "#/definitions/inputList" },
@@ -170,6 +179,7 @@
     "score": { "type": "number", "minimum": 0, "maximum": 100 },
     "agent": { "type": "object", "additionalProperties": false, "required": ["provider"], "dependencies": { "escalation": ["model"] }, "properties": {
       "effort": { "$ref": "#/definitions/effort" },
+      "effortMode": { "$ref": "#/definitions/effortMode" },
       "thinking": { "type": "string", "enum": ["on", "off"], "description": "OpenAI-compatible engines only: private thinking (chat_template_kwargs.enable_thinking). Default off." },
       "escalation": { "type": "object", "additionalProperties": false, "required": ["model"], "properties": {
         "model": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^-\\r\\n\\u0000][^\\r\\n\\u0000]*$" }, "effort": { "$ref": "#/definitions/effort" }

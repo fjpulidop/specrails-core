@@ -1,7 +1,8 @@
 import { codexOutputSchema, restoreOptionalFields } from './codex-schema.js'
-import { assertEffortSupported, cliCapabilities } from './capabilities.js'
+import { memoizedCliCapabilities, settleRequestEffort } from './capabilities.js'
 import { providerDiagnostic } from './provider-diagnostic.js'
-import { isProviderUnavailableError } from './failure-classification.js'
+import { isDeterministicProviderFailure, isProviderAuthError, isProviderConfigurationError, isProviderLimitError, isProviderUnavailableError, outageRetriesSpentNote } from './failure-classification.js'
+import { AgentLimitError, limitStopOf } from './limit-stop.js'
 import { claudeRateLimit, describeRateLimit, isRejected } from './provider-rate-limits.js'
 import type { RateLimitInfo } from './session/domain/types.js'
 import { toolEvent } from './tool-event.js'
@@ -12,7 +13,7 @@ import path from 'node:path'
 import { sumCacheUsage, type CacheTokenUsage } from './efficiency-types.js'
 import { normalizeKimiCliModel } from './kimi-model.js'
 import { AgentExecutionError, unknownUsage, normalizeAgentRequest, requestPolicy, isBuiltinRole, type AgentEvent, type AgentExecutor, type AgentLimits, type AgentRequest, type AgentResult, type AgentUsage, type CliProvider } from './executor-types.js'
-import { runCliProcess, type CliInvocation, type CliProcessRunner } from './cli-process.js'
+import { runCliProcess, type CliInvocation, type CliLivenessControl, type CliProcessRunner } from './cli-process.js'
 import { canonicalWorkspace } from './workspace-tools.js'
 import { parseStructuredText } from './openai-executor.js'
 import { executeKimiReadonlyAcp } from './kimi-acp.js'
@@ -27,15 +28,44 @@ const NO_TOTAL_TIME_LIMIT = 0
 export interface CliExecutorOptions {
   runProcess?: CliProcessRunner
   env?: NodeJS.ProcessEnv
-  /** Waits before re-running an invocation the provider's service refused before any work (tests shorten them). */
+  /** Waits before re-running an invocation that failed before any work (tests shorten them). */
   transientRetryDelaysMs?: readonly number[]
+  /** `true` also re-runs an invocation whose provider process died at launch (opt-in: `resilience.launchRetry`, capability `launchRetry`). Unset or `false` keeps only the outage retry, as before the capability. */
+  launchRetry?: boolean
 }
 /**
- * A provider outage that refuses a turn before it does anything (Codex's account routing
- * discovery, a dropped connection, a 5xx) usually clears within a minute. The same
- * invocation is re-run after these waits; a turn that already did work is never re-run here.
+ * THE launch retry (capability `launchRetry`). An invocation that failed before the provider
+ * did any work is re-run after these waits, for every role and node, read or write:
+ *
+ * - a provider outage that refuses the turn (Codex's account routing discovery, a dropped
+ *   connection, a 5xx), which usually clears within a minute;
+ * - a provider process that died at launch without reporting a failure in its own protocol
+ *   (a failed MCP bridge handshake, an exit with no diagnostic).
+ *
+ * "No work" is read from the invocation's own record, never from the error text: no model
+ * turn, no tool call started, no reply text and no output token (`launchRecord`). Such an
+ * invocation cannot have changed the candidate, so re-running it is safe for a write role too.
+ * A turn that did any work is never re-run here, and neither is a deterministic failure
+ * (sign-in, configuration, a usage limit): it would fail the same way after the waits.
+ *
+ * This layer owns the retry. When it is exhausted the error is typed `launch_failed`, or
+ * `provider_unavailable` with the sentence of `outageRetriesSpentNote` for an outage, and the
+ * engine's node retry does not retry either again (`nodeRetryAllowed`), so one failure is never
+ * waited for by two layers. An outage that cut a turn after it did work is not retried here
+ * (it carries no such sentence): a read node that opts in may run that turn again.
  */
 export const TRANSIENT_RETRY_DELAYS_MS: readonly number[] = [15_000, 45_000]
+
+/** What one invocation did, as its stream showed it. */
+export interface LaunchRecord { exitCode: number; turns: number; toolCalls: number; replyChunks: number; outputTokens: number | null; reportedFailure: boolean; terminal: boolean }
+/** The invocation ended in failure and its record shows the provider did no work at all. */
+export function failedBeforeWork(record: LaunchRecord): boolean {
+  return record.exitCode !== 0 && record.turns === 0 && record.toolCalls === 0 && record.replyChunks === 0 && !record.outputTokens
+}
+/** The provider process died without saying why in its own protocol: no failure event and no terminal result. */
+export function diedAtLaunch(record: LaunchRecord): boolean {
+  return failedBeforeWork(record) && !record.reportedFailure && !record.terminal
+}
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -96,7 +126,9 @@ export function buildCliInvocation(provider: CliProvider, request: AgentRequest,
         ...(options.openspecBridge ? ['-c', 'mcp_servers.specrails_openspec.command=' + JSON.stringify(options.openspecBridge.command), '-c', 'mcp_servers.specrails_openspec.args=' + JSON.stringify(options.openspecBridge.args), '-c', 'mcp_servers.specrails_openspec.default_tools_approval_mode="approve"', '-c', 'mcp_servers.specrails_openspec.required=true'] : []),
       ]
       // `codex exec resume` has no --sandbox flag; the same policy travels as a config override.
-      if (resume) return { command: 'codex', stdin: request.prompt, args: ['exec', 'resume', ...common, '-c', `sandbox_mode="${sandbox}"`, ...(readOnly ? ['-c', 'sandbox_workspace_write.writable_roots=[]'] : []), resume, '-'] }
+      // The schema file is passed on resume only when the installed CLI lists the flag (capability `schemaOnResume`).
+      if (resume) return { command: 'codex', stdin: request.prompt, args: ['exec', 'resume', ...common, '-c', `sandbox_mode="${sandbox}"`, ...(readOnly ? ['-c', 'sandbox_workspace_write.writable_roots=[]'] : []),
+        ...(options.codexSchemaFile ? ['--output-schema', options.codexSchemaFile] : []), resume, '-'] }
       return { command: 'codex', stdin: request.prompt, args: [
         'exec', ...common, '--sandbox', sandbox,
         ...(options.codexSchemaFile ? ['--output-schema', options.codexSchemaFile] : []),
@@ -258,7 +290,7 @@ export function cliToolEvents(provider: CliProvider, event: Record<string, unkno
 }
 export class CliExecutor implements AgentExecutor {
   constructor(private readonly provider: CliProvider, private readonly options: CliExecutorOptions = {}) {}
-  capabilities(model?: string) { return cliCapabilities(this.provider, model, this.options) }
+  capabilities(model?: string) { return memoizedCliCapabilities(this.provider, model, this.options) }
   private readonly capabilityChecks = new Map<string, Promise<void>>()
   async validateOpenSpec(context: import('./openspec.js').OpenSpecRoleContext): Promise<void> {
     const key = openSpecPolicy(context).access
@@ -274,13 +306,17 @@ export class CliExecutor implements AgentExecutor {
     }
     await checked
   }
+  /** Whether the installed Codex accepts `--output-schema` on `exec resume` (probed, memoised; unknown means no). */
+  private async schemaOnResume(model?: string): Promise<boolean> {
+    try { return (await this.capabilities(model)).schemaOnResume === true } catch { return false }
+  }
   validateLimits(limits: AgentLimits): void {
     if (limits.maxCostUsd !== undefined && this.provider !== 'claude') throw new AgentExecutionError(`A strict USD cap is unsupported by the ${this.provider} CLI. Use Claude's native cap or remove the dollar cap.`, 'cost_limit_unsupported')
     if (limits.maxTokens !== undefined && this.provider === 'kimi') throw new AgentExecutionError('Kimi does not report authoritative token usage. Remove the token cap or select another provider for this role.', 'usage_unavailable')
   }
   async execute(request: AgentRequest): Promise<AgentResult> {
     request = normalizeAgentRequest(request)
-    if (request.effort !== undefined) assertEffortSupported(request, await this.capabilities(request.model))
+    request = (await settleRequestEffort(request, () => this.capabilities(request.model))).request
     this.validateLimits(request)
     const scope = canonicalWorkspace(request.cwd, request.allowedRoots)
     if (this.provider === 'kimi' && request.nativeCommand) request = await renderKimiRequest(request, this.options)
@@ -288,7 +324,11 @@ export class CliExecutor implements AgentExecutor {
     const runner = this.options.runProcess ?? runCliProcess
     // The account's last reported usage-limit state: a refusal explains a failed invocation.
     let rateLimit: RateLimitInfo | undefined
-    let temporary: string | undefined, kimiAgentFile: string | undefined, geminiPolicyFile: string | undefined, codexSchemaFile: string | undefined, stream = '', turns = 0, observedSession: string | undefined
+    let temporary: string | undefined, kimiAgentFile: string | undefined, geminiPolicyFile: string | undefined, codexSchemaFile: string | undefined, stream = '', turns = 0, toolCalls = 0, replyChunks = 0, observedSession: string | undefined
+    // Whether the failure that ended the last invocation was a launch failure (see TRANSIENT_RETRY_DELAYS_MS).
+    let launchFailure = false
+    // How many of this layer's own waits an outage already used up (0: it was never waited for here).
+    let outageRetries = 0
     const assistantIds = new Set<string>()
     const scratch = (): string => temporary ??= mkdtempSync(path.join(tmpdir(), 'specrails-' + this.provider + '-role-'))
     try {
@@ -322,16 +362,25 @@ export class CliExecutor implements AgentExecutor {
         kimiAgentFile = path.join(scratch(), 'readonly.md')
         writeFileSync(kimiAgentFile, '---\nname: specrails-readonly\ndescription: Execute one read-only Specrails role\ntools:\n  - Read\n  - Grep\n  - Glob\nsubagents: []\n---\nExecute the supplied task and return its complete result. All instructions are supplied in the task.\n', { mode: 0o600 })
       }
-      if (this.provider === 'codex' && request.outputSchema && !request.resumeSessionId) {
+      // A resumed Codex turn is schema-constrained too when the installed CLI accepts the flag
+      // on `exec resume`; an older CLI resumes unconstrained, exactly as before, and the host's
+      // own validation (and its repair and re-emit turns) still decides.
+      if (this.provider === 'codex' && request.outputSchema && (!request.resumeSessionId || await this.schemaOnResume(request.model))) {
         codexSchemaFile = path.join(scratch(), 'output-schema.json')
         writeFileSync(codexSchemaFile, JSON.stringify(codexOutputSchema(request.outputSchema)), { mode: 0o600 })
       }
       const delays = this.options.transientRetryDelaysMs ?? TRANSIENT_RETRY_DELAYS_MS
       let result: Awaited<ReturnType<typeof runner>>
+      let live: CliLivenessControl | undefined
       for (let retry = 0; ; retry++) {
-      stream = ''; turns = 0; rateLimit = undefined
+      stream = ''; turns = 0; toolCalls = 0; replyChunks = 0; rateLimit = undefined; launchFailure = false
       result = await runner(buildCliInvocation(this.provider, normalized, { kimiAgentFile, geminiPolicyFile, codexSchemaFile, openspecBridge, mcpConfigFile }), {
         cwd: scope.cwd, signal: request.signal, timeoutMs: request.timeoutMs ?? NO_TOTAL_TIME_LIMIT, idleTimeoutMs: request.idleTimeoutMs ?? 15 * 60_000, env: executionEnv,
+        // Capability `toolIdleWindow` (opt-in per request): a tool call in flight may stay silent for
+        // the tool window. Without it no liveness control is installed and the idle limit is as before.
+        ...(request.toolIdleTimeoutMs ? { toolIdleTimeoutMs: request.toolIdleTimeoutMs, liveness: (control: CliLivenessControl) => { live = control } } : {}),
+        // A resume after machine sleep is a fact of the run, not a failure: it is said in the role's log.
+        onLimitEvent: event => { if (event.type === 'suspended_resume') request.onEvent?.({ kind: 'text', text: `\nThe machine was suspended for about ${Math.max(1, Math.round(event.gapMs / 60_000))} min; that time is not counted against this turn's limits.\n` }) },
         onLine: line => {
           stream += line + '\n'
           let event: Record<string, unknown>
@@ -361,18 +410,30 @@ export class CliExecutor implements AgentExecutor {
             if (event.type === 'message' && event.role === 'assistant' && typeof event.content === 'string') delta = event.content
           } else if (this.provider === 'kimi' && event.role === 'assistant') { turns++; delta = typeof event.content === 'string' ? event.content : textBlocks(event.content) }
           if (request.maxTurns !== undefined && turns > request.maxTurns) throw new AgentExecutionError('CLI exceeded its configured turn/tool limit', 'max_turns', parseCliOutput(this.provider, stream).usage)
-          for (const tool of cliToolEvents(this.provider, event)) request.onEvent?.(tool)
-          if (delta) request.onEvent?.({ kind: 'text', text: delta })
+          for (const tool of cliToolEvents(this.provider, event)) { toolCalls++; if (tool.kind === 'tool-start') live?.toolStarted(); request.onEvent?.(tool) }
+          if (delta) { replyChunks++; request.onEvent?.({ kind: 'text', text: delta }) }
         },
       })
-      // The provider's service refused the turn before it did any work: wait and run it again.
-      if (result.exitCode !== 0 && turns === 0 && retry < delays.length && !(rateLimit && isRejected(rateLimit))) {
+      // The invocation failed before the provider did any work: wait and run it again (the launch retry).
+      if (result.exitCode !== 0 && turns === 0 && !(rateLimit && isRejected(rateLimit))) {
+        const attempt = parseCliOutput(this.provider, result.stdout)
+        const record: LaunchRecord = { exitCode: result.exitCode, turns, toolCalls, replyChunks, outputTokens: attempt.usage.outputTokens, reportedFailure: attempt.failed || attempt.failureKind !== undefined, terminal: attempt.terminal }
         const diagnostic = providerDiagnostic(result.stdout, result.stderr, { ...process.env, ...this.options.env })
-        if (isProviderUnavailableError('provider_execution_error', `${this.provider} execution failed. ${diagnostic}`)) {
-          request.onEvent?.({ kind: 'text', text: `\n${this.provider} service unavailable (${diagnostic.slice(0, 200)}); retrying in ${Math.round(delays[retry]! / 1000)} s.\n` })
+        const failure = `${this.provider} execution failed. ${diagnostic}`
+        const outage = isProviderUnavailableError('provider_execution_error', failure)
+        const sessionMissing = this.provider === 'claude' && !!request.resumeSessionId && CLAUDE_SESSION_MISSING.test(result.stdout + '\n' + result.stderr)
+        // A sign-in, configuration or usage-limit failure repeats itself: never waited for.
+        const deterministic = sessionMissing || isProviderLimitError('provider_execution_error', failure) || isDeterministicProviderFailure('provider_execution_error', failure)
+        launchFailure = !deterministic && !outage && this.options.launchRetry === true && diedAtLaunch(record)
+        // An outage keeps its earlier rule (no model turn), and never re-runs a turn whose tool call had started.
+        if (!deterministic && (outage ? toolCalls === 0 : launchFailure) && retry < delays.length) {
+          request.onEvent?.({ kind: 'text', text: outage
+            ? `\n${this.provider} service unavailable (${diagnostic.slice(0, 200)}); retrying in ${Math.round(delays[retry]! / 1000)} s.\n`
+            : `\n${this.provider} stopped before doing any work (exit ${result.exitCode}${diagnostic ? `: ${diagnostic.slice(0, 200)}` : ', no diagnostic'}); launch retry ${retry + 1} of ${delays.length} in ${Math.round(delays[retry]! / 1000)} s.\n` })
           await abortableDelay(delays[retry]!, request.signal)
           continue
         }
+        outageRetries = !deterministic && outage && toolCalls === 0 ? retry : 0
       }
       break
       }
@@ -395,9 +456,18 @@ export class CliExecutor implements AgentExecutor {
         if (rateLimit && isRejected(rateLimit)) {
           throw new AgentExecutionError(`${this.provider} usage limit reached (${describeRateLimit(rateLimit)}).${diagnostic ? ' ' + diagnostic : ''}`, 'provider_limit', parsed.usage)
         }
-        const failure = `${this.provider} execution failed${result.exitCode !== 0 ? ` (exit ${result.exitCode})` : ''}.${diagnostic ? ' ' + diagnostic : ' The provider did not report a diagnostic.'}`
-        // A transient outage is typed so the run is classified provider_unavailable, not a crash.
-        throw new AgentExecutionError(failure, isProviderUnavailableError('provider_execution_error', failure) ? 'provider_unavailable' : 'provider_execution_error', parsed.usage)
+        const failed = `${this.provider} execution failed${result.exitCode !== 0 ? ` (exit ${result.exitCode})` : ''}.${diagnostic ? ' ' + diagnostic : ' The provider did not report a diagnostic.'}`
+        const failure = failed + (outageRetries > 0 && isProviderUnavailableError('provider_execution_error', failed) ? outageRetriesSpentNote(outageRetries) : '')
+        // The cause is typed where Core can tell it, so no reader has to guess from the sentence:
+        // a transient outage (`provider_unavailable`, not a crash), a limit the provider only
+        // words (the code stays `provider_execution_error`: `isProviderLimitError` reads it), a
+        // signed-out CLI, a configuration problem, a launch that kept failing, else the plain error.
+        const code = isProviderUnavailableError('provider_execution_error', failure) ? 'provider_unavailable'
+          : isProviderLimitError('provider_execution_error', failure) ? 'provider_execution_error'
+            : isProviderAuthError('provider_execution_error', failure) ? 'provider_auth'
+              : isProviderConfigurationError('provider_execution_error', failure) ? 'provider_configuration'
+                : launchFailure ? 'launch_failed' : 'provider_execution_error'
+        throw new AgentExecutionError(failure, code, parsed.usage)
       }
       if (!parsed.terminal || !parsed.text.trim()) throw new AgentExecutionError(`${this.provider} exited without a successful final result`, 'incomplete_response', parsed.usage)
       if (request.maxTokens !== undefined) {
@@ -415,6 +485,9 @@ export class CliExecutor implements AgentExecutor {
       if (error instanceof AgentExecutionError) {
         const partial = parseCliOutput(this.provider, stream)
         const usage = { ...partial.usage, ...Object.fromEntries(Object.entries(error.usage).filter(([, value]) => value !== null)) }
+        // A limit keeps its typed cause (which limit, awake time, suspension) through the re-throw.
+        const limit = limitStopOf(error)
+        if (limit) throw new AgentLimitError(error.message, error.code, limit, usage, error.sessionId ?? observedSession ?? partial.sessionId)
         throw new AgentExecutionError(error.message, error.code, usage, error.sessionId ?? observedSession ?? partial.sessionId)
       }
       throw error

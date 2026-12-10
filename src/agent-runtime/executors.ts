@@ -3,7 +3,7 @@ import { AgentExecutionError, normalizeAgentRequest } from './executor-types.js'
 import { validateRuntimeConfig } from './config.js'
 import { CliExecutor, type CliExecutorOptions } from './cli-executor.js'
 import { OpenAICompatibleExecutor, type OpenAICompatibleOptions } from './openai-executor.js'
-import { assertEffortSupported, unknownCapabilities } from './capabilities.js'
+import { settleRequestEffort, unknownCapabilities } from './capabilities.js'
 
 export { CliExecutor, buildCliInvocation, parseCliOutput } from './cli-executor.js'
 export { OpenAICompatibleExecutor } from './openai-executor.js'
@@ -26,7 +26,9 @@ export class ExecutorRegistry {
   validateLimits(id: string, limits: AgentLimits): void { this.get(id).validateLimits?.(limits) }
   async execute(id: string, request: AgentRequest): Promise<AgentResult> {
     request = normalizeAgentRequest(request)
-    if (request.effort !== undefined) assertEffortSupported(request, await this.capabilities(id, request.model))
+    // The one authoritative effort decision of this invocation (capabilities are memoised per process):
+    // a preference, or a level its run already admitted, never refuses here; see settleEffort.
+    request = (await settleRequestEffort(request, () => this.capabilities(id, request.model))).request
     const result = await this.get(id).execute(request)
     if (!result || typeof result.text !== 'string' || !result.text.trim() || !result.usage || ['inputTokens', 'outputTokens', 'costUsd'].some(key => {
       const value = result.usage[key as keyof typeof result.usage]
@@ -44,7 +46,10 @@ export interface ExecutorRegistryOptions {
 export function createExecutorRegistry(input: RuntimeConfig, options: ExecutorRegistryOptions = {}): ExecutorRegistry {
   const config = validateRuntimeConfig(input, { registeredProviderIds: Object.keys(options.executors ?? {}) })
   const registry = new ExecutorRegistry()
-  for (const provider of config.providers) registry.register(provider.id, provider.kind === 'cli' ? new CliExecutor(provider.cli, options.cli) : new OpenAICompatibleExecutor(provider, options.openai))
+  // The launch retry is opt-in per run (`resilience.launchRetry`, capability `launchRetry`): a
+  // configuration without it keeps the earlier behaviour, where only a provider outage is waited for.
+  const cli: CliExecutorOptions = { ...options.cli, launchRetry: options.cli?.launchRetry ?? config.resilience?.launchRetry === true }
+  for (const provider of config.providers) registry.register(provider.id, provider.kind === 'cli' ? new CliExecutor(provider.cli, cli) : new OpenAICompatibleExecutor(provider, options.openai))
   for (const [id, executor] of Object.entries(options.executors ?? {})) registry.register(id, executor)
   return registry
 }

@@ -1,5 +1,6 @@
 import { EngineError, type HostBlocker, type JsonValue, type Piece, type PieceExecutionContext } from '../contracts.js'
 import { parseExpression } from '../expressions.js'
+import { CARRIED_RECEIPT_FLAG, CARRY_COMPARE_FLAG_PREFIX, type CarryCompletion } from '../receipt-carry.js'
 import type { PieceDependencyProvider } from './ports.js'
 import { boundedBlocker } from '../../verification-repair.js'
 import { answerText, structuredQuestion } from '../question-options.js'
@@ -12,6 +13,9 @@ function committedBlocker(output: JsonValue | undefined): HostBlocker | undefine
   return boundedBlocker(output.blocker) ?? (structured && typeof structured === 'object' && !Array.isArray(structured) ? boundedBlocker(structured.blocker) : undefined)
 }
 
+/** Typed reasons a recipe may give an `end` node (capability `endStopCode`); a subset of the stop record's codes. */
+export const END_STOP_CODES = ['budget_stop', 'scope_decision', 'policy_end', 'recipe_end', 'host_blocker', 'verification_failed', 'budget_exhausted'] as const
+
 export function controlPieces(bindings: PieceDependencyProvider): Piece[] {
   const pieces: Piece[] = [{
     descriptor: { kind: 'condition', paramsSchema: paramsSchema({ expr: { ...stringSchema, minLength: 1, maxLength: 4096 } }, ['expr']), outcomes: ['true', 'false'], effect: 'read', requiresAI: false },
@@ -21,14 +25,37 @@ export function controlPieces(bindings: PieceDependencyProvider): Piece[] {
         completion: { ok: false, verified: false, reasons: ['condition_error:' + context.frame.nodePath] } } }
     },
   }, {
-    descriptor: { kind: 'end', paramsSchema: paramsSchema({ outcome: { enum: ['success', 'failure'] }, requiresVerified: { type: 'boolean' }, reason: stringSchema, exit: idSchema, blockerFrom: idSchema }, ['outcome']), outcomes: [], effect: 'read', requiresAI: false },
+    descriptor: { kind: 'end', paramsSchema: paramsSchema({ outcome: { enum: ['success', 'failure'] }, requiresVerified: { type: 'boolean' }, reason: stringSchema, exit: idSchema, blockerFrom: idSchema,
+      // archiveBinding: opt-in; absent, the node behaves as a Core without these parameters.
+      archiveFrom: idSchema, reviewedCandidate: stringSchema,
+      // endStopCode: opt-in; the recipe names why this end exists, so no reader has to infer it from the node id.
+      stopCode: { enum: [...END_STOP_CODES] } }, ['outcome']), outcomes: [], effect: 'read', requiresAI: false },
     async execute(params, context) {
-      const { candidate, verified } = bindings().executionSnapshot(context)
-      const current = verified !== null && candidate !== null && verified.candidateHash === candidate.hash
+      const deps = bindings()
+      const { candidate, verified } = deps.executionSnapshot(context)
+      const direct = verified !== null && candidate !== null && verified.candidateHash === candidate.hash
+      // receiptCarry: without a receipt of its own, the archived candidate may stand on a trusted
+      // carried receipt. The ledger is re-read here; `$verified` itself is never carried.
+      const carried = !direct && candidate !== null ? deps.carriedVerification?.(context) ?? null : null
+      const current = direct || carried !== null
       const reasons = typeof params.reason === 'string' && params.reason ? [params.reason] : []
       if (params.requiresVerified && !current) reasons.push('unverified')
+      // archiveBinding: the archive bound the reviewed and approved candidate. A success that names
+      // its archive node accepts only that archived candidate, or one a later review bound again, so
+      // a correction after the archive cannot be delivered on the strength of a verification alone.
+      const archive = typeof params.archiveFrom === 'string' ? context.state.$outputs[params.archiveFrom] : undefined
+      const archivedHash = archive && typeof archive === 'object' && !Array.isArray(archive) && typeof archive.candidateHash === 'string' ? archive.candidateHash : undefined
+      const unreviewed = params.outcome === 'success' && typeof params.archiveFrom === 'string' &&
+        !(candidate !== null && (candidate.hash === archivedHash || candidate.hash === params.reviewedCandidate))
+      if (unreviewed) reasons.push('unreviewed_after_archive')
       const blocker = typeof params.blockerFrom === 'string' ? committedBlocker(context.state.$outputs[params.blockerFrom]) : undefined
-      return { outcome: text(params.outcome), completion: { ok: params.outcome === 'success' && !(params.requiresVerified && !current), verified: current, reasons, ...(blocker ? { blocker } : {}) } }
+      const comparison = deps.carryComparison?.(context) ?? null
+      const evidenceFlags = [...(carried ? [CARRIED_RECEIPT_FLAG] : []), ...(comparison ? [CARRY_COMPARE_FLAG_PREFIX + comparison.result] : [])]
+      const completion: CarryCompletion = { ok: params.outcome === 'success' && !(params.requiresVerified && !current) && !unreviewed, verified: current, reasons, ...(blocker ? { blocker } : {}),
+        ...(typeof params.stopCode === 'string' ? { stopCode: params.stopCode } : {}),
+        // Every shortcut is named: a completion that stands on a carried receipt, or was compared with one, says so.
+        ...(evidenceFlags.length ? { evidenceFlags, receiptCarry: { ...(carried ? { carried: { ...carried } } : {}), ...(comparison ? { comparison: { ...comparison } } : {}) } } : {}) }
+      return { outcome: text(params.outcome), completion }
     },
   }]
   for (const kind of ['approval', 'question', 'gate'] as const) {

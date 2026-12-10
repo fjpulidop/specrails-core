@@ -5,6 +5,9 @@
  * can offer a remedy without parsing prose. The classifier is a pure function of signals the
  * run already produced (status, the failing step, error codes and messages); it never invents
  * a cause. Anything it cannot tie to a documented signal is `unknown` with `confidence: 'low'`.
+ *
+ * Version 5 adds the typed cause (`code`, `nodeId`, `attempt`, `retryable`, `actor`) and the
+ * stop record of every stopped run, whatever its status (`classifyStop`, capability `stopRecord`).
  */
 export const FAILURE_KINDS = ['tests_failed', 'provider_limit', 'provider_unavailable', 'environment', 'blocked', 'timeout', 'tool_inactivity', 'crash', 'incomplete_tasks', 'spec_invalid', 'workflow_protocol', 'unknown'] as const
 export type FailureKind = (typeof FAILURE_KINDS)[number]
@@ -34,6 +37,16 @@ export interface FailureClassification {
   /** `workflow_protocol` only (contract 5.16): the skipped steps (`load_skill`, `instructions tasks|apply`). */
   missingSteps?: string[]
   confidence: (typeof FAILURE_CONFIDENCE)[number]
+  /**
+   * Typed cause (version 5, capability `stopRecord`): the same `code`, `nodeId`, `attempt`,
+   * `retryable` and `actor` as the run's stop record (`classifyStop`). `kind` stays the coarse
+   * family an older host maps; these fields are additive and a host that ignores them loses nothing.
+   */
+  code?: StopCode
+  nodeId?: string
+  attempt?: number
+  retryable?: boolean
+  actor?: StopActor
 }
 
 export interface FailureSignals {
@@ -43,10 +56,10 @@ export interface FailureSignals {
   /** Engine 1 step records or engine 2 compact step map, keyed by step id / node path. */
   steps?: Record<string, { status?: unknown; visits?: unknown; error?: unknown; kind?: unknown } | undefined>
   /** Engine 2 `recentFailures`, newest first. */
-  recentFailures?: Array<{ nodePath?: unknown; status?: unknown; visit?: unknown; error?: unknown } | undefined>
+  recentFailures?: Array<{ nodePath?: unknown; status?: unknown; visit?: unknown; attempt?: unknown; error?: unknown; /** A later attempt of the same turn continued this one (capability `writeTurnRecovery`): never the cause of a stop. */ continued?: unknown } | undefined>
   nextStep?: unknown
   /** Engine 2 completion of a run that ended at a failure `end` node (contract 5.15): its reasons and host blocker. */
-  completion?: { reasons?: unknown; blocker?: unknown } | null
+  completion?: { ok?: unknown; reasons?: unknown; blocker?: unknown; stopCode?: unknown } | null
 }
 
 const DETAIL_LIMIT = 280
@@ -94,6 +107,16 @@ export function isProviderUnavailableError(code: string, message: string): boole
   if (code === 'provider_unavailable') return true
   if (isProviderLimitError(code, message) || PROVIDER_AUTH_TEXT.test(message)) return false
   return (code === 'provider_execution_error' || /\bexecution failed\b/.test(message)) && PROVIDER_UNAVAILABLE_TEXT.test(message)
+}
+/**
+ * The sentence the CLI executor adds to an outage it already waited for (its own bounded
+ * retries are spent). The engine's node retry reads it so the same outage is never waited
+ * for by two layers; an outage that cut a turn mid-work carries no such sentence.
+ */
+export function outageRetriesSpentNote(retries: number): string { return ` The provider stayed unavailable through ${retries} ${retries === 1 ? 'retry' : 'retries'}.` }
+const OUTAGE_RETRIES_SPENT = /\bThe provider stayed unavailable through \d+ retr(?:y|ies)\./
+export function outageRetriesSpent(code: string, message: string): boolean {
+  return code === 'provider_unavailable' && OUTAGE_RETRIES_SPENT.test(message)
 }
 /** `… usage limit reached (five_hour window, resets 2026-11-18T03:00:00.000Z)` written by the CLI executor. */
 const TYPED_RESET = /usage limit reached \([^)]*?\bresets (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\)/
@@ -213,11 +236,11 @@ function stallDetail(ended: string): string | undefined {
 const OWNER_LOST = 'owner_lost'
 const isCause = (error: unknown, skipOwnerLost: boolean): boolean => !skipOwnerLost || messageOf(error).code !== OWNER_LOST
 
-function failingPhase(signals: FailureSignals, skipOwnerLost = false): { phase?: string; message: string; code: string } {
-  const recent = (signals.recentFailures ?? []).find(item => item && typeof item.nodePath === 'string' && ['failed', 'blocked', 'interrupted'].includes(text(item.status)) && isCause(item.error, skipOwnerLost))
+function failingPhase(signals: FailureSignals, skipOwnerLost = false): { phase?: string; attempt?: number; message: string; code: string } {
+  const recent = (signals.recentFailures ?? []).find(item => item && item.continued !== true && typeof item.nodePath === 'string' && ['failed', 'blocked', 'interrupted'].includes(text(item.status)) && isCause(item.error, skipOwnerLost))
   if (recent) {
     const { code, message } = messageOf(recent.error)
-    return { phase: recent.nodePath as string, message, code }
+    return { phase: recent.nodePath as string, ...(typeof recent.attempt === 'number' && Number.isFinite(recent.attempt) ? { attempt: recent.attempt } : {}), message, code }
   }
   const entries = Object.entries(signals.steps ?? {}).filter(([, step]) => step && ['failed', 'blocked', 'interrupted'].includes(text(step.status)) && isCause(step.error, skipOwnerLost))
   const [id, step] = entries[0] ?? []
@@ -242,6 +265,15 @@ function correctionRounds(steps: FailureSignals['steps']): number | undefined {
  * `blocked`: a succeeded, paused or cancelled run has nothing to diagnose.
  */
 export function classifyFailure(signals: FailureSignals): FailureClassification | undefined {
+  const failure = classifyFailureKind(signals)
+  if (!failure) return undefined
+  const stop = classifyStop(signals)
+  if (!stop) return failure
+  return { ...failure, code: stop.code, ...(stop.nodeId ? { nodeId: stop.nodeId } : {}), ...(stop.attempt !== undefined ? { attempt: stop.attempt } : {}), retryable: stop.retryable, actor: stop.actor }
+}
+
+/** The version-4 record: the coarse `kind` and its fields, without the typed cause. */
+function classifyFailureKind(signals: FailureSignals): FailureClassification | undefined {
   if (signals.status !== 'failed' && signals.status !== 'blocked') return undefined
   const top = messageOf(signals.error)
   // A run that reached a failure `end` node has no error: its completion reasons say why.
@@ -307,4 +339,353 @@ export function classifyFailure(signals: FailureSignals): FailureClassification 
   }
   if (CRASH_CODES.has(code) || CRASH_TEXT.test(haystack)) return done('crash', {}, true)
   return done('unknown', {}, false)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typed stop record (capability `stopRecord`, `failureClassification` version 5)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Why a run is not running, as one closed code. Every stopped run has exactly one: the success
+ * and question ends included, so a host never has to tell "finished", "waiting for a person"
+ * and "broken" apart from prose.
+ *
+ * Ends that are not failures
+ * - `succeeded`: the run reached a success end.
+ * - `question`: the run waits for a person's answer, approval or gate.
+ * - `host_task`: the run waits for an effect only the host can perform.
+ * - `paused`: a requested pause (`reason` carries the pause reason, for example `budget`).
+ *
+ * Limits of one role turn
+ * - `idle_timeout`: the provider went silent for the idle limit (a tool-call window included).
+ * - `total_timeout`: the turn reached its total execution limit.
+ * - `output_limit`: the provider's output passed the transport's cap.
+ * - `max_turns`: the provider reached the configured turn limit.
+ *
+ * Provider
+ * - `provider_unavailable`: the provider's service, or the network to it, failed for a moment.
+ * - `provider_execution_error`: the provider CLI or API failed after the turn had started work, for no reason Core can type.
+ * - `incomplete_response`: the provider exited without a final result.
+ * - `provider_limit`: a usage, rate or quota limit; `retryable` after the reset.
+ * - `provider_auth`: the provider is signed out or its credentials expired.
+ * - `provider_configuration`: a deterministic configuration failure (CLI not installed, missing key, unsupported capability or limit, untrusted project configuration). Retrying cannot help.
+ * - `launch_failed`: the invocation failed before the provider did any work (no turn, no tool call, no token) and kept failing through the executor's bounded launch retries.
+ *
+ * Role protocol
+ * - `invalid_role_output`: the reply did not match the role's schema after the in-session repair turn and the fresh re-emit turn.
+ * - `workflow_protocol`: the role skipped its required OpenSpec steps, also after the corrective turn.
+ *
+ * Engine and host
+ * - `definition_invalid`: the definition, a parameter or a piece outcome is invalid; the recipe must change.
+ * - `engine_error`: an engine invariant failed (missing completion, corrupt storage, terminal conflict).
+ * - `lease_lost`: another owner took the run, or the owning process died mid-attempt.
+ * - `recover_required`: an interrupted write attempt needs an authorized recovery before the run continues.
+ * - `cancelled_by_signal`: the owning process was told to stop (a host signal or abort).
+ * - `cancelled_by_person`: cancellation was requested through `runtime cancel`.
+ * - `budget_exhausted`: the run's own budget (tokens, cost, active duration, transitions) is spent.
+ * - `retry_exhausted`: the visit used every physical attempt the definition allows.
+ *
+ * Verification
+ * - `verification_failed`: the change does not pass verification, or delivery requires a verified candidate and there is none.
+ * - `verification_environment`: verification cannot run in this environment.
+ * - `verification_timeout`: a verification command reached its own limit.
+ * - `host_blocker`: a role or the host reported a precondition only the host or the person can repair.
+ *
+ * Ends a recipe declares (the end node's own reason is passed through in `reason`)
+ * - `budget_stop`: a recipe budget stopped the run (correction, implementation or cost rounds).
+ * - `scope_decision`: the run stopped for a person's scope decision.
+ * - `policy_end`: another deliberate policy end of the recipe.
+ * - `recipe_end`: a failure end with no typed code; `nodeId` is the end node and `reason` its sentence.
+ *
+ * - `unknown`: no documented signal explains the stop. Never continued automatically.
+ */
+export const STOP_CODES = [
+  'succeeded', 'question', 'host_task', 'paused',
+  'idle_timeout', 'total_timeout', 'output_limit', 'max_turns',
+  'provider_unavailable', 'provider_execution_error', 'incomplete_response', 'provider_limit', 'provider_auth', 'provider_configuration', 'launch_failed',
+  'invalid_role_output', 'workflow_protocol',
+  'definition_invalid', 'engine_error', 'lease_lost', 'recover_required', 'cancelled_by_signal', 'cancelled_by_person', 'budget_exhausted', 'retry_exhausted',
+  'verification_failed', 'verification_environment', 'verification_timeout', 'host_blocker',
+  'budget_stop', 'scope_decision', 'policy_end', 'recipe_end',
+  'unknown',
+] as const
+export type StopCode = (typeof STOP_CODES)[number]
+/**
+ * Who has to act for the work to go on. `engine`: nobody (the run finished). `host`: the host can
+ * continue on its own (resume, recover, re-run the step). `provider`: the provider's service has to
+ * recover; the host waits and retries. `person`: a person must decide or repair something.
+ */
+export const STOP_ACTORS = ['engine', 'host', 'person', 'provider'] as const
+export type StopActor = (typeof STOP_ACTORS)[number]
+
+export interface StopRecord {
+  code: StopCode
+  /** The node path (engine 2) or step id (engine 1) the stop belongs to: the failing or interrupted node, the end node, or the node that asks. */
+  nodeId?: string
+  /** Physical attempt of that node's visit when the stop happened. */
+  attempt?: number
+  /** Running the same step again, with nothing changed by a person, can succeed. `unknown` is never retryable. */
+  retryable: boolean
+  actor: StopActor
+  /** The raw error code behind `code` when it is not the same word (`timeout`, `provider_spawn_error`, `owner_lost`). */
+  cause?: string
+  /** An end node's declared reason, or a pause reason, passed through verbatim (bounded). */
+  reason?: string
+  /** One bounded sentence for display. Never parsed. */
+  detail?: string
+}
+
+const STOP_DISPOSITION: Record<StopCode, { actor: StopActor; retryable: boolean }> = {
+  succeeded: { actor: 'engine', retryable: false },
+  question: { actor: 'person', retryable: false },
+  host_task: { actor: 'host', retryable: false },
+  paused: { actor: 'host', retryable: true },
+  idle_timeout: { actor: 'host', retryable: true },
+  total_timeout: { actor: 'host', retryable: true },
+  output_limit: { actor: 'host', retryable: true },
+  max_turns: { actor: 'person', retryable: false },
+  provider_unavailable: { actor: 'provider', retryable: true },
+  provider_execution_error: { actor: 'provider', retryable: true },
+  incomplete_response: { actor: 'provider', retryable: true },
+  provider_limit: { actor: 'provider', retryable: true },
+  provider_auth: { actor: 'person', retryable: false },
+  provider_configuration: { actor: 'person', retryable: false },
+  launch_failed: { actor: 'provider', retryable: true },
+  invalid_role_output: { actor: 'host', retryable: true },
+  workflow_protocol: { actor: 'host', retryable: true },
+  definition_invalid: { actor: 'host', retryable: false },
+  engine_error: { actor: 'host', retryable: false },
+  lease_lost: { actor: 'host', retryable: true },
+  recover_required: { actor: 'host', retryable: true },
+  cancelled_by_signal: { actor: 'host', retryable: false },
+  cancelled_by_person: { actor: 'person', retryable: false },
+  budget_exhausted: { actor: 'person', retryable: false },
+  retry_exhausted: { actor: 'person', retryable: false },
+  verification_failed: { actor: 'person', retryable: false },
+  verification_environment: { actor: 'person', retryable: false },
+  verification_timeout: { actor: 'host', retryable: true },
+  host_blocker: { actor: 'person', retryable: false },
+  budget_stop: { actor: 'person', retryable: false },
+  scope_decision: { actor: 'person', retryable: false },
+  policy_end: { actor: 'person', retryable: false },
+  recipe_end: { actor: 'person', retryable: false },
+  unknown: { actor: 'person', retryable: false },
+}
+/** Who acts and whether a plain re-run can help, per stop code. */
+export function stopDisposition(code: StopCode): { actor: StopActor; retryable: boolean } { return { ...STOP_DISPOSITION[code] } }
+
+/** Typed error codes and the stop code each one is. A code missing here is not guessed. */
+const STOP_CODE_OF_ERROR: Readonly<Record<string, StopCode>> = {
+  // Limits of a role turn. The timers keep `timeout` / `idle_timeout` / `output_limit` as error
+  // codes; their finer reasons are accepted too, should a layer ever raise them as codes.
+  idle_timeout: 'idle_timeout', tool_idle_timeout: 'idle_timeout', timeout: 'total_timeout', total_timeout: 'total_timeout',
+  output_limit: 'output_limit', stream_limit: 'output_limit', max_turns: 'max_turns',
+  provider_unavailable: 'provider_unavailable', provider_execution_error: 'provider_execution_error', provider_request_error: 'provider_execution_error',
+  incomplete_response: 'incomplete_response', provider_limit: 'provider_limit', provider_auth: 'provider_auth', launch_failed: 'launch_failed',
+  provider_configuration: 'provider_configuration', provider_spawn_error: 'provider_configuration', missing_credential: 'provider_configuration',
+  provider_capability_unsupported: 'provider_configuration', cost_limit_unsupported: 'provider_configuration', usage_unavailable: 'provider_configuration',
+  native_command_unsupported: 'provider_configuration', invalid_limit: 'provider_configuration', invalid_request: 'provider_configuration',
+  invalid_role_output: 'invalid_role_output', invalid_structured_output: 'invalid_role_output', structured_output_retries: 'invalid_role_output',
+  openspec_workflow_omitted: 'workflow_protocol',
+  invalid_definition: 'definition_invalid', invalid_piece_outcome: 'definition_invalid', invalid_arguments: 'definition_invalid', invalid_component_input: 'definition_invalid',
+  component_exit_missing: 'definition_invalid', join_incomplete: 'definition_invalid', map_input_missing: 'definition_invalid', map_input_limit: 'definition_invalid',
+  run_var_missing: 'definition_invalid', role_not_found: 'definition_invalid', openspec_binding_required: 'definition_invalid', implementation_adapter_required: 'definition_invalid',
+  completion_missing: 'engine_error', storage_corrupt: 'engine_error', terminal_conflict: 'engine_error', execution_identity_missing: 'engine_error', attempt_mismatch: 'engine_error',
+  lease_lost: 'lease_lost', owner_lost: 'lease_lost', recover_required: 'recover_required', recovery_ambiguous: 'recover_required',
+  aborted: 'cancelled_by_signal',
+  budget_exhausted: 'budget_exhausted', token_budget: 'budget_exhausted', cost_budget: 'budget_exhausted', recursion_limit: 'budget_exhausted',
+  retry_exhausted: 'retry_exhausted',
+  verification_failed: 'verification_failed', baseline_characterization_failed: 'verification_failed', unverified: 'verification_failed',
+  // The verify node's own terminal stop (three identical failures on an unchanged candidate), and a node that
+  // requires the verified, reviewed candidate and found another one.
+  verification_no_progress: 'verification_failed', unverified_candidate: 'verification_failed', candidate_changed: 'verification_failed',
+  // An `end` that refuses a candidate changed after its reviewed archive (capability `archiveBinding`).
+  unreviewed_after_archive: 'verification_failed',
+  verification_host_precondition: 'verification_environment', verification_nondeterministic_output: 'verification_environment', verification_execution_error: 'verification_environment',
+  verification_timeout: 'verification_timeout',
+  // The remaining codes a piece can end its node with (`engine/pieces`). Each is typed here so the stop
+  // record of a node that failed with no route names the node, the attempt and the piece's own message;
+  // the raw code stays in `cause`. `failure-classification.test.ts` fails for a piece code missing here.
+  // A decider that kept answering `continue` on an unchanged candidate: its own bound ended the loop.
+  no_progress: 'policy_end',
+  // Something only the host or the person can repair: the OpenSpec command or the host's own task failed, or there is no change to derive.
+  openspec_command_failed: 'host_blocker', host_task_failed: 'host_blocker', empty_change_set: 'host_blocker',
+  // The definition asks a piece for something it cannot do as written.
+  invalid_piece_params: 'definition_invalid', unknown_piece: 'definition_invalid', invalid_assignment: 'definition_invalid', invalid_role_access: 'definition_invalid',
+  role_undeclared: 'definition_invalid', invalid_expression: 'definition_invalid', invalid_interpolation: 'definition_invalid', output_missing: 'definition_invalid',
+  artifact_scope_mismatch: 'definition_invalid', implementation_item_scope: 'definition_invalid',
+  // A piece met a state the engine or its tooling should never produce, or a reply to an interrupt it cannot accept.
+  openspec_invalid_output: 'engine_error', invalid_piece_output: 'engine_error', artifact_contract_unavailable: 'engine_error', implementation_not_initialized: 'engine_error',
+  implementation_snapshot_invalid: 'engine_error', invocation_port_required: 'engine_error', composition_required: 'engine_error', read_only: 'engine_error',
+  invalid_resume: 'engine_error', incompatible_resume: 'engine_error',
+}
+/** Error codes that are deterministic: the same invocation fails the same way until a person changes something. */
+const DETERMINISTIC_PROVIDER_CODES = new Set(['provider_auth', 'provider_configuration', 'provider_spawn_error', 'missing_credential', 'provider_capability_unsupported',
+  'cost_limit_unsupported', 'usage_unavailable', 'native_command_unsupported', 'invalid_limit', 'invalid_request', 'max_turns', 'cost_budget', 'token_budget', 'budget_exhausted'])
+/**
+ * LAST RESORT (text): a provider CLI reports its configuration problems only as a sentence.
+ * Codex prints `warning: Untrusted project-local configuration is disabled` on every start of
+ * a project with a local configuration, also when something else failed; only the sentence that
+ * is not a warning is the cause.
+ */
+const PROVIDER_CONFIGURATION_TEXT = /(?<!warning:\s{0,3})Untrusted project-local configuration is disabled|\b[A-Z][A-Z0-9_]*(?:_KEY|_TOKEN|_SECRET)\b (?:is )?(?:not set|missing|required|undefined)|\bCredential environment variable \S+ is not set|\b(?:Missing|No) API key\b|\bAPI key (?:is )?(?:missing|required|not (?:set|found|configured))|\b(?:unknown|invalid|unsupported) model\b|\bmodel \S+ (?:does not exist|was not found|is not supported)/i
+
+/** The provider CLI is signed out or its credentials expired (text, last resort: no CLI types it). */
+export function isProviderAuthError(code: string, message: string): boolean {
+  return code === 'provider_auth' || (code !== 'provider_limit' && PROVIDER_AUTH_TEXT.test(message))
+}
+/** A deterministic provider configuration failure (typed code first; the CLI's own sentence as last resort). */
+export function isProviderConfigurationError(code: string, message: string): boolean {
+  if (code === 'provider_configuration') return true
+  if (DETERMINISTIC_PROVIDER_CODES.has(code)) return code !== 'provider_auth' && code !== 'max_turns' && code !== 'cost_budget' && code !== 'token_budget' && code !== 'budget_exhausted'
+  return (code === 'provider_execution_error' || code === 'launch_failed' || code === '') && PROVIDER_CONFIGURATION_TEXT.test(message)
+}
+/**
+ * The same invocation would fail the same way again: sign-in, configuration, an unsupported
+ * capability or a spent limit of the run. No layer retries these; a retry only makes them slower.
+ */
+export function isDeterministicProviderFailure(code: string, message: string): boolean {
+  return DETERMINISTIC_PROVIDER_CODES.has(code) || isProviderAuthError(code, message) || isProviderConfigurationError(code, message)
+}
+
+/**
+ * The stop code of one typed error. Typed codes decide; the message is read only where a
+ * provider CLI reports the cause as a sentence and nothing typed exists (limit, sign-in,
+ * configuration, outage), each a documented last resort.
+ */
+export function stopCodeOfError(code: string, message = ''): StopCode {
+  if (isProviderLimitError(code, message)) return 'provider_limit'
+  if (code === 'provider_execution_error' || code === 'launch_failed') {
+    // LAST RESORT (text): the CLI executor's own failure sentence carries the provider's words.
+    if (isProviderAuthError(code, message)) return 'provider_auth'
+    if (isProviderConfigurationError(code, message)) return 'provider_configuration'
+    if (code === 'provider_execution_error' && PROVIDER_UNAVAILABLE_TEXT.test(message)) return 'provider_unavailable'
+  }
+  return Object.hasOwn(STOP_CODE_OF_ERROR, code) ? STOP_CODE_OF_ERROR[code]! : 'unknown'
+}
+
+/** Codes an end node may declare through its completion (`completion.stopCode`). */
+const RECIPE_STOP_CODES: ReadonlySet<string> = new Set(['budget_stop', 'scope_decision', 'policy_end', 'recipe_end', 'host_blocker', 'verification_failed', 'budget_exhausted'])
+const REASON_LIMIT = 600
+
+export interface StopSignals extends FailureSignals {
+  /** Engine 2 `pendingInterrupts`: what the run waits for. */
+  pendingInterrupts?: Array<{ kind?: unknown; nodePath?: unknown } | undefined>
+  /** Engine 1 pending question or approval. */
+  pendingQuestion?: unknown
+  pendingApproval?: unknown
+  /** A requested pause (`state.pause`). */
+  pause?: { reason?: unknown } | null
+  /** Facts only the stopping process knows: who cancelled, or the engine limit that stopped the run. */
+  hint?: { cancelledBy?: 'person' | 'signal'; code?: StopCode }
+}
+
+/** The root-level end node the run stopped at (a component's own end is not the run's end). */
+function runEndNode(steps: FailureSignals['steps']): string | undefined {
+  const ended = Object.entries(steps ?? {}).filter(([, step]) => step && step.kind === 'end' && text(step.status) === 'succeeded').map(([id]) => id)
+  return ended.find(id => !id.includes('/')) ?? ended[0]
+}
+
+function record(code: StopCode, fields: Omit<Partial<StopRecord>, 'code'> = {}): StopRecord {
+  const { nodeId, attempt, cause, reason, detail, retryable, actor } = fields
+  const disposition = STOP_DISPOSITION[code]
+  return { code, ...(nodeId ? { nodeId } : {}), ...(attempt !== undefined ? { attempt } : {}), retryable: retryable ?? disposition.retryable, actor: actor ?? disposition.actor,
+    ...(cause && cause !== code ? { cause } : {}), ...(reason ? { reason: reason.length > REASON_LIMIT ? `${reason.slice(0, REASON_LIMIT - 1)}…` : reason } : {}), ...(detail ? { detail } : {}) }
+}
+
+/**
+ * The typed stop record of a run that is not running (capability `stopRecord`). Pure: the same
+ * status projection always gives the same record, so a host reading `runtime status` later gets
+ * what the stopping process reported. `undefined` only while the run is `running`.
+ *
+ * Order of evidence: what the run waits for; a success end; the end node's own declaration; the
+ * run-level typed error; the failing or interrupted attempt's typed error. Text is read only
+ * through `stopCodeOfError` (provider CLI sentences) and is never the first source.
+ */
+export function classifyStop(signals: StopSignals): StopRecord | undefined {
+  const status = signals.status
+  if (status === 'running' || !status) return undefined
+  if (signals.hint?.code && status !== 'succeeded') {
+    const failing = failingPhase(signals, true)
+    return record(signals.hint.code, { nodeId: failing.phase, attempt: failing.attempt, detail: detailOf(messageOf(signals.error).message) })
+  }
+  if (status === 'cancelled') {
+    const failing = failingPhase(signals, true)
+    return record(signals.hint?.cancelledBy === 'person' ? 'cancelled_by_person' : 'cancelled_by_signal', { nodeId: failing.phase, attempt: failing.attempt, cause: 'aborted' })
+  }
+  if (status === 'paused') {
+    const pending = (signals.pendingInterrupts ?? []).find(item => item && typeof item.kind === 'string')
+    if (pending) return record(pending.kind === 'host-task' ? 'host_task' : 'question', { nodeId: text(pending.nodePath) || undefined, cause: text(pending.kind) })
+    if (signals.pendingQuestion || signals.pendingApproval) return record('question', { nodeId: text(signals.nextStep) || undefined })
+    const reason = text(signals.pause?.reason)
+    return record('paused', { nodeId: text(signals.nextStep) || undefined, ...(reason ? { reason } : {}) })
+  }
+  const completion = signals.completion
+  const endNode = runEndNode(signals.steps)
+  if (status === 'succeeded') return record('succeeded', { nodeId: endNode })
+
+  const top = messageOf(signals.error)
+  const reasons = Array.isArray(completion?.reasons) ? completion!.reasons.filter((item): item is string => typeof item === 'string') : []
+  // A node that failed with no route ends the run with its own error code as the reason
+  // (the compiler's implicit completion): that is a typed error, not a recipe's sentence.
+  const own = reasons.filter(item => item !== 'unverified')
+  const cause = failingPhase(signals, true)
+  // Also when the code is one this table does not know: a single reason that is the failing attempt's own
+  // error code is that attempt's failure, so the node, the attempt and its message reach the record.
+  const implicit = own.length > 0 && (own.every(item => Object.hasOwn(STOP_CODE_OF_ERROR, item) || item.startsWith('condition_error:')) || (own.length === 1 && cause.code !== '' && own[0] === cause.code)) ? own[0]! : ''
+  const declared = implicit ? '' : own.join('\n')
+  const step = failingPhase(signals, top.message !== '' || top.code !== '' || declared !== '' || cause.code !== '' || cause.message !== '')
+  // An end node's own declaration is authoritative over anything the run moved past.
+  if (!top.code && !top.message && completion && completion.ok !== true) {
+    const typed = text(completion.stopCode)
+    if (RECIPE_STOP_CODES.has(typed)) return record(typed as StopCode, { nodeId: endNode, reason: declared, detail: detailOf(declared) })
+    if (completion.blocker) return record('host_blocker', { nodeId: endNode, reason: declared, detail: detailOf(declared) })
+    if (declared) {
+      // The end node's id is the recipe's own identifier of the end; its sentence is passed through, not parsed.
+      const id = (endNode ?? '').split('/').pop() ?? ''
+      const code: StopCode = id === 'scope-decision' || id === 'scope_decision' ? 'scope_decision' : /(?:^|[-_])(?:exhausted|budget)(?:$|[-_])/.test(id) ? 'budget_stop' : 'recipe_end'
+      return record(code, { nodeId: endNode, reason: declared, detail: detailOf(declared) })
+    }
+  }
+  const code = top.code || step.code || (implicit.startsWith('condition_error:') ? 'invalid_definition' : implicit)
+  const message = top.message || step.message
+  if (code) {
+    // `recover_required` is raised for the run; the interrupted attempt names the node.
+    const attempt = top.code && step.code && top.code !== step.code && top.code !== 'recover_required' ? {} : { attempt: step.attempt }
+    const stop = stopCodeOfError(code, message)
+    if (stop !== 'unknown') {
+      // An interrupted write keeps its work in the tree: the host can continue it without a person.
+      return record(stop, { nodeId: step.phase ?? (text(signals.nextStep) || undefined), ...attempt, cause: code, detail: detailOf(message),
+        ...(status === 'interrupted' && !isDeterministicProviderFailure(code, message) && STOP_DISPOSITION[stop].actor !== 'person' ? { retryable: true } : {}) })
+    }
+  }
+  if (!code && !message && completion && completion.ok !== true) {
+    if (reasons.includes('unverified')) return record('verification_failed', { nodeId: endNode, cause: 'unverified', detail: 'Delivery requires a verified candidate and the run ended without one.' })
+    return record('recipe_end', { nodeId: endNode })
+  }
+  // LAST RESORT (text): no typed code explains the stop (an engine 1 error string, a piece that
+  // threw a plain error). The version-4 classifier reads the run's own sentences; its family is
+  // mapped to a code and the record says so in `cause` (`text:<kind>`), so a host can tell a
+  // typed cause from a read one.
+  const family = classifyFailureKind(signals.status === 'interrupted' ? { ...signals, status: 'failed' } : signals)
+  const read = family ? STOP_CODE_OF_KIND[family.kind] : undefined
+  const nodeId = step.phase ?? family?.phase ?? (text(signals.nextStep) || undefined)
+  if (read && read !== 'unknown') {
+    const typed = read === 'verification_environment' && PROVIDER_AUTH_TEXT.test(message) ? 'provider_auth' : read === 'recipe_end' && completion?.blocker ? 'host_blocker' : read
+    return record(typed, { nodeId, attempt: step.attempt, cause: `text:${family!.kind}`, detail: family!.detail ?? detailOf(message) })
+  }
+  return record('unknown', { nodeId, attempt: step.attempt, ...(code ? { cause: code } : {}), detail: detailOf(message) })
+}
+
+/** LAST RESORT: the stop code of a version-4 failure family that was read from text. */
+const STOP_CODE_OF_KIND: Readonly<Record<FailureKind, StopCode>> = {
+  tests_failed: 'verification_failed', provider_limit: 'provider_limit', provider_unavailable: 'provider_unavailable', environment: 'verification_environment',
+  blocked: 'recipe_end', timeout: 'total_timeout', tool_inactivity: 'idle_timeout', crash: 'provider_execution_error', incomplete_tasks: 'recipe_end',
+  spec_invalid: 'recipe_end', workflow_protocol: 'workflow_protocol', unknown: 'unknown',
+}
+
+/** `stop` for a run result or status: the typed record of a run that is not running; absent while it runs. */
+export function stopField(signals: StopSignals): { stop?: StopRecord } {
+  const stop = classifyStop(signals)
+  return stop ? { stop } : {}
 }

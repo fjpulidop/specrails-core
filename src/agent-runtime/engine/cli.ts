@@ -13,7 +13,7 @@ import { validateWorkflowDefinition } from './definition-validator.js'
 import { configuredRoles } from './preflight.js'
 import { validationPieceRegistry } from './pieces/index.js'
 import { NODE_KINDS_VERSION } from './piece-registry.js'
-import { cancelRun, createRun, pauseRun, definitionRunDirectory, freezeRunRequest, frozenRequestEngine, frozenRequestFile, resumeRun, signalRun } from './runs.js'
+import { cancelRun, createRun, stopOfRun, pauseRun, definitionRunDirectory, freezeRunRequest, frozenRequestEngine, frozenRequestFile, resumeRun, signalRun } from './runs.js'
 import { statusRun } from './run-status.js'
 import { classifyFailure } from '../failure-classification.js'
 import { forkRun, type ForkRunOptions } from './fork.js'
@@ -109,7 +109,9 @@ export async function runDefinitionCommand(flags: Flags, positionals: string[], 
   }
   if (command === 'status') {
     const status = await statusRun(directory(flags), flags.compact === true)
-    emit({ ...status, ...definitionFailure(status.state, status.completion), workflow: workflowIdentity(status.workflow) }); return 0
+    // Capability `stopRecord`: why a run that is not running stopped, as the stopping process recorded it.
+    const stop = await stopOfRun(directory(flags))
+    emit({ ...status, ...definitionFailure(status.state, status.completion), ...(stop ? { stop } : {}), workflow: workflowIdentity(status.workflow) }); return 0
   }
   if (command === 'signal') {
     if (flags.stdin !== true) throw new EngineError('invalid_arguments', 'Signal requires --stdin')
