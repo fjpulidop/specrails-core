@@ -33,6 +33,8 @@ function project(repositoryIds: string[] = ['repo'], prepare: (main: string, id:
     mkdirSync(main(id), { recursive: true })
     git(main(id), 'init', '-q')
     writeFileSync(path.join(main(id), 'code.cjs'), 'module.exports = 2\n')
+    // The same bytes in every checkout: a machine-wide autocrlf (Windows) would rewrite the worktrees' files only.
+    writeFileSync(path.join(main(id), '.gitattributes'), '* -text\n')
     // The configured check leaves a line every time it really executes.
     writeFileSync(path.join(main(id), 'check.cjs'), 'if (require("./code.cjs") !== 2) process.exit(9)\nrequire("node:fs").appendFileSync(process.argv[2], process.argv[3] + "\\n")\n')
     writeFileSync(path.join(main(id), '.gitignore'), '.specrails/\nignored/\nnode_modules/\n')
@@ -383,7 +385,7 @@ describe('the baseline cache and what the candidate does not name', () => {
 
   it('tells a populated submodule from one a new worktree left empty', async () => {
     const library = realpathSync(mkdtempSync(path.join(tmpdir(), 'baseline submodule '))); roots.push(library)
-    git(library, 'init', '-q'); writeFileSync(path.join(library, 'lib.cjs'), 'module.exports = 2\n'); git(library, 'add', '-A'); git(library, 'commit', '-qm', 'library')
+    git(library, 'init', '-q'); writeFileSync(path.join(library, '.gitattributes'), '* -text\n'); writeFileSync(path.join(library, 'lib.cjs'), 'module.exports = 2\n'); git(library, 'add', '-A'); git(library, 'commit', '-qm', 'library')
     const p = project(['repo'], main => {
       git(main, 'submodule', 'add', '-q', library, 'vendor')
       writeFileSync(path.join(main, 'check.cjs'), 'require("node:fs").appendFileSync(process.argv[2], process.argv[3] + "\\n")\nrequire("./vendor/lib.cjs")\n')

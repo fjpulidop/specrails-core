@@ -45,6 +45,10 @@ describe('failingTestFiles', () => {
     const output = [' ✓ src/ok.test.ts (3 tests) 5ms', ' ❯ src/cart.test.ts:12:5 (2 tests | 1 failed)', `FAIL ${path.join(root, 'src/top.spec.ts')}`, 'PASS src/top.spec.ts', 'at Object.<anonymous> (src/helper.ts:3:1)'].join('\n')
     expect(failingTestFiles(receipt(output, { cwd: path.join(root, 'packages/app') }), root).sort()).toEqual(['packages/app/src/cart.test.ts', 'src/top.spec.ts'])
   })
+  it('reads a path with a short (8.3) directory name whole, as Windows prints one', () => {
+    const root = repository({ 'RUNNER~1/src/top.spec.ts': '' })
+    expect(failingTestFiles(receipt('FAIL ' + path.join(root, 'RUNNER~1/src/top.spec.ts')), root)).toEqual(['RUNNER~1/src/top.spec.ts'])
+  })
   it('keeps a named test it cannot find on disk as printed, and returns nothing for output without test files', () => {
     const root = repository()
     expect(failingTestFiles(receipt('FAIL tests/gone_test.go'), root)).toEqual(['tests/gone_test.go'])

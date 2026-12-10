@@ -67,7 +67,7 @@ export function failedCommands(receipt: Pick<VerificationReceipt, 'commands'>): 
 }
 
 const PASS_LINE = /^\s*(?:[✓✔√]|PASS\b|ok\b|passed\b)/
-const PATH_TOKEN = /(?:[A-Za-z]:)?[\w@.+\-/\\]+/g
+const PATH_TOKEN = /(?:[A-Za-z]:)?[\w@.+~\-/\\]+/g
 const FILE_LIMIT = 200
 
 /**
