@@ -136,6 +136,16 @@ export interface EngineCompletion {
   verified: boolean
   /** Copied by an `end` piece from the node named in `blockerFrom`, when that output carries one. */
   blocker?: HostBlocker
+  /**
+   * Shortcuts this completion stands on, each one named (absent when there is none):
+   * `carried_receipt`, `carry_compare_agreed`, `carry_compare_disagreed`, `carry_compare_inconclusive`
+   * (capability `receiptCarry`).
+   */
+  evidenceFlags?: string[]
+  /** The carried receipt the completion stands on and/or its comparison with a real verification (capability `receiptCarry`). */
+  receiptCarry?: { carried?: JsonObject; comparison?: JsonObject }
+  /** The typed reason the recipe gave its `end` node (`stopCode` param, capability `endStopCode`); read by the stop record. */
+  stopCode?: string
 }
 
 export interface EngineAnswer {

@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { manualLivenessClock } from '../agent-runtime/liveness-clock.js'
 import { candidateManifest, timeLimitReason, verificationLimitReached, requirementFromDescription, candidateChangedReceipt, diffCandidateManifests, describeModifiedFiles, type CandidateManifest, type VerificationReceipt, verificationWaves, verificationSnapshot, readVerificationEvidence, bindVerificationPlan, recordAcceptance, sanitizeFindingLocations, type AcceptanceReport, applyPreview, checkArchive, fingerprintCandidate, initializePipeline, inspectPipeline, pipelineStateDirectory, preparePreview, runPipelineCli, transitionPipeline, validatePipelineContext, projectCommandEnvironment, activateProjectVirtualEnv, runOnceArguments, producedOwnOutput, packageManagerFallback, verificationEnvironment, verificationInvocation, verifyPipeline, isHostOnlyVerificationKey, verificationScratchRoot, executeVerificationCommand, VERIFICATION_ENVIRONMENT_POLICY, VERIFICATION_HOST_PASSTHROUGH_ENV_KEYS, type PipelineContext, type VerificationRequest } from './pipeline-state.js'
 
 let root: string
@@ -990,9 +991,11 @@ it('reports the total timeout as the reason a command was stopped', async () => 
   initializePipeline(context, change)
   const receipt = await verifyPipeline(context, { kind: 'full', commands: context.repositories.map(repo => ({ repositoryId: repo.id, command: process.execPath, args: ['-e', 'setInterval(() => process.stdout.write("."), 20)'], timeoutMs: 200 })) })
   expect(receipt.commands[0]).toMatchObject({ exitCode: -1, outcome: 'timed-out' })
-  // A suite slower than its limit stops the same way on every run: the reason names the command,
-  // the limit and the setting to change (an overnight run spent a continuation re-running it).
-  expect(receipt.reason).toMatch(/^A verification command failed: Verification command timed out: `.+ -e setInterval.+` was still running when it reached its 1 s limit and was stopped\. Running it again will stop the same way: .*longer timeout \(timeoutMs\)/)
+  // The reason names the command, the limit and the setting to change, and does not claim a
+  // re-run must stop the same way: a starved machine produces the same stop as a slow suite.
+  expect(receipt.reason).toMatch(/^A verification command failed: Verification command timed out: `.+ -e setInterval.+` was still running when it reached its 1 s limit and was stopped\. Either the suite needs longer than its limit, or this execution hung or was slowed by other work on the machine\. .*longer timeout \(timeoutMs\)/)
+  expect(receipt.reason).not.toMatch(/will stop the same way/)
+  expect(receipt.commands[0]!.limit).toMatchObject({ reason: 'total_timeout', limitMs: 200, suspendedMs: 0, suspensions: 0 })
   expect(receipt.commands[0]!.terminationReason).toContain('reached its 1 s limit')
 })
 
@@ -1013,10 +1016,89 @@ it('decides which bound stopped a check from the clock, not from which timer cal
   expect(verificationLimitReached(15 * 60_000, 15 * 60_000, 15 * 60_000, 0)).toBe('time-limit')
 })
 
+/** Waits for real I/O (the child being killed, its output arriving) while the limits run on a manual clock. */
+const settle = () => new Promise(resolve => setTimeout(resolve, 60))
+
+it('does not count machine sleep against a verification command and says so in the receipt', async () => {
+  initializePipeline(context, change)
+  const clock = manualLivenessClock({ start: 10_000 })
+  const live: string[] = []
+  let finished = false
+  const pending = executeVerificationCommand(context, { ...request('setInterval(() => {}, 1000)').commands[0]!, timeoutMs: 15 * 60_000 }, text => live.push(text), undefined, { clock, idleTimeoutMs: 0 })
+  void pending.then(() => { finished = true })
+  clock.advance(10 * 60_000)
+  // The lid closes for two hours in the middle of the suite.
+  clock.suspend(2 * 60 * 60_000)
+  clock.advance(5 * 60_000 - 1)
+  await settle()
+  expect(finished).toBe(false)
+  expect(live.join('')).toContain('[specrails] the machine was suspended for about 120 min; that time is not counted against this check\'s limits')
+  // The limit still fires, on time, in awake minutes.
+  clock.advance(1)
+  const receipt = await pending
+  expect(receipt).toMatchObject({ outcome: 'timed-out', exitCode: -1, suspendedMs: 2 * 60 * 60_000 })
+  expect(receipt.limit).toEqual({ reason: 'total_timeout', limitMs: 15 * 60_000, awakeMs: 15 * 60_000, suspendedMs: 2 * 60 * 60_000, suspensions: 1 })
+  expect(receipt.terminationReason).toMatch(/^Verification command timed out: .* reached its 15 min limit and was stopped\. .*The machine was suspended once \(120 min in total\) while this ran; that time was not counted against the limit\.$/)
+})
+
+it('restarts the silence bound of a verification command after a sleep, and still stops a hanging one', async () => {
+  initializePipeline(context, change)
+  const clock = manualLivenessClock({ start: 10_000 })
+  let finished = false
+  const pending = executeVerificationCommand(context, { ...request('setInterval(() => {}, 1000)').commands[0]!, timeoutMs: 60 * 60_000 }, () => {}, undefined, { clock, idleTimeoutMs: 5 * 60_000 })
+  void pending.then(() => { finished = true })
+  clock.advance(4 * 60_000)
+  // Dark wakes: the ticker runs once every fifteen minutes.
+  for (let wake = 0; wake < 4; wake++) { clock.suspend(15 * 60_000); clock.advance(1_000) }
+  await settle()
+  expect(finished).toBe(false)
+  clock.advance(5 * 60_000)
+  const receipt = await pending
+  expect(receipt.outcome).toBe('timed-out')
+  expect(receipt.limit).toMatchObject({ reason: 'idle_timeout', limitMs: 5 * 60_000, suspensions: 4 })
+  expect(receipt.limit!.suspendedMs).toBeGreaterThanOrEqual(4 * 15 * 60_000)
+  expect(receipt.terminationReason).toMatch(/printed nothing of its own for 5 min and was stopped: .*The machine was suspended 4 times/)
+})
+
+it('stops a verification command on time when the machine never sleeps and records no suspend', async () => {
+  initializePipeline(context, change)
+  const clock = manualLivenessClock()
+  let finished = false
+  const pending = executeVerificationCommand(context, { ...request('setInterval(() => {}, 1000)').commands[0]!, timeoutMs: 15 * 60_000 }, () => {}, undefined, { clock, idleTimeoutMs: 0 })
+  void pending.then(() => { finished = true })
+  clock.advance(15 * 60_000 - 1)
+  await settle()
+  expect(finished).toBe(false)
+  clock.advance(1)
+  const receipt = await pending
+  expect(receipt.limit).toEqual({ reason: 'total_timeout', limitMs: 15 * 60_000, awakeMs: 15 * 60_000, suspendedMs: 0, suspensions: 0 })
+  expect(receipt.suspendedMs).toBeUndefined()
+  expect(receipt.terminationReason).not.toMatch(/suspended/)
+})
+
+it('types the stop of a command the run budget left no time for, and adds nothing to a passing receipt', async () => {
+  initializePipeline(context, change)
+  const expired = await executeVerificationCommand(context, request('process.exit(0)').commands[0], () => {}, undefined, { deadline: Date.now() - 1 })
+  expect(expired.limit).toEqual({ reason: 'deadline_exhausted', limitMs: 0, awakeMs: 0, suspendedMs: 0, suspensions: 0 })
+  const passed = await executeVerificationCommand(context, request('process.exit(0)').commands[0])
+  expect(passed.outcome).toBe('passed')
+  expect(passed.limit).toBeUndefined()
+  expect(passed.suspendedMs).toBeUndefined()
+})
+
 it('names the run budget when the remaining run time, not the command limit, stopped a check', () => {
   expect(timeLimitReason({ command: 'npm', args: ['test'] }, 90_000, 15 * 60_000, '  ok 12 - scenario 12'))
     .toBe("Verification command timed out: `npm test` was still running when the run's remaining time budget (2 min) ran out; its own limit is 15 min. Last output: ok 12 - scenario 12")
-  expect(timeLimitReason({ command: 'npm', args: ['test'] }, 15 * 60_000, 15 * 60_000)).toMatch(/reached its 15 min limit and was stopped\. Running it again/)
+  const own = timeLimitReason({ command: 'npm', args: ['test'] }, 15 * 60_000, 15 * 60_000)
+  expect(own).toMatch(/^Verification command timed out: `npm test` was still running when it reached its 15 min limit and was stopped\. Either the suite needs longer/)
+  // It never asserts the outcome of a re-run it cannot know.
+  expect(own).not.toMatch(/will stop the same way/)
+  expect(own).toMatch(/running it again may pass/)
+  // With a recorded usual duration it says which cause is likelier.
+  expect(timeLimitReason({ command: 'npm', args: ['test'] }, 15 * 60_000, 15 * 60_000, '', { usualMs: 150_000 })).toMatch(/It usually takes about 3 min, so this execution hung or was starved by other work on the machine; running it again may pass\./)
+  expect(timeLimitReason({ command: 'npm', args: ['test'] }, 15 * 60_000, 15 * 60_000, '', { usualMs: 13 * 60_000 })).toMatch(/It usually takes about 13 min, close to its limit: give this verification command a longer timeout \(timeoutMs\)/)
+  // Machine sleep that was left out is said, before the last output.
+  expect(timeLimitReason({ command: 'npm', args: ['test'] }, 15 * 60_000, 15 * 60_000, 'ok 3', { suspendedMs: 16 * 60_000, suspensions: 2 })).toMatch(/The machine was suspended 2 times \(16 min in total\) while this ran; that time was not counted against the limit\. Last output: ok 3$/)
 })
 
 it.skipIf(process.platform === 'win32')('names the signal when something outside the runner killed the command', async () => {

@@ -68,7 +68,7 @@ function fixture(respond: (request: AgentRequest, call: number) => AgentResult |
 describe('reviewed piece catalog and control', () => {
   it('registers every implemented kind with exact parameter alternatives', () => {
     const f = fixture()
-    expect(f.pieces.catalog()).toHaveLength(21)
+    expect(f.pieces.catalog()).toHaveLength(22)
     expect(f.pieces.validateParams('prompt', { engine: { provider: 'fixture' }, text: 'hi', nativeCommand: { id: 'opsx:ff' }, access: 'write' }, '')).not.toEqual([])
     expect(f.pieces.validateParams('shell', { repositoryId: 'repo', argv: ['node'], commandLine: 'node' }, '')).not.toEqual([])
     expect(f.pieces.outcomes('prompt', { sentinel: 'verification' })).toEqual(['pass', 'fail', 'failed'])
@@ -466,6 +466,24 @@ describe('free prompts and declared roles', () => {
     expect(await f.run('role-turn', { roleId: 'analyst', prompt: 'Inspect', structuredOutput: { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } } })).toMatchObject({ outcome: 'invalid', error: { code: 'invalid_role_output' } })
     expect(f.requests).toHaveLength(2)
     await expect(f.run('decider', { roleId: 'writer', goal: 'finish' })).rejects.toMatchObject({ code: 'invalid_role_access' })
+  })
+  it('with resilience.structuredReemit, gives a still-invalid reply one fresh read-only re-emit turn and flags the accepted value', async () => {
+    const schema = { type: 'object', additionalProperties: false, required: ['ok'], properties: { ok: { type: 'boolean' } } }
+    const emitted = fixture((_request, call) => ({ text: call < 3 ? '{"ok":true,"extra":1}' : '{"impossible":[],"result":{"ok":true}}', usage: unknownUsage() }))
+    emitted.deps.config.resilience = { structuredReemit: true }
+    const result = await emitted.run('role-turn', { roleId: 'analyst', prompt: 'Inspect', structuredOutput: schema })
+    expect(result).toMatchObject({ outcome: 'next', output: { structured: { ok: true }, evidenceFlags: ['structured_reemit'] } })
+    expect(emitted.requests).toHaveLength(3)
+    expect(emitted.requests[2]).toMatchObject({ access: 'read', instructions: 'none', artifacts: 'none' })
+    // A reply the re-emit turn cannot ground stays invalid, exactly as without the switch.
+    const invented = fixture((_request, call) => ({ text: call < 3 ? '{"ok":"wrong"}' : '{"impossible":[],"result":{"ok":true}}', usage: unknownUsage() }))
+    invented.deps.config.resilience = { structuredReemit: true }
+    expect(await invented.run('role-turn', { roleId: 'analyst', prompt: 'Inspect', structuredOutput: schema })).toMatchObject({ outcome: 'invalid', error: { code: 'invalid_role_output' } })
+    expect(invented.requests).toHaveLength(3)
+    // A valid first reply carries no flag.
+    const clean = fixture(() => ({ text: '{"ok":true}', usage: unknownUsage() }))
+    clean.deps.config.resilience = { structuredReemit: true }
+    expect((await clean.run('role-turn', { roleId: 'analyst', prompt: 'Inspect', structuredOutput: schema })).output).not.toHaveProperty('evidenceFlags')
   })
   it('stops unchanged continue decisions with an explicit unsuccessful no-progress reason', async () => {
     const f = fixture(() => ({ text: '{"verdict":"continue","reason":"Still missing tests"}', usage: unknownUsage() }))

@@ -11,7 +11,7 @@
 // the scope are undone by the host before anyone verifies or reviews them.
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { pipelineStateDirectory, withinRepositoryScope, type PipelineContext, type PipelineRepository } from '../pipeline/pipeline-state.js'
 
@@ -72,7 +72,8 @@ function untracked(root: string): string[] {
   return git(root, ['ls-files', '--others', '--exclude-standard', '--directory', '-z']).stdout.split('\0').filter(Boolean)
 }
 
-interface BaseRecord { base: string; preexisting?: string[] }
+/** `atStart`: recorded when the run was created, before any node could write (see `recordChangeBaseAtStart`). */
+export interface BaseRecord { base: string; preexisting?: string[]; atStart?: true }
 function baseFile(context: PipelineContext): string { return path.join(pipelineStateDirectory(context), 'change-base.json') }
 /**
  * The commit each repository's change is measured against — the host's frozen
@@ -80,7 +81,7 @@ function baseFile(context: PipelineContext): string { return path.join(pipelineS
  * any role edits) — plus the untracked files that already existed then.
  * Recorded once, so every later turn measures the same change.
  */
-function baseRecords(context: PipelineContext): Record<string, BaseRecord> {
+function baseRecords(context: PipelineContext, atStart = false): Record<string, BaseRecord> {
   const file = baseFile(context)
   let recorded: Record<string, BaseRecord> = {}
   try {
@@ -91,6 +92,9 @@ function baseRecords(context: PipelineContext): Record<string, BaseRecord> {
   for (const repository of context.repositories) {
     const known = recorded[repository.id]
     if (known && typeof known.base === 'string' && /^[a-f0-9]{40,64}$/.test(known.base)) continue
+    // A repository with a host-frozen base needs no record at run creation: everything that differs from
+    // that base is the change, whenever it is measured (a hand-off run starts with the change already built).
+    if (atStart && repository.baseSha) continue
     let base = repository.baseSha
     if (!base) {
       const head = git(repository.path, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], true)
@@ -98,7 +102,7 @@ function baseRecords(context: PipelineContext): Record<string, BaseRecord> {
     }
     let present: string[] | undefined
     try { present = untracked(repository.path) } catch { /* not a git checkout: the change cannot be measured */ }
-    recorded[repository.id] = { base, ...(present && present.length <= PREEXISTING_LIMIT ? { preexisting: present } : {}) }
+    recorded[repository.id] = { base, ...(present && present.length <= PREEXISTING_LIMIT ? { preexisting: present } : {}), ...(atStart ? { atStart: true as const } : {}) }
     changed = true
   }
   if (changed) {
@@ -108,6 +112,25 @@ function baseRecords(context: PipelineContext): Record<string, BaseRecord> {
     finally { rmSync(temp, { force: true }) }
   }
   return recorded
+}
+/**
+ * Records the change base when a run is created, before any node runs. A base
+ * that is first recorded later (by whoever asks first) lists the files the run
+ * itself already wrote as "present before the run"; only a record taken here
+ * can tell the run's new files from the host's. Never replaces an existing record,
+ * and records nothing for a repository whose base the host froze.
+ */
+export function recordChangeBaseAtStart(context: PipelineContext): void {
+  if (!existsSync(baseFile(context)) && context.repositories.some(repository => !repository.baseSha)) baseRecords(context, true)
+}
+/** The recorded base per repository id, read without recording anything. */
+export function recordedChangeBases(context: PipelineContext): Record<string, BaseRecord> {
+  try {
+    const value = JSON.parse(readFileSync(baseFile(context), 'utf8')) as { schemaVersion?: number; repositories?: Record<string, BaseRecord> }
+    if (value.schemaVersion !== 1 || !value.repositories || typeof value.repositories !== 'object') return {}
+    return Object.fromEntries(Object.entries(value.repositories).filter(([, record]) => record && typeof record.base === 'string' && /^[a-f0-9]{40,64}$/.test(record.base))
+      .map(([id, record]) => [id, { base: record.base, ...(Array.isArray(record.preexisting) ? { preexisting: record.preexisting.filter((item): item is string => typeof item === 'string') } : {}), ...(record.atStart === true ? { atStart: true as const } : {}) }]))
+  } catch { return {} }
 }
 /** Base commit per repository id; the first call records it. */
 export function changeBases(context: PipelineContext): Record<string, string> {

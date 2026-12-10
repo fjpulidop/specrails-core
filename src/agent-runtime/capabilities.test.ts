@@ -340,3 +340,28 @@ describe('effort mode: a preference never refuses, a required level refuses only
     resetCliCapabilityMemo({ runProcess })
   })
 })
+
+describe('Codex resume transport: structured output (capability schemaOnResume)', () => {
+  const RESUME = 'Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]\n  --json --config --model --skip-git-repo-check'
+  const probe = (resumeHelp: { stdout: string; exitCode: number }) => async (invocation: { args: string[] }) =>
+    invocation.args.join(' ') === 'exec resume --help' ? { ...resumeHelp, stderr: '' } : { stdout: '--config <key=value>', stderr: '', exitCode: invocation.args[0] === '--help' ? 0 : 2 }
+  it('reports the flag only when the installed resume command lists it', async () => {
+    expect(await cliCapabilities('codex', undefined, { runProcess: probe({ stdout: RESUME + '\n  --output-schema <FILE>', exitCode: 0 }) })).toMatchObject({ continuation: 'supported', resumeRequiresFullContext: true, schemaOnResume: true })
+    const older = await cliCapabilities('codex', undefined, { runProcess: probe({ stdout: RESUME, exitCode: 0 }) })
+    expect(older).toMatchObject({ continuation: 'supported' })
+    expect(older).not.toHaveProperty('schemaOnResume')
+  })
+  it('never assumes it when the resume command cannot be probed, or for another provider', async () => {
+    // A resume command that fails, or lists the flag without being the resume contract, proves nothing.
+    expect(await cliCapabilities('codex', undefined, { runProcess: probe({ stdout: '--output-schema <FILE>', exitCode: 1 }) })).not.toHaveProperty('schemaOnResume')
+    expect(await cliCapabilities('codex', undefined, { runProcess: probe({ stdout: 'Usage: codex exec [OPTIONS]\n  --output-schema <FILE>', exitCode: 0 }) })).not.toHaveProperty('schemaOnResume')
+    expect(await cliCapabilities('claude', undefined, { runProcess: async () => ({ stdout: '-r, --resume [value]\n  --output-schema', stderr: '', exitCode: 0 }) })).not.toHaveProperty('schemaOnResume')
+    expect(await cliCapabilities('gemini', undefined)).not.toHaveProperty('schemaOnResume')
+  })
+  it('survives the process-wide memo', async () => {
+    const runProcess = vi.fn(probe({ stdout: RESUME + '\n  --output-schema <FILE>', exitCode: 0 }))
+    expect(await memoizedCliCapabilities('codex', undefined, { runProcess, env: { PATH: '/bin' } })).toMatchObject({ schemaOnResume: true })
+    expect(await memoizedCliCapabilities('codex', undefined, { runProcess, env: { PATH: '/bin' } })).toMatchObject({ schemaOnResume: true })
+    resetCliCapabilityMemo({ runProcess })
+  })
+})

@@ -8,6 +8,7 @@ import type { WorkflowStepContext } from '../../workflow-types.js'
 import type { CandidateState, JsonValue, PieceExecutionContext, VerifiedState } from '../contracts.js'
 import type { ProjectMemory } from '../store/sqlite-store.js'
 import type { ImplementationBinding } from './implementation-binding.js'
+import type { ReceiptCarryPort } from '../receipt-carry.js'
 
 /** One physical attempt's durable notes; never a cache shared between providers or runs. */
 export interface PieceStatePort {
@@ -15,7 +16,8 @@ export interface PieceStatePort {
   set(key: string, value: JsonValue): void
 }
 
-export interface PieceDependencies {
+/** The receipt-carry methods are optional: a host of pieces that predates them (or a test double) simply never carries. */
+export interface PieceDependencies extends Partial<ReceiptCarryPort> {
   context: PipelineContext
   readonly change?: string
   config: RuntimeConfig
@@ -30,6 +32,15 @@ export interface PieceDependencies {
   settleResult(context: PieceExecutionContext, key: string, value: JsonValue, invocation: ProviderInvocation): void
   verifiedBeforeWrite?(context: PieceExecutionContext): VerifiedState | null
   executionSnapshot(context: PieceExecutionContext): { candidate: CandidateState | null; verified: VerifiedState | null }
+  /**
+   * The candidate hash of this checkout together with the checkout-independent identity of the same
+   * content (`candidateContentIdentity`) and the identity a baseline is kept under
+   * (`baselineInputIdentity`: that content plus the git-ignored local files and submodule state the
+   * checks can read), all read from one manifest. Null when the content identity cannot be computed;
+   * `inputsHash` is null or absent when the local inputs cannot be established. A host that does not
+   * provide both gets no baseline cache.
+   */
+  candidateContent?(context: PieceExecutionContext): { candidateHash: string; contentHash: string; inputsHash?: string | null } | null
   verification(context: PieceExecutionContext): VerificationEvidencePort
   /** A scoped adapter directory for recoverable OpenSpec write sets, never state.json. */
   artifactDirectory(context: PieceExecutionContext): string

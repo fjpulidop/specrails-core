@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "5.20",
+  "schemaVersion": "5.21",
   "providers": {
     "claude": {
       "cli": {
@@ -115,15 +115,15 @@
     "file": ".specrails/install-config.yaml",
     "version": 1,
     "fields": {
-      "version": "number \u2014 schema version, currently 1",
-      "provider": "string \u2014 claude | codex | gemini | kimi",
+      "version": "number — schema version, currently 1",
+      "provider": "string — claude | codex | gemini | kimi",
       "tier": "Deprecated legacy string, tolerated and ignored; all installs use deterministic placement.",
       "agents": "Optional, deprecated since Core 6.3: roles are runtime-defined, so the section has no effect on the installed artifacts. Validated for shape when present; a non-empty agents.selected logs a deprecation warning.",
-      "agents.selected": "string[] \u2014 optional, deprecated: unique lowercase kebab-case agent ids (1-64 characters), accepted and ignored",
-      "agents.excluded": "string[] \u2014 optional, deprecated: unique lowercase kebab-case agent ids; must not overlap agents.selected",
-      "models.preset": "string \u2014 balanced | budget | max; resolved within the selected provider catalog",
-      "models.defaults.model": "string \u2014 exact provider model id or configured alias (overrides preset; Kimi: 1-128 characters matching [A-Za-z0-9][A-Za-z0-9._/:-]*; default: k3)",
-      "models.overrides": "Record<safe-agent-id, string> \u2014 exact per-agent provider model ids or configured aliases with the same provider-specific validation (highest priority)"
+      "agents.selected": "string[] — optional, deprecated: unique lowercase kebab-case agent ids (1-64 characters), accepted and ignored",
+      "agents.excluded": "string[] — optional, deprecated: unique lowercase kebab-case agent ids; must not overlap agents.selected",
+      "models.preset": "string — balanced | budget | max; resolved within the selected provider catalog",
+      "models.defaults.model": "string — exact provider model id or configured alias (overrides preset; Kimi: 1-128 characters matching [A-Za-z0-9][A-Za-z0-9._/:-]*; default: k3)",
+      "models.overrides": "Record<safe-agent-id, string> — exact per-agent provider model ids or configured aliases with the same provider-specific validation (highest priority)"
     }
   },
   "checkpoints": {
@@ -284,14 +284,15 @@
       "requirementId": "<capability>/<slug> from '### Requirement: <name>' in openspec/specs/<capability>/spec.md (and the change's ADDED/MODIFIED/RENAMED deltas); slug: NFKD without accents, lowercase, every run of non-alphanumerics one '-', no leading or trailing '-'",
       "testTags": "[spec:<capability>/<slug>] in a test title, or a '// spec: <capability>/<slug>' comment ('# spec:' for Python and shell) on the line before the test; any language",
       "states": "demonstrated: tagged test file reached by a verification command that exited 0; undemonstrated: reason no-test | not-executed | failed; untagged: tags that match no requirement (advisory)",
-      "report": "{schemaVersion: 1, generatedAt, changes, evidence: receipt | tests-passed | none, receiptId, requirements, demonstrated[{id, name, tests}], undemonstrated[{id, name, reason, tests}], untagged[{tag, repositoryId, file, line, form}], touched, touchedUndemonstrated, scannedFiles}",
+      "report": "{schemaVersion: 1, generatedAt, changes, evidence: receipt | tests-passed | none, receiptId, requirements, demonstrated[{id, name, tests}], undemonstrated[{id, name, reason, tests}], untagged[{tag, repositoryId, file, line, form}], touched, touchedUndemonstrated, scannedFiles, truncated}",
       "reportPath": "<backlogRoot>/.specrails/pipeline/<runId>/spec-trace.json (written after each passing verification, bound to the receipt id)",
       "runResult": "runtime-result.specTrace: the report | null (engine 1 builtin runs)",
-      "advisory": "The trace never changes verification or acceptance status; the acceptance report carries a finding 'Spec trace (advisory, receipt <id>): Requirements demonstrated X/Y\u2026', the reviewer treats a touched requirement without a demonstrated tag as an issue",
+      "advisory": "The trace never changes verification or acceptance status; the acceptance report carries a finding 'Spec trace (advisory, receipt <id>): Requirements demonstrated X/Y…', the reviewer treats a touched requirement without a demonstrated tag as an issue",
       "divergences": "reviewer check 9 fills brief.divergences[{capability, requirement, observed}] with spec claims of touched capabilities the code contradicts",
       "cli": "specrails-core pipeline trace [--root <dir>] [--context <context.json>] [--change <name>[,...]] [--tests <glob>[,...]] [--tests-passed] [--check] [--json] [--out <file>]; installed projects also get node .specrails/runtime/trace.mjs; normal mode exits 0, --check exits 1 when a requirement touched by the change is not demonstrated",
       "driftSweepDefinition": "src/agent-runtime/engine/__fixtures__/drift-sweep.json (read-only role-turn of a host-declared read role drift-auditor; structured output {divergences[{capability, requirement, observed}], unchecked[]})",
-      "documentation": "docs/agent-runtime.md#requirement-traceability"
+      "documentation": "docs/agent-runtime.md#requirement-traceability",
+      "truncated": "Since 5.21 the report always carries truncated: true when a repository holds more test files than the scan bound (20,000) or a discovered test file is unreadable or larger than 1 MiB, so an absent tag may sit in a file that was not read. Older hosts ignore the field."
     },
     "baselineOnTouch": {
       "version": 1,
@@ -321,7 +322,7 @@
       "documentation": "docs/agent-runtime.md#project-rules-inventory"
     },
     "failureClassification": {
-      "version": 4,
+      "version": 5,
       "capability": "failureClassification",
       "kinds": [
         "tests_failed",
@@ -337,7 +338,7 @@
         "workflow_protocol",
         "unknown"
       ],
-      "record": "{kind, phase?, rounds?, resetAt?, resetsAt?, detail?, resumablePhase?, incompleteTasks?, role?, provider?, model?, missingSteps?, confidence: high | low}",
+      "record": "{kind, phase?, rounds?, resetAt?, resetsAt?, detail?, resumablePhase?, incompleteTasks?, role?, provider?, model?, missingSteps?, confidence: high | low, code?, nodeId?, attempt?, retryable?, actor?}",
       "runResult": "runtime-result.failure and runtime-status.failure (both engines): the record when the run status is failed or blocked; absent otherwise. A run Core could not start (fatal argument or configuration error) carries none.",
       "semantics": "classified only from signals the run already produced (status, the failing step or node, error codes and messages); a failure it cannot tie to a documented signal is kind unknown with confidence low and a host must show it as an unknown cause. phase is the failing step id (engine 1) or node path (engine 2); rounds counts visits of correction steps; resetAt is the provider's own wording of the reset time, never reformatted; resetsAt (since 5.14) is the ISO-8601 reset of the refusing window when the provider reported a typed usage-limit refusal (CLI executor error code provider_limit); detail is one bounded sentence from the run's own error; resumablePhase is the step runtime resume continues from when resuming can help (blocked runs and transient kinds), absent for a plain failed verification. Since 5.15 a definition run that reached a failure end node (no run error) is classified from its completion: completion.blocker or a host-blocker end reason is environment, a reason naming approved tasks still incomplete is incomplete_tasks with incompleteTasks (at most 20 task texts of at most 300 characters, from the reason's 'Incomplete: [...]' JSON list), an OpenSpec validation, plan contract or archive rejection is spec_invalid, an exhausted implementation budget or an unchanged correction is blocked; phase is then the end node id. Since 5.16 a role turn that skipped its required OpenSpec workflow steps (load_skill, instructions tasks or instructions apply) gets one corrective turn naming the missing steps and the exact scoped-tool calls that complete them (a planner that answers with confidence low or a blocking clarification is exempt, whatever its role id); when that turn skips them too the step fails (engine 2 error code openspec_workflow_omitted) and the run is workflow_protocol with role, provider, model (when configured) and missingSteps parsed from the error, a plain detail sentence, and resumablePhase set to rerun the role. Since 5.17 a provider CLI that fails on a transient outage of its own service (Codex workspace routing discovery failed or timed out, a stream disconnected before completion, an exceeded retry limit on a 5xx, an overloaded API, a reset connection) before the turn did any work is re-run by the CLI executor after 15 s and again after 45 s; when the outage outlasts those waits, or the turn had already done work, the step fails with engine 2 error code provider_unavailable and the run is provider_unavailable with a plain detail naming the provider's words and resumablePhase set to rerun that step. A usage limit or a signed-out CLI is never provider_unavailable.",
       "kindMeaning": {
@@ -355,7 +356,8 @@
         "unknown": "no documented signal matched"
       },
       "compatibility": "additive: hosts ignore an absent field and treat an unknown kind as unknown; an older Core never emits it and the host derives a low-confidence diagnosis from the error text",
-      "documentation": "docs/agent-runtime.md#failure-classification"
+      "documentation": "docs/agent-runtime.md#failure-classification",
+      "stopFields": "Since version 5 (contract 5.21) the record also carries the typed stop of the same run: code (one of stopRecord.codes), nodeId, attempt, retryable and actor, with the meaning given under stopRecord. kind and every earlier field are unchanged."
     },
     "humanTasks": {
       "version": 1,
@@ -445,6 +447,232 @@
       "semantics": "A HostBlocker may carry install (the exact machine-wide install that provides a missing tool, one line, at most 300 characters) and tool (what it provides). Core never runs it. verify sets it for a missing Rust target or component (rustup target add <target>, rustup component add <component>). With machineInstalls: 'ask', a write role-turn whose structured blocker (kind toolchain, setup or environment) names install, or a verify whose blocker does, memoizes its settled result and pauses on an ordinary question interrupt: prompt 'This run needs <tool>. Install it with `<install>`?', options [{id: install, label, meaning}, {id: self, label, meaning}] and data {kind: 'machine-install', command, tool}. The host performs an approved install itself, outside the run, and answers exactly 'installed'; the node then runs again in the same visit (the role with a Host install note, verify on a fresh receipt), at most 3 installs per node visit. Any other answer ('declined', 'failed: <detail>', 'refused: <detail>' or free text) commits the memoized result with the blocker's requiredAction rewritten as the person's step. Answers use ordinals 100+ and history records 'Machine-wide install requested: <install>'.",
       "compatibility": "additive: older Cores reject the unknown machineInstalls param and drop install from blockers, so a host sends it only when runtime capabilities advertise machineInstalls",
       "documentation": "docs/engine-v2/pieces.md#role-turn"
+    },
+    "stopRecord": {
+      "version": 1,
+      "capability": "stopRecord",
+      "codes": [
+        "succeeded",
+        "question",
+        "host_task",
+        "paused",
+        "idle_timeout",
+        "total_timeout",
+        "output_limit",
+        "max_turns",
+        "provider_unavailable",
+        "provider_execution_error",
+        "incomplete_response",
+        "provider_limit",
+        "provider_auth",
+        "provider_configuration",
+        "launch_failed",
+        "invalid_role_output",
+        "workflow_protocol",
+        "definition_invalid",
+        "engine_error",
+        "lease_lost",
+        "recover_required",
+        "cancelled_by_signal",
+        "cancelled_by_person",
+        "budget_exhausted",
+        "retry_exhausted",
+        "verification_failed",
+        "verification_environment",
+        "verification_timeout",
+        "host_blocker",
+        "budget_stop",
+        "scope_decision",
+        "policy_end",
+        "recipe_end",
+        "unknown"
+      ],
+      "actors": [
+        "engine",
+        "host",
+        "person",
+        "provider"
+      ],
+      "record": "{code, nodeId?, attempt?, retryable, actor, cause?, reason?, detail?}",
+      "runResult": "runtime-result.stop and runtime-status.stop (both engines) for every run that is not running (succeeded, failed, blocked, interrupted, cancelled, paused on a question, approval or host task); engine 2 also writes it as payload.stop of the durable workflow_failed and workflow_cancelled events. Absent while the run is running and for a run Core could not start.",
+      "semantics": "Why the run stopped, typed where Core knows it: error codes, the node or end node, the pending interrupt, who cancelled (runtime cancel = cancelled_by_person, a process signal = cancelled_by_signal) and the engine limit that stopped it. actor says who must act for the work to go on: engine (nobody, the run finished), host (the host can continue by itself: resume, recover, rerun the step), provider (the provider service must recover; wait and retry), person (a person must decide or repair). retryable is true when continuing the same run can help without a change by a person. cause carries the underlying error code; a cause that starts with text: marks the one last-resort case where the code was read from provider wording. unknown is never retryable. Every error code a piece can end its node with has a code (the verify node's verification_no_progress, unverified_candidate and candidate_changed are verification_failed; a decider's no_progress is policy_end; openspec_command_failed, host_task_failed and empty_change_set are host_blocker), so a node that failed with no route is recorded with its nodeId, its attempt and the piece's message in detail; a code Core does not know keeps the node and the attempt with code unknown. A failure end node is recipe_end unless the definition typed it (end param stopCode, capability endStopCode), its completion carries a blocker (host_blocker) or its node id is scope-decision (scope_decision) or contains exhausted or budget (budget_stop).",
+      "compatibility": "additive: hosts ignore an absent field; an older Core never emits it. failure (failureClassification) keeps every earlier field",
+      "documentation": "docs/agent-runtime.md#typed-stop-record"
+    },
+    "endStopCode": {
+      "version": 1,
+      "capability": "endStopCode",
+      "param": "end stopCode: 'budget_stop' | 'scope_decision' | 'policy_end' | 'recipe_end' | 'host_blocker' | 'verification_failed' | 'budget_exhausted'",
+      "semantics": "The end node copies stopCode to completion.stopCode and the stop record of a run that ended there carries it as code, instead of the code derived from the end node id. It changes no outcome.",
+      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise endStopCode",
+      "documentation": "docs/engine-v2/pieces.md#end"
+    },
+    "nodeRetryCodes": {
+      "version": 1,
+      "capability": "nodeRetryCodes",
+      "field": "node retry.retryOn additionally accepts 'provider_unavailable', 'provider_execution_error' and 'incomplete_response'",
+      "semantics": "A node retries a failed attempt only when it is a read node, the attempt count is below retry.maxAttempts and the error code is listed in retry.retryOn (default idle_timeout and provider_request_error, unchanged). A deterministic failure (provider_auth, provider_configuration, a spent usage limit whether typed or only worded by the provider, an unsupported capability) and launch_failed are never retried by a node, whatever retryOn lists; neither is a provider_unavailable the CLI executor already waited for (its message ends with 'The provider stayed unavailable through N retries.'), so an outage is waited for by one layer only. A provider_unavailable that cut a turn after it did work was not retried by the executor and is retried by a read node that lists it. A write node is never re-run by the engine.",
+      "compatibility": "additive: an older Core rejects the unknown enum values at definition validation, so a host lists them only when runtime capabilities advertise nodeRetryCodes",
+      "documentation": "docs/agent-runtime.md#node-retry"
+    },
+    "resilience": {
+      "version": 1,
+      "configField": "resilience: {launchRetry?: boolean, structuredReemit?: boolean, toolIdleWindow?: boolean} in the runtime configuration; every switch defaults to false",
+      "launchRetry": {
+        "version": 1,
+        "capability": "launchRetry",
+        "semantics": "With resilience.launchRetry true the CLI executor re-runs, after 15 s and again after 45 s (at most 2), an invocation whose provider process died before any work: exit code not 0, no model turn, no tool call started, no reply text, no output token, no failure event in the provider protocol and no terminal result. It applies to read and write roles alike because such an invocation cannot have changed the candidate. A sign-in, configuration or usage-limit failure is never waited for. When the retries are spent the step fails with error code launch_failed (message unchanged), which a node retry never retries. Without the switch only a provider outage is waited for, as before. Not applied by the OpenAI-compatible executor or the Kimi ACP read-only path."
+      },
+      "structuredReemit": {
+        "version": 1,
+        "capability": "structuredReemit",
+        "semantics": "With resilience.structuredReemit true a structured role reply that is still invalid after its one in-session repair turn gets one fresh read-only turn (new session, no role instructions, no OpenSpec binding) that receives only the invalid reply and re-emits it in the role's schema. Fail-closed: every verdict of the result, at any depth, must be in the original reply: every boolean (true or false), number and enumerated string, and the length of every list. When the reply is a JSON object a value is grounded by the same value at the same place and a list by a list of the same length there; a top-level value may also be grounded by the reply's text (a boolean needs the reply to state that field with that value and nowhere the opposite, an enum value needs that exact word and no other value of the enumeration, a number needs that number); a list in a reply that is not JSON is never grounded. Nothing is coerced and the role's own schema validation still decides; otherwise the node ends invalid (invalid_role_output) as before. An accepted re-emitted value is flagged: the role-turn output carries evidenceFlags: ['structured_reemit'] and the invocation is recorded with kind repair."
+      },
+      "toolIdleWindow": {
+        "version": 1,
+        "capability": "toolIdleWindow",
+        "semantics": "With resilience.toolIdleWindow true a CLI role turn (Claude, Codex, Gemini, Kimi print mode) may stay silent, while a tool call it started has produced no further output line, for the longest configured verification or setup command timeout (default 15 min) plus 2 min, never less than the idle limit and never more than 60 min. The window closes at the next output line. A turn stopped there fails with the same error code idle_timeout and limit.reason tool_idle_timeout."
+      },
+      "compatibility": "additive: an older Core rejects the unknown resilience key at configuration validation, so a host sends a switch only when runtime capabilities advertise the capability of the same name (the three switches were added together)",
+      "documentation": "docs/agent-runtime.md#resilience-switches"
+    },
+    "schemaOnResume": {
+      "version": 1,
+      "capability": "schemaOnResume",
+      "semantics": "A resumed Codex turn that has an output schema passes --output-schema when the installed CLI lists the flag in codex exec resume --help; an older CLI resumes unconstrained as before. runtime capabilities role entries carry schemaOnResume: true for such a transport. Host validation of the reply is unchanged.",
+      "compatibility": "additive; not configurable",
+      "documentation": "docs/agent-runtime.md#structured-replies"
+    },
+    "awakeTimeLimits": {
+      "version": 1,
+      "capability": "awakeTimeLimits",
+      "semantics": "The idle and total limits of a role turn (CLI executors, Kimi ACP, OpenAI-compatible) and the total and silence limits of a verification command count awake time: a machine suspend (an observation that arrives more than 10 s late, or monotonic and wall clocks diverging) is not counted and restarts the silence window. Bounded: awake silence since the last real activity never exceeds twice the limit, so a machine that keeps dozing cannot keep a hung turn alive. Without a suspend every limit fires at the same instant as before. A resume is reported in the live log, and a verification command receipt carries suspendedMs when a suspend was seen.",
+      "compatibility": "unconditional; identical to earlier Cores when the machine does not sleep",
+      "documentation": "docs/agent-runtime.md#time-and-output-limits-of-a-role-turn"
+    },
+    "limitReasons": {
+      "version": 1,
+      "capability": "limitReasons",
+      "reasons": [
+        "idle_timeout",
+        "tool_idle_timeout",
+        "total_timeout",
+        "output_limit",
+        "stream_limit"
+      ],
+      "commandReasons": [
+        "total_timeout",
+        "idle_timeout",
+        "deadline_exhausted"
+      ],
+      "semantics": "A role turn ended by a time or output limit keeps its error code (idle_timeout, timeout, output_limit) and message prefix; the finer cause is typed in the error's limit {reason, limitMs?, limitBytes?, awakeMs?, silentMs?, suspendedMs, suspensions, afterResume?, toolInFlight?}, which the stop record reads (idle_timeout, total_timeout, output_limit). When the machine slept the message ends with one sentence saying how long and that the time was not counted. A verification command receipt (receipt.commands[]) carries limit {reason: one of commandReasons, limitMs, awakeMs, suspendedMs, suspensions, afterResume?} when a limit stopped it and suspendedMs when the machine slept. The verification timeout reason no longer claims that running it again will stop the same way.",
+      "compatibility": "additive: the limit detail is not part of runtime-result; hosts read stop.code and the command receipt",
+      "documentation": "docs/agent-runtime.md#time-and-output-limits-of-a-role-turn"
+    },
+    "verificationFlakyConfirm": {
+      "version": 1,
+      "capability": "verificationFlakyConfirm",
+      "param": "verify flakyConfirm: 'off' | 'auto' (default off)",
+      "semantics": "With auto, a red receipt that is not a blocker, an environment failure, a self-mutation or an execution error may be confirmed: when every failed command is eligible the whole plan runs once more on the unchanged candidate, inside the node deadline. Eligible: the failure has a port, launch or timing signature, or the same command passed earlier on this same candidate hash; the project's record of earlier passes on re-run never makes a failure eligible. Never eligible: a failing test file the change added or modified or that carries a spec tag of a touched requirement (change-owned-test), a change whose ownership cannot be measured against a base that predates the run's first write (ownership-unknown: no repository baseSha and no base recorded at run creation, a fork, no git, over 5,000 changed files), a command already confirmed on this candidate (already-confirmed), a check that passed on re-run in 3 of its last 10 confirmations (unreliable-check), a timed-out command. A valid second receipt is a native full receipt: outcome pass with output.flaky[{repositoryId, command, args, cwd, scope: 'confirmation' | 're-verify', reason, signature?, candidateHash, first{receiptId, exitCode, durationMs, outputDigest, evidenceId?, facts?}, second{...same}}], output.evidenceFlags: ['flaky_pass'], output.flakyNote and output.flakyConfirmation {status: 'passed-on-rerun', firstReceiptId, first{receiptId, commands[...bounded failed commands with output]}} (the red execution is not a ledger receipt); the receipt evidence carries the same flaky[] and evidenceFlags. Red twice is outcome fail on the second receipt with flakyConfirmation.status 'confirmed' and the first execution under flakyConfirmation.first. Other statuses: 'not-eligible' (with reason), 'skipped' (reason deadline), 'inconclusive' (the re-run was cut: the first failure stands). A later visit of the same node that passes on the same unchanged candidate is flagged the same way with scope 're-verify' and status 'passed-on-reverify'; when the earlier failure named a test the change owns, or the ownership could not be measured, that visit is outcome fail with output.intermittent[...], output.intermittentReason 'change-owned-test' | 'ownership-unknown' and no certification; it is never the terminal failed outcome, so the recipe must bound it (a question for the person). The stored red result is judged whatever happened inside the visit: a visit whose own first execution failed on something else that was eligible and passed on the immediate re-run still compares the earlier failure, so it is fail / intermittent for an owned test (the confirmation's flaky[] and flakyConfirmation stay in the output) or a pass whose flaky[] lists both pairs and whose flakyConfirmation carries reverify {status: 'passed-on-reverify', firstReceiptId, ...}. What an earlier red result of the same unchanged candidate said about ownership is kept across a later, different red result of that candidate. Optional verify params reverifyVars and personReverifyVars: [names of $vars] (their own capability, verificationReverify): when one of them equals the receipt id of the stored red result, the recipe sent that result back on purpose and a pass is recorded with flaky[].reason 'requested', requestedBy 'person' | 'recipe', requestVar and flakyConfirmation {status: 'passed-on-reverify', requested: true, requestedBy, requestVar, ownedTest?, environmentFailure?}, still flagged flaky_pass; only a person's request (personReverifyVars) answers for a test the change owns or one whose ownership could not be measured. output.counts {commands, passed, failed, notRun} describes the plan run.",
+      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise verificationFlakyConfirm",
+      "documentation": "docs/engine-v2/pieces.md#verify"
+    },
+    "verificationReverify": {
+      "version": 1,
+      "capability": "verificationReverify",
+      "param": "verify reverifyVars: string[] and verify personReverifyVars: string[] (names of $vars, 1..128 characters each, max 8 per list)",
+      "limit": 3,
+      "semantics": "A recipe that sends a red result back to the same verify node on purpose (a repair outside the candidate, a person who asked for the checks again) sets one of the named $vars to that result's receipt id (outputs.<verify>.receiptId of the red visit). personReverifyVars names the vars the recipe sets only from a person's own answer (an option of a question node); reverifyVars names every other request, such as a correction role that reports a repair outside the candidate. A var in either list makes the visit a requested one for the no-progress count. The next visit of the node on the same unchanged candidate is then a requested re-verification. If it fails with the same failure identity, the visit does not count toward the no-progress stop: noProgressCount stays where it was, the outcome is fail (never failed / verification_no_progress on that visit) and output.reverify = {requested: true, counted: false, requests, limit: 3}. Bounded: a stored value is honoured for one visit (the next red result has another receipt id, and a value already honoured is not honoured again), a repeat nobody asked for counts as before and still ends at the third identical failure, and at most 3 requests of one identical failure are honoured; a further request is counted (output.reverify.counted true). A changed candidate or failure identity starts a new count and a new allowance. If the requested visit passes and flakyConfirm is auto, the records carry flaky[].reason 'requested', requestedBy 'person' | 'recipe' and requestVar (the var that matched), and the project's flake record is not touched. A person's request (personReverifyVars) is outcome pass with flakyConfirmation {status: 'passed-on-reverify', requested: true, requestedBy: 'person', requestVar, ownedTest?, environmentFailure?}, flagged flaky_pass, never intermittent, also when the stored red result was an environment failure (environmentFailure: true). A request made through reverifyVars alone does not lift the owned-test rule: when the earlier failure named a test the change owns, or the ownership could not be measured, the visit stays outcome fail with output.intermittent[...] (records with requestedBy 'recipe'), so an agent's statement that it repaired something never certifies an intermittent test of the change; otherwise it is the same flagged pass with requestedBy 'recipe', and after an environment failure it is an ordinary pass with no flaky record. Without flakyConfirm a requested pass is an ordinary pass. Without the param, and with a var that names any other value, the node behaves exactly as before.",
+      "compatibility": "additive: older Cores reject the unknown param (also a phase 1 Core that advertises verificationFlakyConfirm without this flag), so a host sends reverifyVars or personReverifyVars only when runtime capabilities advertise verificationReverify (a Core that advertises it accepts both)",
+      "documentation": "docs/engine-v2/pieces.md#verify"
+    },
+    "verificationBaseline": {
+      "version": 1,
+      "capability": "verificationBaseline",
+      "param": "verify baseline: true; verify baselineFrom: <node id of a baseline verify>",
+      "semantics": "baseline: true states what the configured and detected checks say on the unchanged code. additionalCommandsFrom is ignored, no plan is a clean skip (outcome pass, output.skipped true), every command the first failure left out runs by itself and every red command runs once more, as scoped receipts. output.baseline is true and output.baselineFacts = {schemaVersion: 1, status: green | red | flaky | incomplete | skipped, source: executed | cache, candidateHash, recordedAt, commands[{key, repositoryId, command, cwd, classification: green | preexisting | flaky | unconfirmed | not-run, exitCode, durationMs, failureSet?, facts?}]}; output.baselineNote (also output.summary) is bounded text for prompts; output.baselineCache is hit | stored | miss. Outcome pass for green, flaky and skipped, fail for red and incomplete; output.valid is true only for green. A baseline never certifies ($verified stays as it was) and never counts toward no-progress. Confirmed facts are cached in project memory for 24 h under a key of the candidate manifest, plan, setup, resolved executables, check environment and platform; setup still runs on a hit. baselineFrom on a later verify adds output.baselineComparison[{key, repositoryId, command, cwd, classification: new | preexisting | unreliable-on-base | not-in-baseline, detail}] for each failed command (preexisting needs the identical failing set); it is context only and changes no outcome, receipt or certification.",
+      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise verificationBaseline",
+      "documentation": "docs/engine-v2/pieces.md#verify"
+    },
+    "verificationFailureSet": {
+      "version": 1,
+      "capability": "verificationFailureSet",
+      "param": "verify failureSet: 'first' | 'complete' (default first)",
+      "semantics": "With complete, after a red plan the commands the first failure left out run once, each by itself, as scoped non-certifying evidence: output.additionalChecks = {commands[...bounded diagnostics], passed, failed, notRun[{repositoryId, command, reason}]}. A command known to take more than 60 s is not run, one with no known duration gets at most 60 s, the whole pass 180 s; an unfinished command is listed in notRun, never as passed or failed. The outcome, the receipt, output.commands and the no-progress fingerprint are those of the plan run.",
+      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise verificationFailureSet",
+      "documentation": "docs/engine-v2/pieces.md#verify"
+    },
+    "receiptCarry": {
+      "version": 1,
+      "capability": "receiptCarry",
+      "param": "openspec-archive carryReceipt: 'off' | 'compare' | 'trusted' (default off)",
+      "reasons": [
+        "unchanged",
+        "artifact_tree_only",
+        "no_verified_candidate",
+        "receipt_not_full",
+        "baseline_mismatch",
+        "scope_changed",
+        "artifact_root_outside_repository",
+        "changed_outside_artifact_tree",
+        "command_reads_artifact_tree",
+        "source_references_artifact_tree",
+        "unscannable_entry",
+        "scan_limit",
+        "scan_error",
+        "candidate_changed"
+      ],
+      "evidenceFlags": [
+        "carried_receipt",
+        "carry_compare_agreed",
+        "carry_compare_disagreed",
+        "carry_compare_inconclusive"
+      ],
+      "semantics": "With compare or trusted the archive records the candidate manifest before it writes and decides afterwards whether the full receipt that covered the candidate still covers the archived one. Eligible (reason unchanged or artifact_tree_only) only when a valid full receipt existed, every changed path lies under the artifact root's openspec tree, no command of the plan names that tree or declares it as an input, and a bounded scan of the candidate (50,000 files, 256 MiB, 10 s) finds no reference to it outside prose (.md, .mdx, .markdown, .rst, .adoc; never .txt) and agent instruction roots; any limit, error, symlink into the tree or submodule is not eligible. The archive output gains carried (true only for an eligible trusted carry), carry {mode, eligible, reason, tree?, changeCount?, changes?, offending?, scan?, receiptId?, carriedFrom?, fromCandidateHash?, candidateHash?, planHash? (present with receiptId), configuredPlanHash?} and candidateHash (the archived candidate). $verified is never carried: with trusted, an end node with requiresVerified accepts the archived candidate by re-reading the ledger (the run's own carried receipt, issued by an openspec-archive node for exactly the current candidate hash, resting on a still valid full receipt and not contradicted by any invalid receipt of that candidate, never one inherited through a fork). The completion then carries evidenceFlags ['carried_receipt'] and receiptCarry.carried {receiptId, carriedFrom, fromCandidateHash, candidateHash, planHash, changeCount}; planHash is always present there, and a carried receipt that names no plan is not accepted by any end node. With compare nothing is certified by the carry: the verification after the archive still runs and decides, and the completion of any end node carries carry_compare_agreed | carry_compare_disagreed | carry_compare_inconclusive with receiptCarry.comparison {result, mode, carriedReceiptId, receiptId, candidateHash, planHash, executedCommands, reusedCommands}. planHash identifies the verification plan independently of the checkout (the commands of the receipt in order, each directory relative to its repository); the carried receipt carries the same value for the plan it was computed for, so a host can tell a plan change on the very run that carries. planHash covers every command that ran, the ones a role proposed for this change (additionalCommandsFrom) included, so it differs from one change to the next whenever a proposal exists. configuredPlanHash is the same identity without those proposals (configured or inline checks and a repository's standard check): a verify node records it in the evidence of every receipt it writes, except for a plan made of proposals only, and the carried receipt, carry, receiptCarry.carried and receiptCarry.comparison repeat it when the full receipt has it (optional field; absent for a receipt no verify node wrote and for a plan with no command of the project's own). It is equal across changes while the project's own checks stay the same, so a host that earns trust per project binds it to configuredPlanHash and falls back to planHash when the field is absent. Counting agreements, promoting a project from compare to trusted and sampling are host policy; Core has none.",
+      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise receiptCarry; runtime-result.completion.evidenceFlags and completion.receiptCarry are absent unless a carry was used or compared",
+      "documentation": "docs/engine-v2/pieces.md#openspec-archive"
+    },
+    "archiveBinding": {
+      "version": 1,
+      "capability": "archiveBinding",
+      "param": "end archiveFrom: <openspec-archive node id>; end reviewedCandidate: <candidate hash>",
+      "semantics": "A success end that names its archive node completes only when the current candidate is the archived one (that node's output.candidateHash, published when carryReceipt is compare or trusted and either the node's recorded manifest proves that only the artifact tree moved, on any visit of the node, or an archive found already done passed the node's reviewedCandidate/approvedCandidate conditions on the current candidate) or the one named by reviewedCandidate; otherwise the completion is not ok with reason unreviewed_after_archive, so a correction made after the archive cannot be delivered on a verification alone.",
+      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise archiveBinding",
+      "documentation": "docs/engine-v2/pieces.md#end"
+    },
+    "archiveAlreadyDoneFirst": {
+      "version": 1,
+      "capability": "archiveAlreadyDoneFirst",
+      "semantics": "With allowArchived: true the node records the candidate manifest behind its own conditions before it writes. A change that is already archived then returns next with {change, archived, skipped: true} before requiresVerified, reviewedCandidate and approvedCandidate are judged only while that recorded manifest proves that every difference from the current candidate lies in the artifact tree, so a retried or resumed archive of the same run is idempotent. Without that proof (another run, a fork, any other file changed since) the conditions are judged on the current candidate and the node returns failed (reason unverified or candidate_changed) exactly as an earlier Core did, so the recipe verifies, reviews and approves the changed candidate again. The skip certifies nothing: a later end with requiresVerified still needs a receipt of the current candidate.",
+      "compatibility": "behaviour change under the existing allowArchived param for every host, limited to a retried or resumed archive whose candidate changed only inside the artifact tree: an earlier Core returned failed (reason unverified, or the bound-hash mismatch) for that retry",
+      "documentation": "docs/engine-v2/pieces.md#openspec-archive"
+    },
+    "requirementTrace": {
+      "version": 1,
+      "capability": "requirementTrace",
+      "nodeKind": "requirement-trace",
+      "params": {
+        "change": "required; the run's change name ({{run.changeId}})",
+        "mode": "optional static (default) | receipt",
+        "maxTestFiles": "optional integer 1..20000, test files scanned per repository",
+        "untestableFrom": "optional node id (its own capability, requirementTraceUntestable); that node's committed structured.untestable = [{requirement: '<capability>/<slug>', reason}] declares touched requirements no automated test can demonstrate"
+      },
+      "outcomes": "clean | attention | gaps | incomplete | failed (first match: scan truncated -> incomplete; gaps; other incompleteness -> incomplete; attention; clean)",
+      "output": "{schemaVersion: 1, change, mode, status, clean, candidateHash, requirements{touched, tagged, untested[{id,name}], hollow[{id,name,tests[{file,line,strength: asserting|hollow|skipped|not-analysed}]}], humanOnly[{id,name,task}], declaredUntestable[{id,name,reason}], testsNotAnalysed}, unknownTags[{tag,file,line,changed: boolean|null}], tests{deleted[], renamed[{from,to}], weakened[{file,findings[{kind: assertions-removed|tests-removed|skip-added|only-added, before, after}]}], notAnalysed[]}, scope{declared, outside[]}, receipt{id,kind}|null, demonstrated[{id,tests}], undemonstrated[{id,reason: no-test|not-executed|failed}], truncated, incomplete[scan-truncated|change-not-found|changes-unavailable|changes-truncated|changed-tests-limit|no-current-receipt], counts{untested,hollow,unknownTags,unknownTagsChanged,deleted,renamed,weakened,testsNotAnalysed,outsideScope,humanOnly,declaredUntestable,undemonstrated}, summary}",
+      "humanEscape": "a [human] task of tasks.md that names the requirement id",
+      "untestableEscape": "with untestableFrom, a touched requirement that no test tags and that the named node declared untestable with a non-empty reason is listed under requirements.declaredUntestable[{id, name, reason}] (counts.declaredUntestable) instead of untested: never a gap, never clean (status attention), shown to the reviewer as the author's claim. A requirement whose only tagged tests are hollow or skipped stays a gap. The host must add the optional untestable array to the structured schema of the role it names.",
+      "reviewer": "A reviewer role-turn is given, under 'Requirement trace (host-computed)', the summary of the committed requirement-trace output whose candidateHash equals the candidate under review (a receipt-mode trace before a static one); a trace of another candidate is dropped. The prompt states that a tag proves presence, not demonstration.",
+      "semantics": "A deterministic, read-only report with no provider turn; it never approves and never blocks by itself: routing is the definition. gaps are closable by the author; attention (deleted, renamed or weakened tests, files outside the declared scope, requirements declared untestable) and incomplete are for the reviewer and the person and must not be sent back to the author.",
+      "compatibility": "additive: an older Core rejects the unknown node kind, so a host places the node only when runtime capabilities advertise requirementTrace (nodeKindsVersion 10)",
+      "documentation": "docs/engine-v2/pieces.md#requirement-trace"
+    },
+    "requirementTraceUntestable": {
+      "version": 1,
+      "capability": "requirementTraceUntestable",
+      "param": "requirement-trace untestableFrom: <node id> (1..128 characters)",
+      "semantics": "The named node's committed structured.untestable = [{requirement: '<capability>/<slug>', reason}] declares touched requirements no automated test can demonstrate. A touched requirement that no test tags and that is declared with a non-empty reason is listed under requirements.declaredUntestable[{id, name, reason}] (counts.declaredUntestable) instead of untested: never a gap, never clean (status attention), shown to the reviewer as the author's claim. A requirement whose only tagged tests are hollow or skipped stays a gap. The host adds the optional untestable array to the structured schema of the role it names.",
+      "compatibility": "additive: older Cores reject the unknown param (also a Core that advertises requirementTrace without this flag), so a host sends untestableFrom only when runtime capabilities advertise requirementTraceUntestable",
+      "documentation": "docs/engine-v2/pieces.md#requirement-trace"
     },
     "reviewTriage": {
       "version": 2,
@@ -555,7 +783,7 @@
     "engine": {
       "version": 2,
       "definitionSchema": "schemas/workflow-definition.schema.json",
-      "nodeKindsVersion": 9
+      "nodeKindsVersion": 10
     },
     "nodeKinds": [
       "prompt",
@@ -578,7 +806,8 @@
       "implementation",
       "join",
       "derive-change",
-      "host-task"
+      "host-task",
+      "requirement-trace"
     ],
     "implementationSteps": {
       "version": 1,
@@ -638,7 +867,7 @@
       ],
       "verificationProposals": "output.structured.verification (at most 20, architect schema); bind them with verify additionalCommandsFrom: <derive node id>",
       "reviewer": "A reviewer role-turn in the same run receives derivation.json; every unexplained file is an issue",
-      "correctionLoop": "role-turn stance 'fixer' (write roles only; the built-in developer takes the FIXER instructions, rolePrompts.fixer and config.fixer in a fresh session). flow-spec routes a rejected review or a failing check to at most correctionLimit (2) rounds of fix then derive (feedback) then check then review; a fixer turn that leaves $outputs.fix.candidateHash equal to $outputs.check.candidateHash, or a spent budget, ends at end node changes-requested with reason 'Flow \u2192 Spec: the reviewer requested changes that <n> correction round(s) did not resolve. Latest findings: <findings>'",
+      "correctionLoop": "role-turn stance 'fixer' (write roles only; the built-in developer takes the FIXER instructions, rolePrompts.fixer and config.fixer in a fresh session). flow-spec routes a rejected review or a failing check to at most correctionLimit (2) rounds of fix then derive (feedback) then check then review; a fixer turn that leaves $outputs.fix.candidateHash equal to $outputs.check.candidateHash, or a spent budget, ends at end node changes-requested with reason 'Flow → Spec: the reviewer requested changes that <n> correction round(s) did not resolve. Latest findings: <findings>'",
       "referenceDefinition": "src/agent-runtime/engine/__fixtures__/flow-spec.json"
     },
     "openRoles": {
@@ -725,7 +954,7 @@
   "execution": {
     "schemaVersion": 1,
     "contextEnv": "SPECRAILS_EXECUTION_CONTEXT",
-    "context": "Absolute JSON file: runId, backlogRoot, backlogPath?, artifactRoot, artifactRepositoryId, repositories[{id,name,path,baseSha?,scope?}], ownership{git,backlog,worktrees:host|core}, specs[{id,title,description,repositoryIds?,acceptanceCriteria?}]. scope (runtime capability repositoryScope) lists the checkout-relative directories a repository is confined to \u2014 a package registered inside a larger checkout: commands without cwd run in the first one, model-proposed checks stay inside it, edits outside it are undone after each developer/fixer turn and reviews judge the git change set against the run base.",
+    "context": "Absolute JSON file: runId, backlogRoot, backlogPath?, artifactRoot, artifactRepositoryId, repositories[{id,name,path,baseSha?,scope?}], ownership{git,backlog,worktrees:host|core}, specs[{id,title,description,repositoryIds?,acceptanceCriteria?}]. scope (runtime capability repositoryScope) lists the checkout-relative directories a repository is confined to — a package registered inside a larger checkout: commands without cwd run in the first one, model-proposed checks stay inside it, edits outside it are undone after each developer/fixer turn and reviews judge the git change set against the run base.",
     "runtime": ".specrails/runtime/pipeline.mjs",
     "operations": [
       "init",

@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { stripVTControlCharacters } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
-/** Wall-clock limit of one verification command without its own `timeoutMs` (tests, lint, type checks). */
+/** Limit of one verification command without its own `timeoutMs` (tests, lint, type checks), in time the machine was awake. */
 export const DEFAULT_VERIFICATION_TIMEOUT_MS = 15 * 60_000
 /** Limit for an agent-proposed acceptance script (an uncached container build, migrations, a restart);
  * ordinary checks keep the default. A silent command is still stopped by the idle bound. */
@@ -69,7 +69,16 @@ export interface CommandReceipt {
   outcome?: 'passed' | 'failed' | 'cancelled' | 'timed-out' | 'interrupted'
   /** Why the command ended without an exit status of its own: stopped by the runner, killed by a signal, or never started. */
   terminationReason?: string
+  /** The limit that stopped the command, typed: which one, its value and the awake time counted against it. */
+  limit?: VerificationLimitStop
+  /** Machine suspend detected while the command ran; that time was not counted against its limits. */
+  suspendedMs?: number
 }
+/**
+ * `total_timeout`: the command's own limit, in awake time. `idle_timeout`: the silence bound.
+ * `deadline_exhausted`: the run's remaining budget ended it (or left it no time to start).
+ */
+export interface VerificationLimitStop { reason: 'total_timeout' | 'idle_timeout' | 'deadline_exhausted'; limitMs: number; awakeMs: number; suspendedMs: number; suspensions: number; afterResume?: boolean }
 export interface VerificationReceipt {
   id: string; kind: 'full' | 'scoped'; scopeHash: string; candidateHash: string; planHash?: string
   commands: CommandReceipt[]; notRunEvidenceIds?: string[]; completedAt: string; valid: boolean; reason?: string
@@ -531,17 +540,19 @@ function fileFingerprint(file: string, ancestors = new Set<string>(), budget = {
   if (linkedTree && budget.bytes > 256 * 1024 * 1024) fail('Linked candidate inputs exceed fingerprint byte limit: ' + file)
   return (stat.mode & 0o111 ? 'executable:' : 'file:') + digest(readFileSync(file))
 }
-function trackedFiles(repo: PipelineRepository): Array<{ file: string; tracked: boolean; gitlink?: string }> {
+/** `git ls-files -z` in one repository, without the machine's own git configuration and global excludes. */
+function listRepositoryFiles(repo: PipelineRepository, args: string[]): string[] {
   // A provider's temporary GIT_CONFIG_COUNT/excludesFile must not hide
   // candidate files from verification or change receipt validity at handoff.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')))
   env.GIT_CONFIG_NOSYSTEM = '1'
   env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null'
-  const list = (args: string[]): string[] => {
-    const result = spawnSync('git', ['-c', 'core.excludesFile=', '-C', repo.path, 'ls-files', '-z', ...args], { env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, windowsHide: true })
-    if (result.error || result.status !== 0) fail('Cannot fingerprint repository ' + repo.name + ': ' + (result.error?.message ?? result.stderr))
-    return result.stdout.split('\0').filter(Boolean)
-  }
+  const result = spawnSync('git', ['-c', 'core.excludesFile=', '-C', repo.path, 'ls-files', '-z', ...args], { env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, windowsHide: true })
+  if (result.error || result.status !== 0) fail('Cannot fingerprint repository ' + repo.name + ': ' + (result.error?.message ?? result.stderr))
+  return result.stdout.split('\0').filter(Boolean)
+}
+function trackedFiles(repo: PipelineRepository): Array<{ file: string; tracked: boolean; gitlink?: string }> {
+  const list = (args: string[]): string[] => listRepositoryFiles(repo, args)
   const tracked = new Set(list(['--cached']))
   // A submodule is a gitlink (mode 160000): its path is a directory, or empty when the
   // checkout did not initialize it. Its identity is the commit it points at, never its files.
@@ -591,6 +602,139 @@ export function candidateManifest(state: CandidateScope): CandidateManifest {
 }
 export function candidateManifestHash(manifest: CandidateManifest): string { return digest(canonical(manifest.repositories)) }
 export function fingerprintCandidate(state: CandidateScope): string { return candidateManifestHash(candidateManifest(state)) }
+/** The commit a checkout is on; `unborn` for a repository without a commit yet; null when git cannot say. */
+function checkoutCommit(repo: PipelineRepository): string | null {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')))
+  env.GIT_CONFIG_NOSYSTEM = '1'
+  env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null'
+  const git = (args: string[]) => spawnSync('git', ['-C', repo.path, ...args], { env, encoding: 'utf8', windowsHide: true })
+  const head = git(['rev-parse', '--verify', '-q', 'HEAD^{commit}'])
+  if (!head.error && head.status === 0 && /^[0-9a-f]{40,64}$/.test(head.stdout.trim())) return head.stdout.trim()
+  // No commit at all is a fact of its own (a new repository); anything else git cannot resolve is not an identity.
+  const branch = git(['symbolic-ref', '-q', 'HEAD'])
+  const any = git(['rev-list', '-n', '1', '--all'])
+  return !head.error && head.status === 1 && !branch.error && branch.status === 0 && !any.error && any.status === 0 && any.stdout.trim() === '' ? 'unborn' : null
+}
+/**
+ * A checkout-independent identity of the candidate content: per repository, its id, the commit
+ * the checkout is on and every candidate file with its fingerprint (tracked and untracked, the
+ * manifest's own file list), without the checkout path. Two worktrees of one commit with the
+ * same files share it; any file that differs, is added or is removed, and any other commit,
+ * gives another one. It never replaces the candidate hash: receipts and certification stay bound
+ * to the checkout. Null when a repository's commit cannot be read, so a caller keys nothing on it.
+ */
+export function candidateContentIdentity(state: CandidateScope, manifest: CandidateManifest = candidateManifest(state)): string | null {
+  const repositories: Array<{ id: string; commit: string; files: Array<[string, string]> }> = []
+  for (const repo of state.context.repositories) {
+    const entry = manifest.repositories.filter(item => item.id === repo.id)
+    if (entry.length !== 1 || entry[0]!.path !== repo.path) return null
+    const commit = checkoutCommit(repo)
+    if (!commit) return null
+    // The candidate hash names a submodule by its commit alone. Across checkouts that is not enough:
+    // a checkout that never populated the submodule has none of its files.
+    const files = entry[0]!.files.map(([file, fingerprint]): [string, string] => isGitlink(fingerprint) && !submoduleInitialized(repo, file) ? [file, 'gitlink-uninitialized:' + fingerprint.slice(GITLINK.length)] : [file, fingerprint])
+    repositories.push({ id: repo.id, commit, files })
+  }
+  if (repositories.length !== manifest.repositories.length) return null
+  return digest(canonical({ schemaVersion: 1, kind: 'candidate-content', repositories }))
+}
+const GITLINK = 'gitlink:'
+function isGitlink(fingerprint: string): boolean { return fingerprint.startsWith(GITLINK) }
+function submoduleInitialized(repo: PipelineRepository, file: string): boolean { return existsSync(path.join(repo.path, file, '.git')) }
+/** Bounds of the local inputs one repository may contribute to a baseline's identity; beyond them there is no identity. */
+export const LOCAL_INPUT_LIMITS = { entries: 5_000, bytes: 64 * 1024 * 1024 } as const
+/** The engine's own state in a checkout (every run's journal, the project store): it says nothing about the code. */
+function engineOwnedState(relative: string): boolean {
+  return relative === '.specrails/pipeline' || relative.startsWith('.specrails/pipeline/') || /^\.specrails\/engine-store\.sqlite(?:-wal|-shm)?$/.test(relative)
+}
+/**
+ * The files of one repository that git ignores and a check can still read (`.env`, local
+ * configuration, a build output), each with its fingerprint, sorted by path. Dependency trees and
+ * tool caches (the generated-output roots), agent memory and the engine's own state are left out,
+ * exactly as the candidate leaves them out. A link is named by its text and what it resolves to; a
+ * linked directory (a host's shared framework files) by its whole tree, as the candidate names one.
+ * Null when they cannot be listed, hold anything that is neither a regular file nor a link to a file
+ * or directory, hold a cyclic link, or exceed `LOCAL_INPUT_LIMITS`.
+ */
+function ignoredLocalInputs(state: CandidateScope, repo: PipelineRepository, limits: { entries: number; bytes: number }): Array<[string, string]> | null {
+  const skipped = (relative: string): boolean => excluded(state, repo, relative) || untrackedAgentMemory(relative) || untrackedGeneratedOutput(relative) || engineOwnedState(relative)
+  const files: Array<[string, string]> = []
+  let entries = 0, bytes = 0
+  const charge = (relative: string, count: number, size: number): void => {
+    if ((entries += count) > limits.entries || (bytes += size) > limits.bytes) fail('Ignored local inputs exceed the identity limits: ' + relative)
+  }
+  const read = (absolute: string, relative: string, size: number, executable: boolean): void => {
+    charge(relative, 1, size)
+    files.push([relative, (executable ? 'executable:' : 'file:') + digest(readFileSync(absolute))])
+  }
+  const walk = (absolute: string, relative: string): void => {
+    if (skipped(relative)) return
+    const stat = lstatSync(absolute, { throwIfNoEntry: false })
+    if (!stat) return
+    if (stat.isSymbolicLink()) {
+      const target = statSync(absolute, { throwIfNoEntry: false })
+      if (!target) { charge(relative, 1, 0); files.push([relative, 'link:' + readlinkSync(absolute) + ':dangling']); return }
+      // The candidate's own fingerprint of a link: its text and the file or tree behind it (cycles and unsupported entries throw).
+      const budget = { entries: 0, bytes: 0 }
+      const fingerprint = fileFingerprint(absolute, new Set<string>(), budget)
+      charge(relative, budget.entries, budget.bytes)
+      files.push([relative, fingerprint])
+    } else if (stat.isDirectory()) {
+      // A repository nested under an ignored path keeps its own administration; that is not an input.
+      for (const name of readdirSync(absolute).filter(item => item !== '.git').sort()) walk(path.join(absolute, name), relative + '/' + name)
+    } else if (stat.isFile()) read(absolute, relative, stat.size, !!(stat.mode & 0o111))
+    else fail('Ignored local input is not a regular file: ' + relative)
+  }
+  try {
+    // `--directory` names a wholly ignored directory once, so a dependency tree is skipped without being listed.
+    for (const entry of listRepositoryFiles(repo, ['--others', '--ignored', '--exclude-standard', '--directory', '--no-empty-directory'])) {
+      const relative = relativeUnix(entry).replace(/\/+$/, '')
+      if (relative) walk(path.join(repo.path, relative), relative)
+    }
+  } catch { return null }
+  return files.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+}
+/**
+ * Whether a submodule's checkout holds exactly what its commit names: initialized, with no modified,
+ * untracked or ignored file outside the generated-output roots, and no submodule of its own. An
+ * uninitialized one qualifies only when its directory is empty. Anything else is content that neither
+ * the commit nor the candidate describes, so it has no identity.
+ */
+function submoduleMatchesItsCommit(repo: PipelineRepository, file: string): boolean {
+  const directory = path.join(repo.path, file)
+  try {
+    if (!submoduleInitialized(repo, file)) return !existsSync(directory) || (lstatSync(directory).isDirectory() && readdirSync(directory).length === 0)
+    if (existsSync(path.join(directory, '.gitmodules'))) return false
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')))
+    env.GIT_CONFIG_NOSYSTEM = '1'
+    env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null'
+    const status = spawnSync('git', ['-c', 'core.excludesFile=', '-C', directory, 'status', '--porcelain', '-z', '--ignored', '--untracked-files=all'], { env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, windowsHide: true })
+    if (status.error || status.status !== 0) return false
+    return status.stdout.split('\0').filter(Boolean).every(line => (line.startsWith('?? ') || line.startsWith('!! ')) && (untrackedGeneratedOutput(line.slice(3).replace(/\/+$/, '')) || untrackedAgentMemory(line.slice(3).replace(/\/+$/, ''))))
+  } catch { return false }
+}
+/**
+ * The identity a baseline measured in one checkout may be found under from another: the candidate
+ * content (`candidateContentIdentity`) together with what a check can read and the candidate does not
+ * name, which the checkout path used to stand for: every repository's git-ignored local files
+ * (`ignoredLocalInputs`) and the state of its submodules. Two fresh worktrees of one commit share it;
+ * a checkout with another `.env`, another local build output or an unpopulated submodule does not.
+ * Null when any part cannot be established within bounds, so a caller keys nothing on it. It is read
+ * before the checks run: what they write afterwards is their result, not their input.
+ */
+export function baselineInputIdentity(state: CandidateScope, manifest: CandidateManifest = candidateManifest(state), limits: { entries: number; bytes: number } = LOCAL_INPUT_LIMITS): string | null {
+  const content = candidateContentIdentity(state, manifest)
+  if (!content) return null
+  const repositories: Array<{ id: string; ignored: Array<[string, string]> }> = []
+  for (const repo of state.context.repositories) {
+    const files = manifest.repositories.find(item => item.id === repo.id)?.files ?? []
+    if (!files.every(([file, fingerprint]) => !isGitlink(fingerprint) || submoduleMatchesItsCommit(repo, file))) return null
+    const ignored = ignoredLocalInputs(state, repo, limits)
+    if (!ignored) return null
+    repositories.push({ id: repo.id, ignored })
+  }
+  return digest(canonical({ schemaVersion: 1, kind: 'baseline-inputs', content, repositories }))
+}
 /** Files that differ between two manifests of the same scope, sorted by repository, then path. */
 export function diffCandidateManifests(before: CandidateManifest, after: CandidateManifest): CandidateFileChange[] {
   const changes: CandidateFileChange[] = []
@@ -1206,20 +1350,328 @@ export function watchModeReason(command: { command: string; args: string[] }, pr
   return `Verification command \`${line}\` started in watch mode ("${prompt.trim()}") and waits for file changes instead of exiting, so it was stopped. Verify with a command that runs once (for example \`jest --watchAll=false\`, \`vitest run\` or the script's CI variant) or change the project's test script, then retry verification.`
 }
 
+// ── Awake-time limits ────────────────────────────────────────────────────────
+/**
+ * Limits that count awake time.
+ *
+ * A wall-clock timer keeps running while the machine is suspended: a closed
+ * laptop lid turns a 15 minute silence limit into "stopped at the first tick
+ * after waking", whatever the process was doing. `AwakeWatch` accumulates the
+ * time the host was awake instead, from the gaps between its own observations:
+ *
+ * - it never lets more than `tickMs` pass between two observations while the
+ *   host runs, so an observation that arrives more than `suspendToleranceMs`
+ *   after its timer was due means the host was not running (system sleep, a
+ *   frozen virtual machine, a stopped process). That gap is counted as
+ *   suspended, never as elapsed or silent time;
+ * - where the timer clock itself stands still during sleep, the divergence
+ *   between it and the wall clock reports the same resume.
+ *
+ * After a resume the silence window restarts (the child needs time to notice
+ * the network is back), but only within a ceiling: awake silence since the
+ * last real activity never exceeds twice the limit, so a machine that keeps
+ * dozing cannot keep a hung process alive for ever.
+ *
+ * It lives in this file because this module is also shipped and loaded on its own
+ * (no relative imports); `agent-runtime/liveness-clock.ts` re-exports it for the role
+ * transports. Tests drive it with `manualLivenessClock`.
+ */
+
+export interface LivenessClock {
+  /** Milliseconds on a steadily advancing clock; only differences are used. */
+  now(): number
+  /** Wall-clock milliseconds, when it can differ from `now()` across a suspend. */
+  wall?(): number
+  setTimeout(callback: () => void, ms: number): unknown
+  clearTimeout(handle: unknown): void
+}
+
+export const systemLivenessClock: LivenessClock = {
+  now: () => performance.now(),
+  wall: () => Date.now(),
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+}
+
+/** Longest gap between two observations while the host is awake. */
+export const DEFAULT_LIVENESS_TICK_MS = 5_000
+/** How late an observation may be before the gap counts as a suspend. */
+export const DEFAULT_SUSPEND_TOLERANCE_MS = 10_000
+
+export interface AwakeSnapshot {
+  /** Time the host was awake since the watch started (or since the last `resetTotal`). */
+  awakeMs: number
+  /** Awake time since the last activity or resume, whichever is later. */
+  silentMs: number
+  /** Awake time since the last activity, resumes not restarting it. */
+  silentSinceActivityMs: number
+  /** Silence the limits are compared with: `silentMs`, raised so that total awake silence is capped at twice the idle limit. */
+  effectiveSilentMs: number
+  /** Time detected as suspended and not counted. */
+  suspendedMs: number
+  /** How many resumes were detected. */
+  suspensions: number
+}
+export interface AwakeLimit extends AwakeSnapshot {
+  kind: 'total' | 'idle'
+  /** The limit that was reached, in awake milliseconds. */
+  limitMs: number
+  /** The idle limit fired at the ceiling, after at least one resume restarted its window. */
+  afterResume: boolean
+}
+export interface AwakeResume extends AwakeSnapshot { gapMs: number }
+
+export interface AwakeWatchOptions {
+  clock?: LivenessClock
+  /** Awake milliseconds the whole execution may take; 0 or undefined: no total limit. */
+  totalLimitMs?: number
+  /** Awake milliseconds without activity; 0 or undefined: no idle limit. */
+  idleLimitMs?: number
+  tickMs?: number
+  suspendToleranceMs?: number
+  /** Do not keep the event loop alive for the ticker alone. */
+  unref?: boolean
+  /**
+   * Replaces the built-in decision (total first, then idle). Receives awake
+   * elapsed time and the effective silence; scheduling still follows the limits above.
+   */
+  decide?: (awakeMs: number, effectiveSilentMs: number) => 'total' | 'idle' | undefined
+  onLimit: (limit: AwakeLimit) => void
+  onResume?: (resume: AwakeResume) => void
+}
+
+const usable = (value: number | undefined): number => value !== undefined && Number.isFinite(value) && value > 0 ? value : 0
+
+export class AwakeWatch {
+  private readonly clock: LivenessClock
+  private readonly tickMs: number
+  private readonly toleranceMs: number
+  private totalLimitMs: number
+  private idleLimitMs: number
+  private last = 0
+  private lastWall: number | undefined
+  private dueAt = 0
+  private handle: unknown
+  private running = false
+  private awakeMs = 0
+  private silentMs = 0
+  private silentSinceActivityMs = 0
+  private suspendedMs = 0
+  private suspensions = 0
+  private resumedSinceActivity = false
+
+  private readonly options: AwakeWatchOptions
+
+  constructor(options: AwakeWatchOptions) {
+    this.options = options
+    this.clock = options.clock ?? systemLivenessClock
+    this.tickMs = Math.max(1, usable(options.tickMs) || DEFAULT_LIVENESS_TICK_MS)
+    this.toleranceMs = Math.max(1, usable(options.suspendToleranceMs) || DEFAULT_SUSPEND_TOLERANCE_MS)
+    this.totalLimitMs = usable(options.totalLimitMs)
+    this.idleLimitMs = usable(options.idleLimitMs)
+  }
+
+  /** Starts (or restarts) counting from now. */
+  start(): this {
+    this.stop()
+    this.running = true
+    this.last = this.clock.now()
+    this.lastWall = this.clock.wall?.()
+    this.awakeMs = this.silentMs = this.silentSinceActivityMs = this.suspendedMs = 0
+    this.suspensions = 0
+    this.resumedSinceActivity = false
+    this.arm()
+    return this
+  }
+
+  stop(): void {
+    this.running = false
+    if (this.handle !== undefined) { this.clock.clearTimeout(this.handle); this.handle = undefined }
+  }
+
+  /** The process showed life: the silence window restarts. */
+  activity(): void {
+    if (!this.running) return
+    this.observe()
+    this.silentMs = this.silentSinceActivityMs = 0
+    this.resumedSinceActivity = false
+  }
+
+  /** Changes the idle limit for the silence in progress and the ones after it (0 disables it). */
+  setIdleLimit(ms: number): void {
+    const next = usable(ms)
+    if (next === this.idleLimitMs) return
+    this.idleLimitMs = next
+    if (this.running) { this.observe(); this.rearm() }
+  }
+
+  /** Restarts the total budget (a unit of work finished); silence and suspend totals are kept. */
+  resetTotal(totalLimitMs?: number): void {
+    if (totalLimitMs !== undefined) this.totalLimitMs = usable(totalLimitMs)
+    if (!this.running) return
+    this.observe()
+    this.awakeMs = 0
+    this.rearm()
+  }
+
+  snapshot(): AwakeSnapshot {
+    if (this.running) this.observe()
+    return this.state()
+  }
+
+  private state(): AwakeSnapshot {
+    return { awakeMs: this.awakeMs, silentMs: this.silentMs, silentSinceActivityMs: this.silentSinceActivityMs, effectiveSilentMs: this.effectiveSilentMs(), suspendedMs: this.suspendedMs, suspensions: this.suspensions }
+  }
+
+  /** A resume restarts the window once per idle limit of grace: total awake silence stays under twice the limit. */
+  private effectiveSilentMs(): number {
+    return this.idleLimitMs > 0 ? Math.max(this.silentMs, this.silentSinceActivityMs - this.idleLimitMs) : this.silentMs
+  }
+
+  private observe(): void {
+    const now = this.clock.now()
+    const wall = this.clock.wall?.()
+    let delta = now - this.last
+    if (!(delta > 0)) delta = 0
+    let gapMs = 0
+    if (now - this.dueAt > this.toleranceMs) {
+      // The ticker should have run long ago: nothing ran in between. None of the gap is counted.
+      gapMs = delta
+      delta = 0
+      // The overdue timer fires right after this observation; expect it now, not in the past.
+      this.dueAt = now
+    } else if (wall !== undefined && this.lastWall !== undefined && (wall - this.lastWall) - delta > this.toleranceMs) {
+      // The timer clock stood still while the wall clock moved on: the awake part is already exact.
+      gapMs = (wall - this.lastWall) - delta
+    }
+    this.last = now
+    this.lastWall = wall
+    this.awakeMs += delta
+    this.silentMs += delta
+    this.silentSinceActivityMs += delta
+    if (gapMs > 0) {
+      this.suspendedMs += gapMs
+      this.suspensions += 1
+      this.silentMs = 0
+      this.resumedSinceActivity = true
+      try { this.options.onResume?.({ ...this.state(), gapMs }) } catch { /* observer */ }
+    }
+  }
+
+  private reached(): 'total' | 'idle' | undefined {
+    const silent = this.effectiveSilentMs()
+    if (this.options.decide) return this.options.decide(this.awakeMs, silent)
+    if (this.totalLimitMs > 0 && this.awakeMs >= this.totalLimitMs) return 'total'
+    if (this.idleLimitMs > 0 && silent >= this.idleLimitMs) return 'idle'
+    return undefined
+  }
+
+  private arm(): void {
+    let delay = this.tickMs
+    if (this.totalLimitMs > 0) delay = Math.min(delay, this.totalLimitMs - this.awakeMs)
+    if (this.idleLimitMs > 0) delay = Math.min(delay, this.idleLimitMs - this.effectiveSilentMs())
+    // Timers fire a hair early on some hosts; never spin on a zero delay.
+    delay = Math.max(1, Math.ceil(delay))
+    this.dueAt = this.clock.now() + delay
+    const handle = this.clock.setTimeout(() => this.tick(), delay)
+    if (this.options.unref) (handle as { unref?: () => void } | undefined)?.unref?.()
+    this.handle = handle
+  }
+
+  private rearm(): void {
+    if (this.handle !== undefined) this.clock.clearTimeout(this.handle)
+    this.handle = undefined
+    this.arm()
+  }
+
+  private tick(): void {
+    this.handle = undefined
+    if (!this.running) return
+    this.observe()
+    const kind = this.reached()
+    if (kind) {
+      this.running = false
+      const afterResume = kind === 'idle' && this.resumedSinceActivity && this.silentMs < this.idleLimitMs
+      this.options.onLimit({ ...this.state(), kind, limitMs: kind === 'total' ? this.totalLimitMs : this.idleLimitMs, afterResume })
+      return
+    }
+    this.arm()
+  }
+}
+
+/** " The machine was suspended …" for a limit or a log line; empty when no suspend was seen. */
+export function suspendNote(state: { suspendedMs: number; suspensions: number }): string {
+  if (!state.suspensions) return ''
+  const seconds = Math.round(state.suspendedMs / 1000)
+  const span = seconds >= 120 ? `${Math.round(seconds / 60)} min` : `${Math.max(1, seconds)} s`
+  return ` The machine was suspended ${state.suspensions === 1 ? 'once' : `${state.suspensions} times`} (${span} in total) while this ran; that time was not counted against the limit.`
+}
+
+export interface ManualLivenessClock extends LivenessClock {
+  /** The host runs for `ms`: timers fire in order as they come due. */
+  advance(ms: number): void
+  /** The host is suspended for `ms`: no timer fires until the next `advance` (use `advance(0)` to wake). */
+  suspend(ms: number): void
+  readonly pending: number
+}
+
+/**
+ * A clock driven by hand, for tests and machine-sleep fixtures.
+ * `monotonicPausesInSleep` models a host whose timer clock stands still while
+ * suspended (only the wall clock moves).
+ */
+export function manualLivenessClock(options: { start?: number; monotonicPausesInSleep?: boolean } = {}): ManualLivenessClock {
+  let now = options.start ?? 0
+  let wallOffset = 0
+  let sequence = 0
+  const timers = new Map<number, { due: number; callback: () => void }>()
+  return {
+    now: () => now,
+    wall: () => now + wallOffset,
+    setTimeout(callback, ms) { const id = ++sequence; timers.set(id, { due: now + Math.max(0, ms), callback }); return id },
+    clearTimeout(handle) { timers.delete(handle as number) },
+    advance(ms) {
+      const target = now + Math.max(0, ms)
+      for (;;) {
+        let next: [number, { due: number; callback: () => void }] | undefined
+        for (const entry of timers) if (entry[1].due <= target && (!next || entry[1].due < next[1].due || (entry[1].due === next[1].due && entry[0] < next[0]))) next = entry
+        if (!next) break
+        timers.delete(next[0])
+        now = Math.max(now, next[1].due)
+        next[1].callback()
+      }
+      now = target
+    },
+    suspend(ms) { if (options.monotonicPausesInSleep) wallOffset += Math.max(0, ms); else now += Math.max(0, ms) },
+    get pending() { return timers.size },
+  }
+}
+// ── End of awake-time limits ─────────────────────────────────────────────────
+
 /** Silence a verification command may keep before it counts as hung (env `SPECRAILS_VERIFY_IDLE_TIMEOUT_MS`, default 5 min). */
 function verificationIdleTimeoutMs(): number { const raw = Number(process.env.SPECRAILS_VERIFY_IDLE_TIMEOUT_MS); return Number.isFinite(raw) && raw >= 100 ? raw : 5 * 60_000 }
 const minutes = (ms: number): string => ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.max(1, Math.round(ms / 1000))} s`
 /**
- * Why a verification command was stopped at its wall-clock limit. It names the command, the
- * limit and where the limit came from, because a suite slower than its limit fails the same way
- * every time it runs again: the person raises the command's `timeoutMs` or speeds the suite up.
- * Starts with "Verification command timed out" (the failure classifier's key). Pure.
+ * Why a verification command was stopped at its time limit. It names the command, the limit and
+ * where the limit came from, and it does not claim to know the cause: the same stop comes from a
+ * suite that is slower than its limit (it will stop again), from a hang, and from a machine that
+ * was busy with other work (it may pass next time). `facts.usualMs`, the duration this command
+ * usually takes when one is recorded, lets the reason say which is likelier; `facts.suspendedMs`
+ * says that machine sleep was seen and left out. Starts with "Verification command timed out"
+ * (the failure classifier's key). Pure.
  */
-export function timeLimitReason(command: { command: string; args: string[] }, appliedMs: number, configuredMs: number, lastOutputLine = ''): string {
+export function timeLimitReason(command: { command: string; args: string[] }, appliedMs: number, configuredMs: number, lastOutputLine = '', facts: { usualMs?: number; suspendedMs?: number; suspensions?: number } = {}): string {
   const shown = `\`${[command.command, ...command.args].join(' ')}\``
   const last = lastOutputLine.trim() ? ` Last output: ${lastOutputLine.trim().slice(0, 300)}` : ''
-  if (appliedMs < configuredMs) return `Verification command timed out: ${shown} was still running when the run's remaining time budget (${minutes(appliedMs)}) ran out; its own limit is ${minutes(configuredMs)}.${last}`
-  return `Verification command timed out: ${shown} was still running when it reached its ${minutes(configuredMs)} limit and was stopped. Running it again will stop the same way: if the suite is just slow, give this verification command a longer timeout (timeoutMs) in the project's verification settings, or make the suite faster.${last}`
+  const slept = suspendNote({ suspendedMs: facts.suspendedMs ?? 0, suspensions: facts.suspendedMs ? facts.suspensions ?? 1 : 0 })
+  if (appliedMs < configuredMs) return `Verification command timed out: ${shown} was still running when the run's remaining time budget (${minutes(appliedMs)}) ran out; its own limit is ${minutes(configuredMs)}.${slept}${last}`
+  const usual = facts.usualMs !== undefined && Number.isFinite(facts.usualMs) && facts.usualMs > 0 ? facts.usualMs : undefined
+  const cause = usual === undefined
+    ? 'Either the suite needs longer than its limit, or this execution hung or was slowed by other work on the machine. If it regularly needs longer, give this verification command a longer timeout (timeoutMs) in the project\'s verification settings, or make the suite faster; otherwise running it again may pass.'
+    : usual * 2 <= configuredMs
+      ? `It usually takes about ${minutes(usual)}, so this execution hung or was starved by other work on the machine; running it again may pass.`
+      : `It usually takes about ${minutes(usual)}, close to its limit: give this verification command a longer timeout (timeoutMs) in the project's verification settings, or make the suite faster.`
+  return `Verification command timed out: ${shown} was still running when it reached its ${minutes(configuredMs)} limit and was stopped. ${cause}${slept}${last}`
 }
 
 /**
@@ -1227,7 +1679,8 @@ export function timeLimitReason(command: { command: string; args: string[] }, ap
  * never depends on which timer callback the event loop ran first (a busy or slow host, such as a
  * Windows CI runner, can run a late silence tick after the wall-clock limit has passed). The
  * wall-clock limit wins once it is reached; silence only counts while it is a tighter bound than
- * that limit, because a command can never be silent for longer than it has run. Pure.
+ * that limit, because a command can never be silent for longer than it has run. Both durations are
+ * awake time: the caller leaves out what the machine spent suspended (`AwakeWatch`). Pure.
  */
 export function verificationLimitReached(elapsedMs: number, silentMs: number, appliedTimeoutMs: number, idleTimeoutMs: number): 'time-limit' | 'silence' | undefined {
   if (elapsedMs >= appliedTimeoutMs) return 'time-limit'
@@ -1236,11 +1689,11 @@ export function verificationLimitReached(elapsedMs: number, silentMs: number, ap
 }
 
 /** Structured shell execution with the same scope, environment and tree-kill rules, without a receipt or journal. */
-export async function executeVerificationCommand(contextInput: unknown, raw: unknown, log: (text: string) => void = () => {}, signal?: AbortSignal, options: { deadline?: number; idleTimeoutMs?: number } = {}): Promise<CommandReceipt> {
+export async function executeVerificationCommand(contextInput: unknown, raw: unknown, log: (text: string) => void = () => {}, signal?: AbortSignal, options: { deadline?: number; idleTimeoutMs?: number; /** Time source of the limits; tests and sleep fixtures drive a manual one. */ clock?: LivenessClock } = {}): Promise<CommandReceipt> {
   const context = validatePipelineContext(contextInput)
-  return executeCheck(validateCommand(context, raw), verificationScratchRoot(context), log, signal, options.deadline, undefined, options.idleTimeoutMs)
+  return executeCheck(validateCommand(context, raw), verificationScratchRoot(context), log, signal, options.deadline, undefined, options.idleTimeoutMs, options.clock)
 }
-async function executeCheck(command: VerificationCommand & { cwd: string }, scratchRoot: string, log: (text: string) => void, signal?: AbortSignal, deadline?: number, evidenceId = digest(randomUUID()), idleTimeoutOverrideMs?: number): Promise<CommandReceipt> {
+async function executeCheck(command: VerificationCommand & { cwd: string }, scratchRoot: string, log: (text: string) => void, signal?: AbortSignal, deadline?: number, evidenceId = digest(randomUUID()), idleTimeoutOverrideMs?: number, clock?: LivenessClock): Promise<CommandReceipt> {
   const started = Date.now()
   const overrides = normalizeVerificationEnvironment(command.env ?? {}) as Record<string, string>
   const overrideKeys = Object.keys(overrides).sort()
@@ -1254,13 +1707,13 @@ async function executeCheck(command: VerificationCommand & { cwd: string }, scra
   const configuredTimeoutMs = command.timeoutMs ?? DEFAULT_VERIFICATION_TIMEOUT_MS
   const appliedTimeoutMs = Math.max(0, Math.min(configuredTimeoutMs, deadline === undefined ? Infinity : deadline - Date.now()))
   // A test that never returns (a `while` that cannot exit) keeps a runner at
-  // 100 % CPU and silent until the wall-clock timeout; the silence is the
+  // 100 % CPU and silent until the time limit; the silence is the
   // signal. Bounded per command, never longer than the total timeout.
   // 0 (a project that switched the `verify-idle-timeout` guardrail off) disables the silence bound; the wall-clock timeout still applies.
   const idleTimeoutMs = idleTimeoutOverrideMs === 0 ? 0 : Math.min(idleTimeoutOverrideMs ?? verificationIdleTimeoutMs(), appliedTimeoutMs)
-  let spawnedAt = Date.now()
-  let lastOutputAt = spawnedAt
   let lastOutputLine = ''
+  let limit: VerificationLimitStop | undefined
+  let suspendedMs = 0
   let outcome: CommandReceipt['outcome']
   let terminationReason: string | undefined
   let output = ''
@@ -1277,12 +1730,11 @@ async function executeCheck(command: VerificationCommand & { cwd: string }, scra
   }
   await new Promise<void>((resolve) => {
     let child: ReturnType<typeof spawn>
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let idleTimer: ReturnType<typeof setInterval> | undefined
+    let limits: AwakeWatch | undefined
     let done = false
     let stopping = false
     let termination: ReturnType<typeof setTimeout> | undefined
-    const finish = (code: number): void => { if (done) return; done = true; exitCode = stopping ? -1 : code; outcome ??= code === 0 ? 'passed' : 'failed'; if (termination) clearTimeout(termination); if (timer) clearTimeout(timer); if (idleTimer) clearInterval(idleTimer); signal?.removeEventListener('abort', abort); resolve() }
+    const finish = (code: number): void => { if (done) return; done = true; exitCode = stopping ? -1 : code; outcome ??= code === 0 ? 'passed' : 'failed'; if (termination) clearTimeout(termination); if (limits) { suspendedMs = Math.round(limits.snapshot().suspendedMs); limits.stop() } signal?.removeEventListener('abort', abort); resolve() }
     const stop = (reason: string): void => {
       if (done || stopping) return
       stopping = true
@@ -1297,7 +1749,7 @@ async function executeCheck(command: VerificationCommand & { cwd: string }, scra
     }
     const abort = (): void => { outcome = 'cancelled'; stop('Verification command cancelled') }
     if (signal?.aborted) { abort(); return }
-    if (appliedTimeoutMs <= 0) { outcome = 'timed-out'; stop('Workflow verification deadline exhausted'); return }
+    if (appliedTimeoutMs <= 0) { outcome = 'timed-out'; limit = { reason: 'deadline_exhausted', limitMs: 0, awakeMs: 0, suspendedMs: 0, suspensions: 0 }; stop('Workflow verification deadline exhausted'); return }
     try {
       // Fail closed: without its scratch home a check would resolve the real one.
       mkdirSync(scratchHome, { recursive: true, mode: 0o700 })
@@ -1312,8 +1764,36 @@ async function executeCheck(command: VerificationCommand & { cwd: string }, scra
         ? verificationInvocation('npx', [...manager, ...commandArgs, ...once], command.cwd, process.platform, env)
         : verificationInvocation(command.command, [...commandArgs, ...once], command.cwd, process.platform, env)
       child = spawn(invocation.command, invocation.args, { windowsVerbatimArguments: invocation.windowsVerbatimArguments, cwd: command.cwd, env, shell: false, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-      // Both bounds count from the spawn, not from environment preparation before it.
-      spawnedAt = lastOutputAt = Date.now()
+      // Both bounds count from the spawn, not from environment preparation before it, and both
+      // count awake time: a machine that slept through a suite did not let it run for that long.
+      // A silence bound that is not shorter than the time limit can never be the one that stops
+      // the command (silence cannot outlast the run), so it is not watched at all.
+      const silenceLimitMs = idleTimeoutMs > 0 && idleTimeoutMs < appliedTimeoutMs ? idleTimeoutMs : 0
+      limits = new AwakeWatch({
+        clock, totalLimitMs: appliedTimeoutMs, idleLimitMs: silenceLimitMs,
+        tickMs: silenceLimitMs ? Math.max(50, Math.min(5_000, Math.floor(silenceLimitMs / 4))) : 5_000,
+        decide: (awakeMs, silentMs) => { const reached = verificationLimitReached(awakeMs, silentMs, appliedTimeoutMs, silenceLimitMs); return reached === 'time-limit' ? 'total' : reached === 'silence' ? 'idle' : undefined },
+        onResume: resume => { try { log(`[specrails] the machine was suspended for about ${minutes(resume.gapMs)}; that time is not counted against this check's limits\n`) } catch { /* observer */ } },
+        onLimit: reached => {
+          // A command already being stopped (cancelled, a watcher) keeps its own outcome.
+          if (done || stopping) return
+          outcome = 'timed-out'
+          const facts = { awakeMs: Math.round(reached.awakeMs), suspendedMs: Math.round(reached.suspendedMs), suspensions: reached.suspensions }
+          if (reached.kind === 'total') {
+            limit = { reason: appliedTimeoutMs < configuredTimeoutMs ? 'deadline_exhausted' : 'total_timeout', limitMs: appliedTimeoutMs, ...facts }
+            stop(timeLimitReason(command, appliedTimeoutMs, configuredTimeoutMs, lastOutputLine, { suspendedMs: reached.suspendedMs, suspensions: reached.suspensions }))
+            return
+          }
+          limit = { reason: 'idle_timeout', limitMs: silenceLimitMs, ...facts, afterResume: reached.afterResume }
+          const silence = minutes(silenceLimitMs)
+          // Only a package manager's script banner ("> name", "> playwright test") means the tool
+          // itself never started working: that is a stuck tool or runtime, not a hanging test.
+          stop((producedOwnOutput(output)
+            ? `Verification command produced no output for ${silence} and was stopped: a test is probably hanging (infinite loop or an open handle).`
+            : `Verification command \`${[command.command, ...command.args].join(' ')}\` printed nothing of its own for ${silence} and was stopped: the tool hung before running any test (for example a test runner version incompatible with Node ${process.versions.node}, or a prompt waiting for input).`)
+            + suspendNote(reached) + (lastOutputLine ? ` Last output: ${lastOutputLine}` : ''))
+        },
+      }).start()
     } catch (error) { terminate(`Verification command could not start: ${String(error)}`); finish(-1); return }
     for (const stream of ['stdout', 'stderr'] as const) {
       const decoder = new StringDecoder('utf8')
@@ -1327,7 +1807,7 @@ async function executeCheck(command: VerificationCommand & { cwd: string }, scra
           streams[stream] += kept
         }
         output = (output + text).slice(-32_000)
-        lastOutputAt = Date.now()
+        if (text) limits?.activity()
         const plain = stripVTControlCharacters(text)
         const lastLine = plain.trim().split('\n').pop()?.trim()
         if (lastLine) lastOutputLine = lastLine.slice(0, 200)
@@ -1354,23 +1834,6 @@ async function executeCheck(command: VerificationCommand & { cwd: string }, scra
       finish(code ?? -1)
     })
     signal?.addEventListener('abort', abort, { once: true })
-    const stopAtTimeLimit = (): void => { outcome = 'timed-out'; stop(timeLimitReason(command, appliedTimeoutMs, configuredTimeoutMs, lastOutputLine)) }
-    timer = setTimeout(stopAtTimeLimit, appliedTimeoutMs)
-    // A silence bound that is not shorter than the wall-clock limit can never be the one that
-    // stops the command (silence cannot outlast the run), so it gets no watchdog at all.
-    if (idleTimeoutMs > 0 && idleTimeoutMs < appliedTimeoutMs) idleTimer = setInterval(() => {
-      const now = Date.now()
-      const reached = verificationLimitReached(now - spawnedAt, now - lastOutputAt, appliedTimeoutMs, idleTimeoutMs)
-      if (!reached) return
-      if (reached === 'time-limit') { stopAtTimeLimit(); return }
-      outcome = 'timed-out'
-      const silence = minutes(idleTimeoutMs)
-      // Only a package manager's script banner ("> name", "> playwright test") means the tool
-      // itself never started working: that is a stuck tool or runtime, not a hanging test.
-      stop(producedOwnOutput(output)
-        ? `Verification command produced no output for ${silence} and was stopped: a test is probably hanging (infinite loop or an open handle).${lastOutputLine ? ` Last output: ${lastOutputLine}` : ''}`
-        : `Verification command \`${[command.command, ...command.args].join(' ')}\` printed nothing of its own for ${silence} and was stopped: the tool hung before running any test (for example a test runner version incompatible with Node ${process.versions.node}, or a prompt waiting for input).${lastOutputLine ? ` Last output: ${lastOutputLine}` : ''}`)
-    }, Math.max(50, Math.min(5_000, Math.floor(idleTimeoutMs / 4))))
     if (signal?.aborted) abort()
   })
   // The scratch home is disposable; a leftover (a file still held open on Windows) is harmless.
@@ -1380,7 +1843,7 @@ async function executeCheck(command: VerificationCommand & { cwd: string }, scra
     if (bytes.length > 1024 * 1024) outputTruncated = true
     return new StringDecoder('utf8').write(bytes.subarray(0, 1024 * 1024))
   }
-  return { evidenceId, stdout: persisted(streams.stdout), stderr: persisted(streams.stderr), outputTruncated, ...(command.key ? { key: command.key } : {}), ...(command.label ? { label: command.label } : {}), configuredTimeoutMs, appliedTimeoutMs, ...(deadline === undefined ? {} : { deadline }), outcome, ...(terminationReason ? { terminationReason: redact(terminationReason) } : {}), repositoryId: command.repositoryId, command: command.command, args: command.args, cwd: command.cwd, environmentPolicy: VERIFICATION_ENVIRONMENT_POLICY, environmentHash: hash, environmentKeys: keys, environmentOverrideKeys: overrideKeys, environmentOverridesHash: overridesHash, exitCode, durationMs: Date.now() - started, output: redact(output) }
+  return { evidenceId, stdout: persisted(streams.stdout), stderr: persisted(streams.stderr), outputTruncated, ...(command.key ? { key: command.key } : {}), ...(command.label ? { label: command.label } : {}), configuredTimeoutMs, appliedTimeoutMs, ...(deadline === undefined ? {} : { deadline }), outcome, ...(terminationReason ? { terminationReason: redact(terminationReason) } : {}), ...(limit ? { limit: { ...limit, suspendedMs: Math.max(limit.suspendedMs, suspendedMs) } } : {}), ...(suspendedMs > 0 ? { suspendedMs } : {}), repositoryId: command.repositoryId, command: command.command, args: command.args, cwd: command.cwd, environmentPolicy: VERIFICATION_ENVIRONMENT_POLICY, environmentHash: hash, environmentKeys: keys, environmentOverrideKeys: overrideKeys, environmentOverridesHash: overridesHash, exitCode, durationMs: Date.now() - started, output: redact(output) }
 }
 export interface VerificationSnapshot { eligible: boolean; reason: string; inputHash?: string; toolchainHash?: string }
 /** Host opt-in is a declaration of determinism, not inferred hermeticity. */

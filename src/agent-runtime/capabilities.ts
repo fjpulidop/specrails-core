@@ -6,6 +6,9 @@ import { runCliProcess, type CliProcessRunner } from './cli-process.js'
 import { AgentExecutionError, type AgentRequest, type CliProvider, type EffortMode, type ExecutorCapabilities, type RuntimeAgentConfig, type RuntimeConfig } from './executor-types.js'
 import type { ExecutorRegistry } from './executors.js'
 
+/** @deprecated `schemaOnResume` is part of `ExecutorCapabilities`. */
+export type StructuredResumeEvidence = ExecutorCapabilities
+
 export function unknownCapabilities(transport: string): ExecutorCapabilities {
   return { transport, continuation: 'unknown', effortSupport: 'unknown', supportedEfforts: null, observedModel: false, observedEffort: false }
 }
@@ -30,6 +33,8 @@ export async function cliCapabilities(provider: CliProvider, model: string | und
         && ['[SESSION_ID]', '[PROMPT]', '--json', '--config', '--model', '--skip-git-repo-check'].every(flag => resume.stdout.includes(flag))) {
         result.continuation = 'supported'
         result.resumeRequiresFullContext = true
+        // Capability `schemaOnResume`: this CLI constrains a resumed turn's final reply with the role's schema.
+        if (resume.stdout.includes('--output-schema')) result.schemaOnResume = true
       }
     }
     if (provider === 'claude') {

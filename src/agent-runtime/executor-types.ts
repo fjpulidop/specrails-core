@@ -90,6 +90,8 @@ export interface ExecutorCapabilities {
   supportedEfforts: string[] | null
   observedModel: boolean
   observedEffort: boolean
+  /** Capability `schemaOnResume`: the Codex CLI accepts `--output-schema` on `exec resume`, so a resumed turn's final reply is schema-constrained too. */
+  schemaOnResume?: boolean
 }
 export type ReviewAspectName = 'type_correctness' | 'pattern_adherence' | 'test_coverage' | 'security' | 'architectural_alignment'
 export interface RuntimeConfig {
@@ -119,6 +121,20 @@ export interface RuntimeConfig {
   }
   /** Compact-runtime guardrails switched OFF by the project (`{ id: false }`); unset = every guardrail on. */
   guardrails?: GuardrailSettings
+  /**
+   * Opt-in recovery behaviours of a role turn; every switch is off when unset, which is the
+   * behaviour of a Core that predates it. A host sends a switch only when `runtime api`
+   * advertises the capability of the same name.
+   */
+  resilience?: ResiliencePolicy
+}
+export interface ResiliencePolicy {
+  /** Capability `launchRetry`: a CLI invocation whose provider process died before any work is re-run (15 s, 45 s) before it fails as `launch_failed`. */
+  launchRetry?: boolean
+  /** Capability `structuredReemit`: a structured reply still invalid after its repair turn gets one fresh read-only re-emit turn before it is declared invalid. */
+  structuredReemit?: boolean
+  /** Capability `toolIdleWindow`: while a tool call is in flight a CLI role may stay silent for the longest configured verification command plus a margin (ceiling 60 min), instead of the plain idle limit. */
+  toolIdleWindow?: boolean
 }
 /** Null means unavailable, including when a CLI never reports billing. */
 export interface AgentUsage extends CacheTokenUsage { inputTokens: number | null; outputTokens: number | null; costUsd: number | null }
@@ -171,6 +187,8 @@ export interface AgentRequest {
   timeoutMs?: number
   /** Maximum silence from the provider; zero disables the idle timer. */
   idleTimeoutMs?: number
+  /** Silence allowed while a tool call is in flight (CLI transports; capability `toolIdleWindow`). Unset: the plain idle limit, as before. */
+  toolIdleTimeoutMs?: number
   maxTokens?: number
   maxCostUsd?: number
   /** Only send a partial follow-up when capabilities guarantee restored history before inference. */
@@ -218,9 +236,9 @@ export function validateAgentRequest(request: AgentRequest): void {
   }
   if (policy.instructions === 'none' && request.openspec) throw new AgentExecutionError('Free prompts cannot bind role instructions', 'invalid_request')
   if (request.model !== undefined && (typeof request.model !== 'string' || !request.model.trim() || request.model.length > 256 || /^-/.test(request.model) || /[\0\r\n]/.test(request.model))) throw new AgentExecutionError('Invalid model identifier', 'invalid_model')
-  for (const key of ['maxTurns', 'timeoutMs', 'idleTimeoutMs', 'maxTokens', 'maxCostUsd'] as const) {
+  for (const key of ['maxTurns', 'timeoutMs', 'idleTimeoutMs', 'toolIdleTimeoutMs', 'maxTokens', 'maxCostUsd'] as const) {
     const value = request[key]
-    if (value !== undefined && (!Number.isFinite(value) || (value < 0 || (value === 0 && key !== 'timeoutMs' && key !== 'idleTimeoutMs')) || (key !== 'maxCostUsd' && !Number.isSafeInteger(value)))) throw new AgentExecutionError(`Invalid ${key}`, 'invalid_limit')
+    if (value !== undefined && (!Number.isFinite(value) || (value < 0 || (value === 0 && key !== 'timeoutMs' && key !== 'idleTimeoutMs' && key !== 'toolIdleTimeoutMs')) || (key !== 'maxCostUsd' && !Number.isSafeInteger(value)))) throw new AgentExecutionError(`Invalid ${key}`, 'invalid_limit')
   }
   if (request.resumeSessionId !== undefined && (typeof request.resumeSessionId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(request.resumeSessionId))) throw new AgentExecutionError('Invalid session identifier', 'invalid_request')
   if (request.outputSchema !== undefined && (!request.outputSchema || typeof request.outputSchema !== 'object' || Array.isArray(request.outputSchema))) throw new AgentExecutionError('Invalid output schema', 'invalid_request')
