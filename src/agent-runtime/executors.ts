@@ -3,7 +3,7 @@ import { AgentExecutionError, normalizeAgentRequest } from './executor-types.js'
 import { validateRuntimeConfig } from './config.js'
 import { CliExecutor, type CliExecutorOptions } from './cli-executor.js'
 import { OpenAICompatibleExecutor, type OpenAICompatibleOptions } from './openai-executor.js'
-import { assertEffortSupported, unknownCapabilities } from './capabilities.js'
+import { settleRequestEffort, unknownCapabilities } from './capabilities.js'
 
 export { CliExecutor, buildCliInvocation, parseCliOutput } from './cli-executor.js'
 export { OpenAICompatibleExecutor } from './openai-executor.js'
@@ -26,7 +26,9 @@ export class ExecutorRegistry {
   validateLimits(id: string, limits: AgentLimits): void { this.get(id).validateLimits?.(limits) }
   async execute(id: string, request: AgentRequest): Promise<AgentResult> {
     request = normalizeAgentRequest(request)
-    if (request.effort !== undefined) assertEffortSupported(request, await this.capabilities(id, request.model))
+    // The one authoritative effort decision of this invocation (capabilities are memoised per process):
+    // a preference, or a level its run already admitted, never refuses here; see settleEffort.
+    request = (await settleRequestEffort(request, () => this.capabilities(id, request.model))).request
     const result = await this.get(id).execute(request)
     if (!result || typeof result.text !== 'string' || !result.text.trim() || !result.usage || ['inputTokens', 'outputTokens', 'costUsd'].some(key => {
       const value = result.usage[key as keyof typeof result.usage]

@@ -25,6 +25,17 @@ export interface OpenSpecRoleContext {
   access?: AgentAccess
   artifacts?: ArtifactAccess
   openspecSkill?: OpenSpecSkill
+  /**
+   * Set by the role invoker for one provider request, never persisted in a saved context: the host
+   * has executed `load_skill` for this turn and inlined the skill, planning and saved progress in the
+   * prompt. The binding then says so instead of asking for a load, and the role's first repeated
+   * `load_skill` returns the planning without the skill text.
+   */
+  hostLoaded?: boolean
+}
+/** The prompt heading under which the role invoker inlines a host-loaded apply or verify skill; the binding names it. */
+export function hostLoadedWorkflowHeading(skill: OpenSpecSkill): string {
+  return `Host-loaded official ${skill === 'openspec-verify-change' ? 'verify' : 'apply'} workflow`
 }
 /** Saved built-in contexts retain their original shape; new roles carry explicit policy. */
 export function openSpecPolicy(context: OpenSpecRoleContext): { access: AgentAccess; artifacts: ArtifactAccess } {
@@ -61,17 +72,27 @@ export const IMPLEMENTATION_PROGRESS_SCHEMA = z.object({
 }).strict()
 const MAX_PROGRESS_BYTES = 8 * 1024
 const PROGRESS_FILE = 'implementation-progress.json'
-interface ProgressRecord { schemaVersion: 1; root: string; change: string; updatedAt: string; progress: z.infer<typeof IMPLEMENTATION_PROGRESS_SCHEMA> }
+type ImplementationProgress = z.infer<typeof IMPLEMENTATION_PROGRESS_SCHEMA>
+interface ProgressRecord { schemaVersion: 1; root: string; change: string; updatedAt: string; progress: ImplementationProgress }
+/**
+ * What a reader of saved progress receives. The stored `blockers` are an earlier session's claims,
+ * so they are handed over as `previouslyReportedBlockers`: kept in full, because dropping them could
+ * hide a blocker that still holds, but never under the name of the field a session reports with.
+ */
+type ProgressHandoff = Omit<ImplementationProgress, 'blockers'> & { previouslyReportedBlockers?: string[] }
+interface ProgressHandoffRecord extends Omit<ProgressRecord, 'progress'> { progress: ProgressHandoff }
 const PROGRESS_NOTICE = 'Advisory developer handoff only. Reconcile with current files and OpenSpec tasks; recorded checks are historical claims, not host verification receipts or permission to skip required verification.'
-function readProgress(context: OpenSpecRoleContext): { notice: string; record: ProgressRecord | null } {
+const blockersNotice = (updatedAt: string): string => ` previouslyReportedBlockers were recorded at ${updatedAt} and are unverified now. Before you report or act on one, reproduce it in this turn: run its command or probe again. Report as a blocker only what still fails now, with this turn's evidence; when one no longer reproduces, continue the work and leave it out of your next write_progress.`
+function readProgress(context: OpenSpecRoleContext): { notice: string; record: ProgressHandoffRecord | null } {
   try {
     const file = artifactPath(context.stateDirectory, PROGRESS_FILE)
     if (!existsSync(file)) return { notice: PROGRESS_NOTICE, record: null }
     if (!lstatSync(file).isFile() || lstatSync(file).size > MAX_PROGRESS_BYTES) throw new Error('Invalid progress file')
     const record = JSON.parse(readFileSync(file, 'utf8')) as ProgressRecord
     if (record.schemaVersion !== 1 || !sameOpenSpecDirectory(record.root, context.root) || record.change !== context.change || typeof record.updatedAt !== 'string' || !Number.isFinite(Date.parse(record.updatedAt))) throw new Error('Progress scope mismatch')
-    const progress = IMPLEMENTATION_PROGRESS_SCHEMA.parse(record.progress)
-    return { notice: PROGRESS_NOTICE, record: { schemaVersion: 1, root: record.root, change: record.change, updatedAt: record.updatedAt, progress } }
+    const { blockers, ...kept } = IMPLEMENTATION_PROGRESS_SCHEMA.parse(record.progress)
+    const progress: ProgressHandoff = blockers.length ? { ...kept, previouslyReportedBlockers: blockers } : kept
+    return { notice: PROGRESS_NOTICE + (blockers.length ? blockersNotice(record.updatedAt) : ''), record: { schemaVersion: 1, root: record.root, change: record.change, updatedAt: record.updatedAt, progress } }
   } catch {
     return { notice: PROGRESS_NOTICE + ' Saved progress is unavailable or invalid; inspect the current diff and tasks before continuing.', record: null }
   }
@@ -208,7 +229,7 @@ export class OpenSpecTools {
     this.signal?.throwIfAborted()
     const { action } = input
     const log = path.join(this.context.stateDirectory, `openspec-${this.context.role}.jsonl`)
-    const history: { action: string; artifact?: string }[] = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+    const history: { action: string; artifact?: string; origin?: string; via?: string }[] = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
     if (action !== 'load_skill' && !history.some(item => item.action === 'load_skill')) throw new Error('Load the official role skill first')
     let result: unknown
     const prerequisites: { action: string; artifact?: string; via: string }[] = []
@@ -219,6 +240,12 @@ export class OpenSpecTools {
       // Execute them as part of the skill request and return their actual
       // outputs, so loading a skill cannot omit its required planning context.
       const fastForward = openSpecSkill(this.context) === 'openspec-ff-change'
+      // The host inlined this skill in the turn's prompt. The role's first repeated load gets the
+      // current planning and progress without the text again; a second one gets the text, so a role
+      // whose context no longer holds the skill can always recover it.
+      const hostLoad = history.map(item => item.action === 'load_skill' && item.origin === 'host').lastIndexOf(true)
+      const repeated = origin === 'agent' && this.context.hostLoaded === true && !fastForward && hostLoad >= 0
+        && !history.slice(hostLoad + 1).some(item => item.action === 'load_skill' && !item.via)
       let planning: { status: OpenSpecStatus; tasks?: unknown; apply?: unknown; instructions?: Record<string, unknown> } | undefined
       let next: string | undefined
       if (!fastForward) planning = { status: await this.status(), apply: await this.call(['instructions', 'apply', '--change', this.context.change, '--json']) }
@@ -242,7 +269,8 @@ export class OpenSpecTools {
       } else if (planning) prerequisites.push({ action: 'status', via: 'load_skill' }, { action: 'instructions', artifact: 'apply', via: 'load_skill' })
       const artifact = fastForward ? 'tasks' : 'apply'
       next ??= `The official status and instructions ${artifact} queries have executed for this request. Read the returned context and current artifacts, reconcile them with the requested change, and perform the remaining role skill steps. Existing artifacts are not proof that the current request is satisfied.`
-      result = { name: openSpecSkill(this.context), source: this.context.skillPath, version: OPENSPEC_VERSION, content,
+      result = { name: openSpecSkill(this.context), source: this.context.skillPath, version: OPENSPEC_VERSION,
+        ...(repeated ? { alreadyLoaded: true, note: `The host already loaded this skill for the current turn: its complete text is in your instructions under the heading "${hostLoadedWorkflowHeading(openSpecSkill(this.context))}" and is not repeated here. planning and savedProgress below are current. Continue with the skill's remaining steps. If that text is no longer in your context, call load_skill once more to receive it in full.` } : { content }),
         ...(planning ? { planning, next } : {}),
         ...(!fastForward ? { savedProgress: readProgress(this.context) } : {}),
       }
@@ -391,7 +419,7 @@ export const CONTEXT_FILE_TEXT_LIMIT = 96 * 1024
 const OPENSPEC_BRIDGE_ENTRY = fileURLToPath(new URL('./openspec-tool-server.js', import.meta.url))
 
 export const OPENSPEC_TOOL_ACTIONS = ['load_skill', 'new', 'status', 'instructions', 'validate', 'write_artifact', 'read_progress', 'write_progress'] as const
-export const OPENSPEC_TOOL_DEFINITION = { type: 'function', function: { name: 'openspec_workflow', description: 'Run the official OpenSpec role workflow. Load the skill first (developer/reviewer also receive real status, apply context and saved progress), then use its CLI instructions and write artifacts within the fixed change. Developer may save a bounded advisory handoff with write_progress; read_progress refreshes it. Progress never substitutes for verification.', parameters: { type: 'object', additionalProperties: false, required: ['action'], properties: { action: { type: 'string', enum: OPENSPEC_TOOL_ACTIONS }, artifact: { type: 'string' }, path: { type: 'string' }, content: { type: 'string' }, progress: {
+export const OPENSPEC_TOOL_DEFINITION = { type: 'function', function: { name: 'openspec_workflow', description: 'Run the official OpenSpec role workflow. Load the skill first unless your instructions say the host already loaded it for this turn (developer/reviewer also receive real status, apply context and saved progress), then use its CLI instructions and write artifacts within the fixed change. Developer may save a bounded advisory handoff with write_progress; read_progress refreshes it. Progress never substitutes for verification.', parameters: { type: 'object', additionalProperties: false, required: ['action'], properties: { action: { type: 'string', enum: OPENSPEC_TOOL_ACTIONS }, artifact: { type: 'string' }, path: { type: 'string' }, content: { type: 'string' }, progress: {
   type: 'object', additionalProperties: false, required: ['summary', 'completedTasks', 'nextTasks', 'checks', 'blockers'], properties: {
     summary: { type: 'string', minLength: 1, maxLength: 1600 },
     completedTasks: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 400 } },
@@ -410,6 +438,14 @@ function openSpecToolReference(transport: OpenSpecToolTransport): string {
 }
 export function openSpecPrompt(context: OpenSpecRoleContext, transport: OpenSpecToolTransport = 'function'): string {
   const tool = openSpecToolReference(transport)
+  if (context.hostLoaded) {
+    // The role invoker executed load_skill and inlined its result: asking for a load here would
+    // contradict that section and cost a round trip that returns text the role already has.
+    const loaded = `The host already loaded the pinned official skill for this turn: its complete text (content), the real outputs of status and instructions apply (planning) and savedProgress are under the heading "## ${hostLoadedWorkflowHeading(openSpecSkill(context))}" in the host's instructions for this turn (in this message, or earlier in this conversation when this message is a follow-up). Do not call action=load_skill: the load is already recorded for this turn and a repeated one returns no new text. Follow that complete official skill.`
+    if (!isBuiltinRole(context.role)) return `\n## Official OpenSpec workflow binding\nExecute ${openSpecSkill(context)} for change ${context.change}. ${loaded} The scoped tool is ${tool} Use it for validation and permitted artifact writes, and repeat status or instructions only after an artifact changed in this turn. Workspace access: ${openSpecPolicy(context).access}; artifacts: ${openSpecPolicy(context).artifacts}. The instructions an artifact write requires are already recorded for this turn. Never archive or coordinate another role.\n`
+
+    return `\n## Official OpenSpec workflow binding\nExecute ${openSpecSkill(context)} for change ${context.change}. This headless transport delivers the official, version-pinned skill through ${tool} This is explicit skill-document adaptation, not a native slash command.\n${loaded} Bind its openspec CLI commands to this tool: status -> status; instructions <artifact> -> instructions with artifact; validate -> validate. Write a permitted artifact yourself using write_artifact with its change-relative path and complete content. Do not reproduce templates from memory or return the artifacts in final JSON. The tool fixes the change identity and runs OpenSpec ${OPENSPEC_VERSION}.\nRead source/dependencies with your normal read tools. For this frozen scope, change selection is already answered, and so are the skill's store selection and project check: no store is selected (never pass --store or run store commands), and the host has admitted this repository as the OpenSpec project; do not run openspec list to check for one. Bind AskUserQuestion to a reported blocking issue; LangGraph asks the requester. Bind TodoWrite to concise progress narration and, for developer, persist the current handoff through action=write_progress with progress {summary, completedTasks, nextTasks, checks: [{command, outcome}], blockers}. Save after each completed task or changed blocker, at most 8 KB. This host journal is separate from frozen OpenSpec artifacts; never write runtime files directly. Refresh savedProgress with read_progress. Reconcile this advisory history with current files; old test outcomes never replace required host verification, and a blocker an earlier session recorded counts only after you reproduce it in this turn. Do not invoke another role or archive. Return the Specrails JSON report after the official workflow. Read planning.apply.contextFiles and perform the rest of the official skill. Repeat status or instructions apply only after an artifact changed in this turn. Verify is a skill, not an instructions artifact.\n`
+  }
   if (!isBuiltinRole(context.role)) return `\n## Official OpenSpec workflow binding\nExecute ${openSpecSkill(context)} for change ${context.change}. Load action=load_skill using ${tool} Follow the pinned official skill. Use scoped tools for status, instructions, validation and permitted artifact writes. Workspace access: ${openSpecPolicy(context).access}; artifacts: ${openSpecPolicy(context).artifacts}. Read required artifact instructions before writing. Never archive or coordinate another role.\n`
 
   return `\n## Official OpenSpec workflow binding\nExecute ${openSpecSkill(context)} for change ${context.change}. This headless transport loads the official, version-pinned skill through ${tool} This is explicit skill-document adaptation, not a native slash command.\nFirst call action=load_skill and follow the returned complete official skill. Bind its openspec CLI commands to this tool: new change -> action=new; status -> status; instructions <artifact> -> instructions with artifact; validate -> validate. Author each artifact yourself using write_artifact with its change-relative path and content; read the official instructions first. Do not reproduce templates from memory or return the artifacts in final JSON. The tool fixes the change identity and runs OpenSpec ${OPENSPEC_VERSION}.\nRead source/dependencies with your normal read tools. For this frozen scope, change selection is already answered, and so are the skill's store selection and project check: no store is selected (never pass --store or run store commands), and the host has admitted this repository as the OpenSpec project, so action=new may create its repo-local openspec/ root; do not run openspec list to check for one. Bind AskUserQuestion to a low-confidence final result with question (architect), or a reported blocking issue (other roles); LangGraph asks the requester. Bind TodoWrite to concise progress narration and, for developer, persist the current handoff through action=write_progress with progress {summary, completedTasks, nextTasks, checks: [{command, outcome}], blockers}. Save after each completed task or changed blocker, at most 8 KB. This host journal is separate from frozen OpenSpec artifacts; never write runtime files directly. Developer/reviewer receive savedProgress from load_skill and can refresh with read_progress. Reconcile this advisory history with current files; old test outcomes never replace required host verification. Do not invoke another role, apply/archive from architect, or archive from developer/reviewer. Return the Specrails JSON report after the official workflow. For the architect, load_skill already creates the change and executes status and the instructions of every artifact still to write, and returns their real outputs in planning.instructions. For developer and reviewer, load_skill already executes status and instructions apply and returns their real outputs in planning; read planning.apply.contextFiles and perform the rest of the official skill. You may refresh instructions apply when needed. Verify is a skill, not an instructions artifact.\n`

@@ -2,7 +2,7 @@ import { validatePipelineContext, validateVerificationRequest, type PipelineCont
 import { normalizeRuntimeConfig, resolveRoleDescriptor, roleIds } from '../config.js'
 import { assertEffortSupported } from '../capabilities.js'
 import { createExecutorRegistry, type ExecutorRegistry } from '../executors.js'
-import { ENGINE_ROLES, type RuntimeConfig } from '../executor-types.js'
+import { ENGINE_ROLES, type RuntimeAgentConfig, type RuntimeConfig } from '../executor-types.js'
 import { EngineError } from './contracts.js'
 import { intersectBudgets } from './budget.js'
 import type { RoleCatalog, WorkflowDefinition } from './definition-types.js'
@@ -14,7 +14,17 @@ export interface DefinitionRunRequest {
   config: RuntimeConfig
   change?: string
 }
-export interface DefinitionRunInput { context: unknown; config: unknown; definition: unknown; change?: string; registry?: ExecutorRegistry }
+export interface DefinitionRunInput { context: unknown; config: unknown; definition: unknown; change?: string; registry?: ExecutorRegistry
+  /**
+   * Set when the run was already admitted (a resume): its `required` efforts were confirmed
+   * then and are not judged again, because a probe that fails now would fail a run that has
+   * already spent; each invocation settles its own effort instead (`settleEffort`). Roles a
+   * new route override moves (`exceptRoles`) are a fresh choice and are still confirmed here.
+   */
+  admittedEfforts?: { exceptRoles?: readonly string[] }
+}
+/** What admission reads of an engine: where it runs and the effort it would be sent. */
+type AdmittedEngine = { provider: string; model?: string; effort?: string; effortMode?: string }
 
 /** Configured roles plus Core's engine roles (deriver), which definitions may declare without configuring them. */
 export function configuredRoles(config: RuntimeConfig): RoleCatalog {
@@ -36,19 +46,33 @@ export async function preflightDefinition(input: DefinitionRunInput) {
   if (config.verification.length) validateVerificationRequest(context, { kind: 'scoped', commands: config.verification })
   const budget = intersectBudgets(definition.budget, config.limits)
   const registry = input.registry ?? createExecutorRegistry(config)
-  const engines = definition.roles.flatMap(id => {
-    const role = resolveRoleDescriptor(config, id)
-    return [role, ...(role.escalation ? [{ ...role, ...role.escalation }] : [])]
-  })
+  // Effort is refused only here, at admission, and only when it is `required` (the default):
+  // a `preference` is settled per invocation and never refuses anything.
+  const confirmEffort = async (engine: AdmittedEngine, role?: string): Promise<void> => {
+    if (!engine.effort || engine.effortMode === 'preference') return
+    if (input.admittedEfforts && !(role !== undefined && input.admittedEfforts.exceptRoles?.includes(role))) return
+    assertEffortSupported(engine, await registry.capabilities(engine.provider, engine.model))
+  }
+  // The base tier and, when configured, the escalation tier exactly as `selectRoleRoute` sends it:
+  // the escalation model with `escalation.effort` only. The base effort is never sent with the
+  // escalation model, so it is not confirmed against it.
+  const tiers = (id: string, selected: RuntimeAgentConfig): Array<{ id: string; engine: AdmittedEngine }> => [
+    { id, engine: selected },
+    ...(selected.escalation ? [{ id, engine: { provider: selected.provider, model: selected.escalation.model,
+      ...(selected.escalation.effort === undefined ? {} : { effort: selected.escalation.effort, ...(selected.effortMode === undefined ? {} : { effortMode: selected.effortMode }) }) } }] : []),
+  ]
+  const engines = definition.roles.flatMap(id => tiers(id, resolveRoleDescriptor(config, id)))
+  // Correction rounds run on the fixer engine when one is configured: confirm it with the developer it stands in for.
+  if (config.fixer && definition.roles.includes('developer')) engines.push(...tiers('fixer', config.fixer))
   for (const body of [definition, ...Object.values(definition.components ?? {})]) for (const node of Object.values(body.nodes)) {
     if (node.kind !== 'prompt') continue
-    const engine = node.params.engine as { provider: string; model?: string; effort?: string }
+    const engine = node.params.engine as AdmittedEngine
     registry.validateLimits(engine.provider, budget)
-    if (engine.effort) assertEffortSupported(engine, await registry.capabilities(engine.provider, engine.model))
+    await confirmEffort(engine)
   }
-  for (const engine of engines) {
+  for (const { id, engine } of engines) {
     registry.validateLimits(engine.provider, budget)
-    if (engine.effort) assertEffortSupported(engine, await registry.capabilities(engine.provider, engine.model))
+    await confirmEffort(engine, id)
   }
   const request: DefinitionRunRequest = { context, config, ...(input.change ? { change: input.change } : {}) }
   return { request, definition, registry, budget, roles }

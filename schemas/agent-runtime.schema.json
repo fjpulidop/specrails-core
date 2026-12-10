@@ -60,6 +60,9 @@
           "effort": {
             "$ref": "#/definitions/effort"
           },
+          "effortMode": {
+            "$ref": "#/definitions/effortMode"
+          },
           "thinking": {
             "type": "string",
             "enum": [
@@ -159,6 +162,7 @@
       "timeoutMs": { "$ref": "#/definitions/positiveInteger" }
     } },
     "effort": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+    "effortMode": { "enum": ["preference", "required"], "description": "Capability effortPreference. How an effort the transport cannot confirm is treated: required (default) refuses the run at admission; preference runs the role at the provider default and records it. Applies to effort and escalation.effort; needs one of them." },
     "inputList": { "type": "array", "maxItems": 256, "items": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S" } },
     "checkPolicy": { "type": "object", "additionalProperties": false, "properties": {
       "reuse": { "enum": ["never", "snapshot-local"] }, "inputs": { "$ref": "#/definitions/inputList" },
@@ -170,6 +174,7 @@
     "score": { "type": "number", "minimum": 0, "maximum": 100 },
     "agent": { "type": "object", "additionalProperties": false, "required": ["provider"], "dependencies": { "escalation": ["model"] }, "properties": {
       "effort": { "$ref": "#/definitions/effort" },
+      "effortMode": { "$ref": "#/definitions/effortMode" },
       "thinking": { "type": "string", "enum": ["on", "off"], "description": "OpenAI-compatible engines only: private thinking (chat_template_kwargs.enable_thinking). Default off." },
       "escalation": { "type": "object", "additionalProperties": false, "required": ["model"], "properties": {
         "model": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^-\\r\\n\\u0000][^\\r\\n\\u0000]*$" }, "effort": { "$ref": "#/definitions/effort" }

@@ -1,5 +1,5 @@
 import { codexOutputSchema, restoreOptionalFields } from './codex-schema.js'
-import { assertEffortSupported, cliCapabilities } from './capabilities.js'
+import { memoizedCliCapabilities, settleRequestEffort } from './capabilities.js'
 import { providerDiagnostic } from './provider-diagnostic.js'
 import { isProviderUnavailableError } from './failure-classification.js'
 import { claudeRateLimit, describeRateLimit, isRejected } from './provider-rate-limits.js'
@@ -258,7 +258,7 @@ export function cliToolEvents(provider: CliProvider, event: Record<string, unkno
 }
 export class CliExecutor implements AgentExecutor {
   constructor(private readonly provider: CliProvider, private readonly options: CliExecutorOptions = {}) {}
-  capabilities(model?: string) { return cliCapabilities(this.provider, model, this.options) }
+  capabilities(model?: string) { return memoizedCliCapabilities(this.provider, model, this.options) }
   private readonly capabilityChecks = new Map<string, Promise<void>>()
   async validateOpenSpec(context: import('./openspec.js').OpenSpecRoleContext): Promise<void> {
     const key = openSpecPolicy(context).access
@@ -280,7 +280,7 @@ export class CliExecutor implements AgentExecutor {
   }
   async execute(request: AgentRequest): Promise<AgentResult> {
     request = normalizeAgentRequest(request)
-    if (request.effort !== undefined) assertEffortSupported(request, await this.capabilities(request.model))
+    request = (await settleRequestEffort(request, () => this.capabilities(request.model))).request
     this.validateLimits(request)
     const scope = canonicalWorkspace(request.cwd, request.allowedRoots)
     if (this.provider === 'kimi' && request.nativeCommand) request = await renderKimiRequest(request, this.options)

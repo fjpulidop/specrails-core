@@ -15,6 +15,16 @@ export interface ProviderInvocation {
   contextBytes?: number
   handoffBytes?: number
   requestedEffort?: string | null
+  /**
+   * Set when the invocation requested an effort (capability `effortPreference`): the level the
+   * provider was really asked for (null = the provider default), how the request was treated and,
+   * when it was not confirmed, why. `role` names the role that made the call.
+   */
+  appliedEffort?: string | null
+  effortMode?: import('./executor-types.js').EffortMode
+  effortOutcome?: import('./capabilities.js').EffortSettlement['outcome']
+  effortReason?: 'unsupported' | 'unknown' | 'not-listed'
+  role?: string
   provider: string
   /** Requested model; absent means the provider selected its default. */
   model?: string

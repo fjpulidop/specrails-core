@@ -5,11 +5,12 @@ import { repositoryContextSnapshot, renderRepositoryContext } from '../repositor
 import { readRoleState, writeRoleState, type RoleStatePort } from '../role-state.js'
 import { fingerprint } from '../durable-store.js'
 import { selectRoleRoute, type InvocationKind } from '../role-routing.js'
-import { openSpecSkill, OPENSPEC_VERSION, OpenSpecTools, OpenSpecParticipationError, openSpecRepairPrompt } from '../openspec.js'
+import { hostLoadedWorkflowHeading, openSpecSkill, OPENSPEC_VERSION, OpenSpecTools, OpenSpecParticipationError, openSpecRepairPrompt } from '../openspec.js'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { frozenAcceptanceCriteria, pipelineStateDirectory, type PipelineContext } from '../../pipeline/pipeline-state.js'
 import type { ExecutorRegistry } from '../executors.js'
+import { effortInvocationFacts, effortSettlementNote, type EffortSettlement } from '../capabilities.js'
 import { AgentExecutionError, unknownUsage, type AgentEvent, type AgentEventRole, type AgentResult, type AgentRole, type RuntimeConfig, type RuntimeAgentConfig } from '../executor-types.js'
 import { ROLE_INSTRUCTIONS_VERSION, repairInstructions } from '../prompts.js'
 import { asksBeforePlanning } from './clarifications.js'
@@ -91,7 +92,7 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
   /** The provider/model each returned result ran on, for a diagnosis that names it. */
   const routed = new WeakMap<AgentResult, RuntimeAgentConfig>()
   const note = (role: AgentEventRole, text: string): void => { try { deps.onAgentEvent?.(role, { kind: 'text', text }) } catch { /* Observer cannot replay agent effects. */ } }
-  const execute = async (role: AgentRole, step: WorkflowStepContext, prompt: string, structured: boolean, extra: Omit<InvokeOptions, 'prompt'>): Promise<AgentResult> => {
+  const execute = async (role: AgentRole, step: WorkflowStepContext, prompt: string, structured: boolean, extra: Omit<InvokeOptions, 'prompt'> & { hostLoaded?: boolean }): Promise<AgentResult> => {
     const directory = deps.openspec?.[role]?.stateDirectory ?? path.join(pipelineStateDirectory(context), 'agent-workflow')
     const saved = deps.roleState?.read() ?? readRoleState(directory)
     const persist = (): void => deps.roleState ? deps.roleState.write(saved) : writeRoleState(directory, saved)
@@ -119,6 +120,8 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
     const measurement = { provider: selected.provider, ...(selected.model ? { model: selected.model } : {}),
       contextMode: incremental ? 'incremental' as const : 'full' as const, promptBytes: Buffer.byteLength(fullPrompt), contextBytes: Buffer.byteLength(packet), handoffBytes: Buffer.byteLength(rolePrompt), requestedEffort: selected.effort ?? null,
       kind, tier: route.tier, routeReason: route.reason }
+    // What the provider is really asked for (the registry's one decision per invocation), recorded with the call.
+    let effort: EffortSettlement | undefined
     const invocationIdentity = await step.reportInvocationStarted?.(measurement)
     const started = performance.now()
     let toolCalls = 0, succeeded = false, usageReported = false, usage = unknownUsage()
@@ -128,8 +131,14 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
     try {
       if (deps.openspec?.[role]) note(role, `OpenSpec ${OPENSPEC_VERSION}: ${openSpecSkill(deps.openspec![role]!)} (official skill document through scoped tools).`)
       const result = await registry.execute(selected.provider, {
-        role, access: descriptor.access, artifacts, instructions: 'role', prompt: fullPrompt, openspec: openspec ? { ...openspec, ...(role === 'architect' ? {} : { evidenceScope: { backlogRoot: context.backlogRoot, runId: context.runId } }) } : undefined, cwd: context.artifactRoot, allowedRoots: context.repositories.map(repo => repo.path),
+        role, access: descriptor.access, artifacts, instructions: 'role', prompt: fullPrompt, openspec: openspec ? { ...openspec, ...(extra.hostLoaded ? { hostLoaded: true } : {}), ...(role === 'architect' ? {} : { evidenceScope: { backlogRoot: context.backlogRoot, runId: context.runId } }) } : undefined, cwd: context.artifactRoot, allowedRoots: context.repositories.map(repo => repo.path),
         model: selected.model, effort: selected.effort, ...(selected.thinking ? { thinking: selected.thinking } : {}), maxTurns: selected.maxTurns, signal: step.signal,
+        // A role turn runs after its run's admission: a preference never fails it, and neither does a level the admission confirmed.
+        ...(selected.effort === undefined ? {} : { ...(selected.effortMode ? { effortMode: selected.effortMode } : {}), effortAdmitted: true, onEffortSettled: (settlement: EffortSettlement) => {
+          effort = settlement
+          const text = effortSettlementNote(settlement)
+          if (text) note(extra.stance === 'fixer' ? 'fixer' : role, text)
+        } }),
         timeoutMs: extra.timeoutMs ?? config.limits?.timeoutMs,
         idleTimeoutMs: extra.idleTimeoutMs ?? config.limits?.idleTimeoutMs,
         maxTokens: budget.maxTokens, maxCostUsd: budget.maxCostUsd,
@@ -153,7 +162,7 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
       }
       throw error
     } finally {
-      await step.reportInvocation?.({ ...measurement, ...invocationIdentity, status: succeeded ? 'succeeded' : 'failed', durationMs: Math.max(0, performance.now() - started), toolCalls, usage })
+      await step.reportInvocation?.({ ...measurement, ...(effort ? { role, ...effortInvocationFacts(effort) } : {}), ...invocationIdentity, status: succeeded ? 'succeeded' : 'failed', durationMs: Math.max(0, performance.now() - started), toolCalls, usage })
     }
   }
 
@@ -181,6 +190,9 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
       if (structured && !output && !options.lenient) throw new Error('Invalid structured role response: ' + (parseError instanceof Error ? parseError.message : 'missing object'))
       return { ok: true, value: accept(output, result.text, result), text: result.text, result }
     }
+    // Every provider request of this turn (first, session fallback, repair) carries the flag, so the
+    // binding and the scoped tool agree with the section below that the skill is already loaded.
+    let hostLoaded = false
     try {
       const skill = workflow ? openSpecSkill(workflow.context) : undefined
       if (workflow && (skill === 'openspec-apply-change' || skill === 'openspec-verify-change')) {
@@ -189,11 +201,12 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
         // artifact, task, verification and review gates still run normally.
         const loaded = await workflow.execute({ action: 'load_skill' }, 'host') as Record<string, unknown>
         const procedure = skill === 'openspec-verify-change' ? 'verify' : 'apply'
+        hostLoaded = true
         // The skill's next step reads every contextFile: hand over their current text, so the role does
         // not spend model round trips opening artifacts it must read anyway (code is still read normally).
         const planning = loaded.planning as { apply?: unknown } | undefined
         const artifacts = workflow.contextFileTexts(planning?.apply)
-        const context = `\n## Host-loaded official ${procedure} workflow\nCore executed load_skill, status and instructions apply for this turn. Follow the exact skill and planning context below and carry out the remaining procedure. ${Object.keys(artifacts).length ? 'artifactTexts holds the current text of its contextFiles (change-relative path → text, read when this turn started): read them there instead of opening those files again; read code, tests and evidence as usual.' : 'Read its contextFiles.'} You may refresh these queries through the scoped tool. A pre-existing unrelated test failure remains a verification failure; report its evidence instead of claiming success.\n` + JSON.stringify(Object.keys(artifacts).length ? { ...loaded, artifactTexts: artifacts } : loaded)
+        const context = `\n## ${hostLoadedWorkflowHeading(skill)}\nCore executed load_skill, status and instructions apply for this turn: do not call load_skill again. Follow the exact skill and planning context below and carry out the remaining procedure. ${Object.keys(artifacts).length ? 'artifactTexts holds the current text of its contextFiles (change-relative path → text, read when this turn started): read them there instead of opening those files again; read code, tests and evidence as usual.' : 'Read its contextFiles.'} You may refresh status and instructions apply through the scoped tool after an artifact changed. A blocker listed under savedProgress as previouslyReportedBlockers is an earlier session's claim: reproduce it in this turn before you report it. A pre-existing unrelated test failure remains a verification failure; report its evidence instead of claiming success.\n` + JSON.stringify(Object.keys(artifacts).length ? { ...loaded, artifactTexts: artifacts } : loaded)
         options = { ...options, prompt: options.prompt + context, ...(options.fallbackPrompt ? { fallbackPrompt: options.fallbackPrompt + context } : {}) }
         note(role, `Core loaded the pinned OpenSpec ${procedure} skill and current planning context for this turn.`)
       }
@@ -201,14 +214,14 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
       if (options.resumeSessionId && options.fallbackPrompt) {
         // A correction pass continues the role's own session: the work it did and
         // the reasons behind it are already in context.
-        try { result = await execute(role, step, options.prompt, structured, { ...timers, kind: options.kind, resumeSessionId: options.resumeSessionId, outputSchema: options.outputSchema, fallbackPrompt: options.fallbackPrompt, agentOverride: options.agentOverride, stance: options.stance, artifacts: options.artifacts }) }
+        try { result = await execute(role, step, options.prompt, structured, { ...timers, kind: options.kind, resumeSessionId: options.resumeSessionId, outputSchema: options.outputSchema, fallbackPrompt: options.fallbackPrompt, agentOverride: options.agentOverride, stance: options.stance, artifacts: options.artifacts, hostLoaded }) }
         catch (error) {
           if (!(error instanceof AgentExecutionError) || !SESSION_FALLBACK_CODES.has(error.code)) throw error
           note(role, `Previous ${role} session is unavailable; starting a fresh ${role} turn with the same instructions.`)
-          result = await execute(role, step, options.fallbackPrompt, structured, { ...timers, kind: 'session-fallback', outputSchema: options.outputSchema, agentOverride: options.agentOverride, stance: options.stance, artifacts: options.artifacts })
+          result = await execute(role, step, options.fallbackPrompt, structured, { ...timers, kind: 'session-fallback', outputSchema: options.outputSchema, agentOverride: options.agentOverride, stance: options.stance, artifacts: options.artifacts, hostLoaded })
         }
       } else {
-        result = await execute(role, step, options.prompt, structured, { ...timers, kind: options.kind, resumeSessionId: options.resumeSessionId, outputSchema: options.outputSchema, fallbackPrompt: options.fallbackPrompt, agentOverride: options.agentOverride, stance: options.stance, artifacts: options.artifacts })
+        result = await execute(role, step, options.prompt, structured, { ...timers, kind: options.kind, resumeSessionId: options.resumeSessionId, outputSchema: options.outputSchema, fallbackPrompt: options.fallbackPrompt, agentOverride: options.agentOverride, stance: options.stance, artifacts: options.artifacts, hostLoaded })
       }
       // At most one corrective turn per problem class: a skipped workflow step and a
       // malformed reply each get one, so a format repair never spends the
@@ -239,7 +252,7 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
           structured, { ...timers, kind: 'repair', resumeSessionId: current.sessionId, outputSchema: options.outputSchema,
             fallbackPrompt: (options.fallbackPrompt ?? options.prompt) + '\nPrevious response (bounded):\n' + current.text.slice(-32_000) + '\n' + repair,
             // The repair turn keeps the turn's artifact access: it may need to finish the same writes.
-            artifacts: options.artifacts,
+            artifacts: options.artifacts, hostLoaded,
           })
       }
 

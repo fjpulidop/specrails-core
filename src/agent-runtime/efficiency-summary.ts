@@ -33,7 +33,9 @@ export function efficiencySummary(state: WorkflowState, context: PipelineContext
     archive: completion?.archive ?? 'pending', delivery: completion?.delivery ?? 'pending',
     roles: (config ? roleIds(config) : [...BUILTIN_ROLES]).map(role => {
       const selected = (config ? resolveRoleDescriptor(config, role) : undefined), latest = invocations.filter(call => call.role === role).at(-1)
-      return { role, provider: latest?.provider ?? selected?.provider ?? null, model: latest?.model ?? selected?.model ?? null, effort: latest ? latest.requestedEffort ?? null : selected?.effort ?? null, observedModel: null, observedEffort: null, origin: 'frozen-runtime-config', tier: latest?.tier ?? 'base' }
+      // Known once the call settled (a pending call has not asked its provider yet): the level really sent, null = the provider default.
+      const settled = latest as { appliedEffort?: string | null; effortOutcome?: string } | undefined
+      return { role, provider: latest?.provider ?? selected?.provider ?? null, model: latest?.model ?? selected?.model ?? null, effort: latest ? latest.requestedEffort ?? null : selected?.effort ?? null, ...(settled?.appliedEffort === undefined ? {} : { appliedEffort: settled.appliedEffort, effortOutcome: settled.effortOutcome ?? null }), observedModel: null, observedEffort: null, origin: 'frozen-runtime-config', tier: latest?.tier ?? 'base' }
     }),
     invocations: { byKind, total: invocations.length, complete: measured, promptBytes: bytes('promptBytes'), contextBytes: bytes('contextBytes'), handoffBytes: bytes('handoffBytes'), fullContexts: invocations.filter(call => call.contextMode === 'full').length, incrementalContexts: invocations.filter(call => call.contextMode === 'incremental').length },
     baseline: baselineSpend(invocations.filter(call => call.kind === 'baseline')),

@@ -210,6 +210,29 @@ describe('runRulesInventory', () => {
     expect(offline.inventory.rules.filter(rule => rule.status !== 'unclassified')).toHaveLength(4)
   })
 
+  it('classifies with the architect effort in its mode: a preference never fails the classification, an unconfirmed required level does', async () => {
+    const config = (architect: Record<string, unknown>) => JSON.stringify({ ...JSON.parse(CONFIG), agents: { architect: { provider: 'claude', model: 'opus', ...architect }, developer: { provider: 'claude' }, reviewer: { provider: 'claude' } } })
+    const classify = async (architect: Record<string, unknown>, executor: Partial<AgentExecutor> = {}) => {
+      const calls: AgentRequest[] = []
+      const root = tree({ 'AGENTS.md': AGENTS, '.specrails/agent-runtime.json': config(architect) })
+      const result = await runRulesInventory({ root, executors: { claude: { ...fakeExecutor(request => ({ rules: idsIn(request).map(id => ({ id, status: 'humanOnly' })) }), calls), ...executor } } })
+      return { calls, classification: result.inventory.classification, rules: result.inventory.rules }
+    }
+    // The fake transport reports nothing about effort: a preference runs at the provider default.
+    const preferred = await classify({ effort: 'high', effortMode: 'preference' })
+    expect(preferred.classification.status).toBe('classified')
+    expect(preferred.calls).toHaveLength(1)
+    expect(preferred.calls[0]!.effort).toBeUndefined()
+    expect(preferred.rules.every(rule => rule.status === 'humanOnly')).toBe(true)
+    // A confirmed preference is sent.
+    const confirmed = await classify({ effort: 'high', effortMode: 'preference' }, { capabilities: () => ({ transport: 'claude-cli', continuation: 'unsupported', observedModel: false, observedEffort: false, effortSupport: 'supported', supportedEfforts: ['high'] }) })
+    expect(confirmed.calls[0]!.effort).toBe('high')
+    // An explicit level nobody admitted keeps the strict contract: nothing is spent and the reason is recorded.
+    const required = await classify({ effort: 'high' })
+    expect(required.calls).toHaveLength(0)
+    expect(required.classification).toMatchObject({ status: 'failed', reason: expect.stringContaining("effort 'high' is not confirmed") })
+  })
+
   it('keeps rules unclassified without configuration, with an invalid one, on a failed call or a non-JSON reply', async () => {
     const root = tree({ 'AGENTS.md': AGENTS })
     expect((await runRulesInventory({ root })).inventory.classification).toMatchObject({ status: 'unavailable', reason: expect.stringContaining('.specrails/agent-runtime.json') })

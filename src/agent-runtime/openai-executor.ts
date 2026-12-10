@@ -1,5 +1,5 @@
 import { readVerificationEvidence } from '../pipeline/pipeline-state.js'
-import { assertEffortSupported, unknownCapabilities } from './capabilities.js'
+import { settleRequestEffort, unknownCapabilities } from './capabilities.js'
 import { OpenSpecTools, OPENSPEC_TOOL_DEFINITION, openSpecPrompt } from './openspec.js'
 import { AgentExecutionError, unknownUsage, normalizeAgentRequest, isBuiltinRole, type AgentExecutor, type AgentLimits, type AgentRequest, type AgentEvent, type AgentResult, type RuntimeProviderConfig } from './executor-types.js'
 import { WorkspaceTools } from './workspace-tools.js'
@@ -36,7 +36,7 @@ export class OpenAICompatibleExecutor implements AgentExecutor {
   async execute(request: AgentRequest): Promise<AgentResult> {
     request = normalizeAgentRequest(request)
     if (request.nativeCommand) throw new AgentExecutionError('OpenAI-compatible providers do not support native commands', 'native_command_unsupported')
-    assertEffortSupported(request, this.capabilities())
+    request = (await settleRequestEffort(request, () => this.capabilities())).request
     this.validateLimits(request)
     if (!request.model?.trim()) throw new AgentExecutionError('OpenAI-compatible execution requires a model', 'invalid_model')
     const controller = new AbortController()

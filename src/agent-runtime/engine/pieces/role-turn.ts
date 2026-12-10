@@ -332,6 +332,9 @@ function environmentNote(installs: readonly InstallOutcome[], when: 'prepared' |
     + 'Do not install these yourself; if something is still missing, return the structured blocker.'
 }
 
+/** An `env` a proposal may carry. It decides whether the proposal repeats a plan entry, so the plan shown to roles keeps it like the verify piece does. */
+const stringRecord = (value: unknown): value is Record<string, string> => !!value && typeof value === 'object' && !Array.isArray(value) && Object.values(value).every(entry => typeof entry === 'string')
+
 /** The complete plan the host will run for the repositories in scope: configured checks plus, when `verificationProposalsFrom`
  * names a committed output, the proposals the verify piece admits (see admitVerificationProposals). */
 function hostVerificationPlan(deps: PieceDependencies, context: PieceExecutionContext, params: JsonObject): VerificationCommand[] {
@@ -344,7 +347,7 @@ function hostVerificationPlan(deps: PieceDependencies, context: PieceExecutionCo
       const raw = proposal as Partial<VerificationCommand>
       return typeof raw.repositoryId === 'string' && inScope.has(raw.repositoryId) && typeof raw.command === 'string' && Array.isArray(raw.args) && raw.args.every(arg => typeof arg === 'string')
     })
-    commands.push(...admitVerificationProposals(deps.context, commands, proposals, raw => withScopeDefault(deps.context, { repositoryId: raw.repositoryId, command: raw.command, args: raw.args, ...(typeof raw.cwd === 'string' ? { cwd: raw.cwd } : {}) })))
+    commands.push(...admitVerificationProposals(deps.context, commands, proposals, raw => withScopeDefault(deps.context, { repositoryId: raw.repositoryId, command: raw.command, args: raw.args, ...(typeof raw.cwd === 'string' ? { cwd: raw.cwd } : {}), ...(stringRecord(raw.env) ? { env: raw.env } : {}) })))
   }
   return commands
 }

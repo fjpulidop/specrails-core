@@ -10,7 +10,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { artifactPath, OpenSpecTools, prepareOpenSpec, roleOpenSpecContext, sameOpenSpecDirectory } from './openspec.js'
+import { artifactPath, openSpecPrompt, OpenSpecTools, prepareOpenSpec, roleOpenSpecContext, sameOpenSpecDirectory } from './openspec.js'
 
 let root: string
 let architect: OpenSpecTools
@@ -101,6 +101,102 @@ describe('official OpenSpec CLI and confined role tools', () => {
       expect(ledger).toContain('"artifact":"apply","via":"load_skill"')
     } finally { await client.close() }
   }, 60000)
+  it('hands saved blockers over as previously reported claims that must be reproduced, never dropping one', async () => {
+    await author()
+    const clean = { summary: 'Rendered alerts', completedTasks: ['1.1 Display alerts'], nextTasks: [], checks: [{ command: 'npm test', outcome: 'exit 0' }], blockers: [] }
+    await developer.execute({ action: 'load_skill' })
+    await developer.execute({ action: 'write_progress', progress: clean })
+    const first = await developer.execute({ action: 'read_progress' }) as { notice: string; record: { progress: Record<string, unknown> } }
+    // Nothing to re-verify: the handoff carries no blocker field at all and the plain notice.
+    expect(first.record.progress).toEqual({ summary: clean.summary, completedTasks: clean.completedTasks, nextTasks: [], checks: clean.checks })
+    expect(first.notice).not.toContain('previouslyReportedBlockers')
+    const blockers = ['Docker daemon is not reachable: docker compose up exits 1', 'Registry token missing for npm install']
+    const written = await developer.execute({ action: 'write_progress', progress: { ...clean, nextTasks: ['1.2 Cover booking'], blockers } }) as { record: { updatedAt: string; progress: { blockers: string[] } } }
+    // The writer's own record and the stored file keep the reported field.
+    expect(written.record.progress.blockers).toEqual(blockers)
+    expect(JSON.parse(readFileSync(path.join(developer.context.stateDirectory, 'implementation-progress.json'), 'utf8')).progress.blockers).toEqual(blockers)
+    // A later write session (the fixer stance, another role id) receives them relabelled, complete and stamped.
+    const fixer = new OpenSpecTools({ ...developer.context, role: 'correct', openspecSkill: 'openspec-apply-change', access: 'write', artifacts: 'tasks-checkboxes' })
+    const loaded = await fixer.execute({ action: 'load_skill' }) as { savedProgress: { notice: string; record: { progress: Record<string, unknown> } } }
+    for (const handoff of [loaded.savedProgress, await fixer.execute({ action: 'read_progress' }) as typeof loaded.savedProgress]) {
+      expect(handoff.record.progress).not.toHaveProperty('blockers')
+      expect(handoff.record.progress.previouslyReportedBlockers).toEqual(blockers)
+      expect(handoff.record.progress.completedTasks).toEqual(clean.completedTasks)
+      expect(handoff.record.progress.nextTasks).toEqual(['1.2 Cover booking'])
+      expect(handoff.notice).toContain(`previouslyReportedBlockers were recorded at ${written.record.updatedAt} and are unverified now`)
+      expect(handoff.notice).toContain('reproduce it in this turn')
+      expect(handoff.notice).toContain('Advisory developer handoff only')
+    }
+  }, 60000)
+  it('answers a repeated load of a host-loaded skill without the skill text once, then in full', async () => {
+    await author()
+    const flagged = new OpenSpecTools({ ...reviewer.context, hostLoaded: true })
+    // The flag alone changes nothing: without a host load in the log the role's load returns the skill.
+    expect(await flagged.execute({ action: 'load_skill' })).toHaveProperty('content')
+    const host = await flagged.execute({ action: 'load_skill' }, 'host') as { content: string }
+    expect(host.content).toContain('openspec')
+    const cursor = flagged.participationCursor()
+    const repeated = await flagged.execute({ action: 'load_skill' }) as Record<string, unknown> & { planning: { apply: { progress: unknown } }; note: string }
+    expect(repeated).not.toHaveProperty('content')
+    expect(repeated.alreadyLoaded).toBe(true)
+    expect(repeated.note).toContain('Host-loaded official verify workflow')
+    expect(repeated.note).toContain('call load_skill once more to receive it in full')
+    // Still a real load: current planning, saved progress and a recorded participation.
+    expect(repeated.planning.apply.progress).toEqual({ total: 1, complete: 0, remaining: 1 })
+    expect(repeated).toHaveProperty('savedProgress')
+    expect(() => flagged.assertParticipation(cursor)).not.toThrow()
+    expect(JSON.stringify(repeated).length).toBeLessThan(JSON.stringify(host).length - host.content.length + 600)
+    // A role whose context lost the text asks again and gets all of it.
+    expect((await flagged.execute({ action: 'load_skill' }) as { content: string }).content).toBe(host.content)
+    // The next turn's host load starts the count again.
+    await flagged.execute({ action: 'load_skill' }, 'host')
+    expect(await flagged.execute({ action: 'load_skill' })).not.toHaveProperty('content')
+    // A context the host did not flag (an older saved one, the planner, a direct executor) is unchanged.
+    await reviewer.execute({ action: 'load_skill' }, 'host')
+    expect((await reviewer.execute({ action: 'load_skill' }) as { content: string }).content).toBe(host.content)
+    writeFileSync(flagged.context.skillPath, 'A replaced skill')
+    await expect(flagged.execute({ action: 'load_skill' })).rejects.toThrow('changed since admission')
+  }, 60000)
+  it('serves the repeated load of a host-loaded skill over MCP as the short answer', async () => {
+    await author()
+    const context = { ...developer.context, hostLoaded: true }
+    const host = await new OpenSpecTools(context).execute({ action: 'load_skill' }, 'host') as { content: string }
+    const file = path.join(root, 'developer-context.json')
+    writeFileSync(file, JSON.stringify(context))
+    const client = new Client({ name: 'host-loaded', version: '1' })
+    try {
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve('dist/agent-runtime/openspec-tool-server.js'), file], stderr: 'pipe' }))
+      const call = async (): Promise<Record<string, unknown>> => {
+        const result = await client.callTool({ name: 'workflow', arguments: { action: 'load_skill' } })
+        expect(result.isError).not.toBe(true)
+        return JSON.parse((result.content as { text: string }[])[0].text)
+      }
+      const repeated = await call()
+      expect(repeated).not.toHaveProperty('content')
+      expect(repeated.alreadyLoaded).toBe(true)
+      expect(repeated).toHaveProperty('planning.apply.tasks')
+      expect((await call()).content).toBe(host.content)
+    } finally { await client.close() }
+  }, 60000)
+  it('binds a host-loaded skill as already loaded for built-in and custom roles on both transports, and leaves other bindings asking for the load', () => {
+    const custom = { ...developer.context, role: 'correct', openspecSkill: 'openspec-apply-change' as const, access: 'write' as const, artifacts: 'tasks-checkboxes' as const }
+    for (const transport of ['mcp', 'function'] as const) {
+      for (const [context, heading] of [[developer.context, 'apply'], [reviewer.context, 'verify'], [custom, 'apply']] as const) {
+        const bound = openSpecPrompt({ ...context, hostLoaded: true }, transport)
+        expect(bound).toContain('## Official OpenSpec workflow binding')
+        expect(bound).toContain(`under the heading "## Host-loaded official ${heading} workflow"`)
+        expect(bound).toContain('Do not call action=load_skill')
+        expect(bound).not.toMatch(/First call action=load_skill|Load action=load_skill|receive savedProgress from load_skill|load_skill already/)
+        expect(bound).toContain(transport === 'mcp' ? 'mcp__specrails_openspec__workflow' : 'the openspec_workflow tool.')
+        expect(bound).toContain('are values of its action argument, not separate tools')
+        // Without the host load the same role is still told to load the skill itself.
+        expect(openSpecPrompt(context, transport)).toMatch(/First call action=load_skill|Load action=load_skill/)
+        expect(openSpecPrompt(context, transport)).not.toContain('Do not call action=load_skill')
+      }
+      expect(openSpecPrompt({ ...custom, hostLoaded: true }, transport)).toContain('Workspace access: write; artifacts: tasks-checkboxes.')
+      expect(openSpecPrompt({ ...developer.context, hostLoaded: true }, transport)).toContain('a blocker an earlier session recorded counts only after you reproduce it in this turn')
+    }
+  })
   it('creates a fresh change and executes status and every artifact instruction inside the architect load_skill', async () => {
     const loaded = await architect.execute({ action: 'load_skill' }) as { planning: { status: { artifacts: { id: string; status: string }[] }; instructions: Record<string, { artifactId: string; instruction: string; template: string }> }; next: string }
     expect(readFileSync(path.join(root, 'openspec/changes/medical-alert/.openspec.yaml'), 'utf8')).toContain('spec-driven')
@@ -163,6 +259,11 @@ describe('official OpenSpec CLI and confined role tools', () => {
       expect(request.prompt).toContain('Host-loaded official ' + (skill === 'openspec-verify-change' ? 'verify' : 'apply') + ' workflow')
       expect(request.prompt).toContain(skill)
       expect(request.prompt).toContain('contextFiles')
+      // The host load is announced to the executor, so the binding and the scoped tool agree with this section.
+      expect(request.openspec?.hostLoaded).toBe(true)
+      expect(request.prompt).toContain('do not call load_skill again')
+      expect(openSpecPrompt(request.openspec!, 'mcp')).toContain('Do not call action=load_skill')
+      expect(await new OpenSpecTools(request.openspec!).execute({ action: 'load_skill' })).not.toHaveProperty('content')
       // The current artifact texts travel with the context, so the role does not reopen them.
       expect(request.prompt).toContain('artifactTexts')
       expect(request.prompt).toContain(JSON.stringify('## 1. Alerts\n- [ ] 1.1 Display alerts and cover booking behavior\n'))

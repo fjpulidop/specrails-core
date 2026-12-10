@@ -133,7 +133,8 @@ export async function forkRun(directory: string, options: ForkRunOptions) {
     const inherited = recordedRouteOverrides(destination)
     const routeOverride = options.routeOverride && !routeOverrideRecorded(inherited, options.routeOverride) ? options.routeOverride : undefined
     const effectiveConfig = routeOverride ? applyRouteOverrides(request.config, [...inherited, routeOverride]) : request.config
-    if (routeOverride) await preflightDefinition({ ...forkRequest, config: effectiveConfig, definition, registry: options.registry })
+    // The source run's own efforts were admitted with it; the roles this request moves are the fresh choice.
+    if (routeOverride) await preflightDefinition({ ...forkRequest, config: effectiveConfig, definition, registry: options.registry, admittedEfforts: { exceptRoles: Object.keys(routeOverride.routes) } })
     const sourceBindings = destination.sqlite.prepare("SELECT * FROM piece_state WHERE key='binding:implementation'").all()
     const genericChange = !!change && sourceBindings.length === 0 && definition.journal === 'ledger-only'
     if (genericChange) copyActiveChange(context, request.change!, change!, allocation)
