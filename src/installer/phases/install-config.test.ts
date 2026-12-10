@@ -445,7 +445,7 @@ describe('install-config', () => {
         >
       }
 
-      expect(contract.schemaVersion).toBe('5.21')
+      expect(contract.schemaVersion).toBe('5.22')
       expect(contract.configSchema.fields.provider).toBe(
         'string — claude | codex | gemini | kimi',
       )

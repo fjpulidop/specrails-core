@@ -12,7 +12,7 @@ import { boundedText, json, paramsSchema, positiveInteger } from './shared.js'
 import { askMachineInstalls } from './machine-install.js'
 import { describeDrift, detectCheckCommand } from '../../compact/environment.js'
 import { guardrailEnabled } from '../../guardrails.js'
-import { BASELINE_CACHE_NAMESPACE, baselineCacheEntry, baselineCacheKey, baselineCacheable, baselineCommandFact, baselineFacts, baselineNote, cachedBaseline, compareWithBaseline, readBaselineFacts, type BaselineFacts } from '../../verification-baseline.js'
+import { BASELINE_CACHE_NAMESPACE, baselineCacheEntry, baselineCacheKey, baselineCacheable, baselineCommandFact, baselineFacts, BASELINE_NOT_MEASURED_NOTE, baselineNote, cachedBaseline, compareWithBaseline, readBaselineFacts, type BaselineFacts } from '../../verification-baseline.js'
 import { FLAKY_PASS_FLAG, changeOwnership, commandKey, describeFlaky, failedCommands, flakeEligibility, flakeExecution, outputDigest, recordConfirmation, sameFailingSet, type ChangeOwnership, type FlakeExecution, type FlakeHistory, type FlakeSignature, type FlakyRecord } from '../../verification-flake.js'
 import { receiptPlanHash } from '../receipt-carry.js'
 import { NONDETERMINISTIC_OUTPUT_CODE, adoptedOutputNote, checkoutRelative, environmentFailure, nondeterministicOutputBlocker, preconditionBlock, repairEnvironment, selfMutationOnly } from '../../verification-repair.js'
@@ -175,6 +175,11 @@ function setupBlocker(deps: PieceDependencies, command: CommandReceipt): HostBlo
     requiredAction: `Fix or remove the setup command \`${[command.command, ...command.args].join(' ')}\` in the runtime configuration, then retry the run.`, ...(command.evidenceId ? { evidenceId: command.evidenceId } : {}) }
 }
 
+/** Where a run leaves how long a project's own checks take, under their plan. */
+const PLAN_DURATION_NAMESPACE = ['verification', 'known-commands', 'duration']
+/** Checks that take no longer than this are measured on the unchanged code even when only a stored baseline was asked for. */
+export const QUICK_BASELINE_MS = 15_000
+
 /** The red result a later visit on the same candidate compares against (scoped `$vars`, bounded). */
 interface StoredFailure {
   candidateHash: string | null
@@ -209,7 +214,7 @@ export function verifyPiece(bindings: PieceDependencyProvider): Piece {
     descriptor: { kind: 'verify', paramsSchema: paramsSchema({ commands: { oneOf: [{ const: 'configured' }, verificationCommandList] },
       additionalCommandsFrom: { type: 'string', minLength: 1, maxLength: 128 }, unverified: { type: 'boolean' }, maxConcurrency: { type: 'integer', minimum: 1, maximum: 4 },
       setup: { oneOf: [{ const: 'configured' }, verificationCommandList] }, hostBlockers: { type: 'boolean' }, machineInstalls: { enum: ['ask'] },
-      flakyConfirm: { enum: ['off', 'auto'] }, reverifyVars: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 128 } }, personReverifyVars: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 128 } }, baseline: { type: 'boolean' }, baselineFrom: { type: 'string', minLength: 1, maxLength: 128 }, failureSet: { enum: ['first', 'complete'] } }, ['commands']), outcomes: [...VERIFY_OUTCOMES, 'blocked'], effect: 'write', requiresAI: false, storeAccess: 'write' },
+      flakyConfirm: { enum: ['off', 'auto'] }, reverifyVars: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 128 } }, personReverifyVars: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 128 } }, baseline: { type: 'boolean' }, baselineRun: { enum: ['always', 'cached'] }, baselineFrom: { type: 'string', minLength: 1, maxLength: 128 }, failureSet: { enum: ['first', 'complete'] } }, ['commands']), outcomes: [...VERIFY_OUTCOMES, 'blocked'], effect: 'write', requiresAI: false, storeAccess: 'write' },
     // `blocked` is opt-in so definitions published before host blockers keep their exact `ends`.
     getOutcomes: params => params.hostBlockers === true ? [...VERIFY_OUTCOMES, 'blocked'] : VERIFY_OUTCOMES,
     async execute(params, context) {
@@ -386,6 +391,17 @@ export function verifyPiece(bindings: PieceDependencyProvider): Piece {
           progress(`[baseline] Reusing the baseline recorded ${cached.recordedAt} for this same code, plan and environment; the checks are not run again.`)
           return baselineResult(cached, undefined, { ...baselineExtras(), baselineCache: 'hit' })
         }
+      }
+      // `baselineRun: 'cached'`: the recipe wants what is already known about the unchanged code and this
+      // checkout prepared (setup above ran, and a setup that fails still blocks here), but not a whole run
+      // of the checks before there is a change to judge, unless the project's checks are known to be quick: then
+      // knowing what fails already costs next to nothing. A baseline is context and waives nothing.
+      const usualDuration = baselineMode && params.baselineRun === 'cached' && configuredPlanHash
+        ? (await advisoryMemory(context, () => deps.memory(context).get(PLAN_DURATION_NAMESPACE, configuredPlanHash)))?.value.durationMs : undefined
+      if (baselineMode && params.baselineRun === 'cached' && !(typeof usualDuration === 'number' && usualDuration <= QUICK_BASELINE_MS)) {
+        progress('[baseline] No earlier result for this same unchanged code: the checks are not run before the change.')
+        const unmeasured = baselineResult(baselineFacts(identity.candidateHash, []), undefined, { ...baselineExtras(), baselineCache: 'miss', notMeasured: true })
+        return { ...unmeasured, output: { ...(unmeasured.output as JsonObject), baselineNote: BASELINE_NOT_MEASURED_NOTE, summary: BASELINE_NOT_MEASURED_NOTE } }
       }
       const memoryKey = contentDigest(identity)
       const known = await advisoryMemory(context, () => deps.memory(context).get(['verification', 'known-commands'], memoryKey))
@@ -582,6 +598,11 @@ export function verifyPiece(bindings: PieceDependencyProvider): Piece {
         lastAttemptId: context.frame.attemptId, lastReceiptId: receipt.id, lastValid: receipt.valid,
         commands: receipt.commands.map(command => ({ repositoryId: command.repositoryId, command: command.command, exitCode: command.exitCode })),
       }))
+      // How long the project's own checks take when they pass, for the next run's `baselineRun: 'cached'`.
+      if (receipt.valid && configuredPlanHash) {
+        const own = new Set(ownPlan.map(planKey))
+        await advisoryMemory(context, () => deps.memory(context).put(PLAN_DURATION_NAMESPACE, configuredPlanHash, { durationMs: receipt.commands.filter(command => own.has(planKey(command))).reduce((total, command) => total + command.durationMs, 0) }))
+      }
       const infrastructure = infrastructureFailure(receipt)
       const outcome = infrastructure ? 'failed' : receipt.valid ? 'pass' : 'fail'
       const fingerprint = contentDigest(json({ candidateHash: identity.candidateHash,

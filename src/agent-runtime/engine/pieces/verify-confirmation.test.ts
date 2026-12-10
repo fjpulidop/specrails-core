@@ -13,8 +13,9 @@ import { initialDefinitionState } from '../state.js'
 import { createPieceRegistry } from './index.js'
 import type { PieceDependencies } from './ports.js'
 import { deriveImplementationBinding } from './implementation-binding.js'
-import { resolveVerificationPlan } from './verify.js'
+import { QUICK_BASELINE_MS, resolveVerificationPlan } from './verify.js'
 import { receiptPlanHash } from '../receipt-carry.js'
+import { BASELINE_NOT_MEASURED_NOTE } from '../../verification-baseline.js'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
@@ -687,6 +688,43 @@ describe('verify baseline mode (baseline: true)', () => {
     const baseline = await f.run({ commands: 'configured', baseline: true })
     expect(baseline).toMatchObject({ outcome: 'pass', verified: null, receipt: { valid: true } })
     expect((await f.run({ commands: 'configured' })).verified).not.toBeNull()
+  })
+
+  it('with baselineRun cached states only what is already known: setup runs, no check does, nothing is certified', async () => {
+    const memory = new Map<string, JsonObject>()
+    const f = fixture(memory)
+    f.config.verification = [f.check(ASSERTION, 1)]
+    f.config.setup = [f.check('setup ok', 0)]
+    const cached = { commands: 'configured', setup: 'configured', baseline: true, baselineRun: 'cached', hostBlockers: true }
+    const unknown = await f.run(cached, 'baseline')
+    expect(unknown).toMatchObject({ outcome: 'pass', verified: null, output: { valid: false, skipped: true, notMeasured: true, baselineCache: 'miss', baselineFacts: { status: 'skipped', commands: [] }, baselineNote: BASELINE_NOT_MEASURED_NOTE, summary: BASELINE_NOT_MEASURED_NOTE } })
+    expect(unknown).not.toHaveProperty('receipt')
+    expect(f.receipts.map(receipt => receipt.kind)).toEqual(['scoped'])
+    // Nothing it did not measure is said about a later failure, and the certifying verification is the same.
+    expect(await f.run({ commands: 'configured', baselineFrom: 'baseline' })).toMatchObject({ outcome: 'fail', verified: null, output: { baselineComparison: [{ classification: 'not-in-baseline' }] } })
+    // A measured baseline is restated, a failing one included.
+    expect(await f.run({ ...cached, baselineRun: 'always' })).toMatchObject({ outcome: 'fail', output: { baselineCache: 'stored' } })
+    const executed = f.receipts.length
+    expect(await f.run(cached)).toMatchObject({ outcome: 'fail', output: { baselineCache: 'hit', baselineFacts: { status: 'red', source: 'cache' } } })
+    expect(f.receipts.length).toBe(executed + 1)
+    // A setup that fails still blocks before any model spend.
+    f.config.setup = [f.check('setup broken', 1)]
+    expect(await f.run(cached)).toMatchObject({ outcome: 'blocked', status: 'blocked' })
+  })
+
+  it('with baselineRun cached measures checks a passing verification of the project showed to be quick, and only those', async () => {
+    for (const [durationMs, measured] of [[QUICK_BASELINE_MS, true], [QUICK_BASELINE_MS + 1, false]] as const) {
+      const memory = new Map<string, JsonObject>()
+      const f = fixture(memory)
+      f.config.verification = [f.check('ok', 0)]
+      expect((await f.run({ commands: 'configured' })).verified).not.toBeNull()
+      const recorded = [...memory.entries()].find(([, value]) => Object.keys(value).join() === 'durationMs')
+      expect(recorded, 'the passing verification left how long the checks took').toBeDefined()
+      memory.set(recorded![0], { durationMs })
+      const baseline = await f.run({ commands: 'configured', baseline: true, baselineRun: 'cached' })
+      expect(baseline).toMatchObject(measured ? { outcome: 'pass', output: { baselineFacts: { status: 'green', source: 'executed' } } } : { outcome: 'pass', output: { notMeasured: true } })
+      expect(baseline.verified).toBeNull()
+    }
   })
 
   it('restates a stored baseline for the same code, plan and environment, and still runs setup', async () => {

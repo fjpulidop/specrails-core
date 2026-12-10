@@ -213,6 +213,11 @@
               "incomplete_response"
             ]
           }
+        },
+        "writes": {
+          "enum": [
+            "continue"
+          ]
         }
       }
     },

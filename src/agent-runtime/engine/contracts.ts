@@ -1,4 +1,5 @@
 import type { JsonValue, WorkflowBudget } from '../workflow-types.js'
+import type { WriteTurnContinuation } from './write-turn.js'
 
 export type { JsonValue, WorkflowBudget }
 export type JsonObject = { [key: string]: JsonValue }
@@ -46,6 +47,8 @@ export interface NodeRetryPolicy {
   maxAttempts: number
   retrySafe?: boolean
   initialIntervalMs?: number
+  /** Write-turn recovery: an attempt the provider refused on its usage limit never spends this visit's attempts. */
+  continuesWrites?: boolean
 }
 
 export interface NodeAdmission {
@@ -314,6 +317,8 @@ export interface PieceExecutionContext {
   signal: AbortSignal
   progress(event: TransientEngineEvent): void
   interrupt(request: EngineInterrupt): JsonValue
+  /** Present only on a write role-turn that opted into recovery (`retry.writes: 'continue'`): records the visit's checkpoint before any write and tells a later attempt what it continues. */
+  writeTurn?(): WriteTurnContinuation | null
 }
 
 export interface PieceDescriptor {
@@ -340,7 +345,13 @@ export interface NodeExecutionPort {
   terminal(frame: AttemptFrame, result: PieceResult): TerminalCommit
   interrupted(frame: AttemptFrame, error: unknown): Promise<void>
   /** Only an approved retry settles here; final failure stays running until its marker commits. */
-  failed(frame: AttemptFrame, error: unknown, options: { retry: boolean }): Promise<{ retryable: boolean }>
+  failed(frame: AttemptFrame, error: unknown, options: { retry: boolean; continueWrite?: boolean }): Promise<{ retryable: boolean }>
+  /** Capability `writeTurnRecovery`; called inside the write's effect window, before the piece does anything. */
+  writeTurn?(frame: AttemptFrame): WriteTurnContinuation | null
+  /** Write-turn recovery: the attempts of this visit that count against its bound, this one included. */
+  spentAttempts?(frame: AttemptFrame): number
+  /** Write-turn recovery: every question of this visit the person has answered, oldest first, from durable storage. */
+  answeredQuestions?(frame: AttemptFrame): Array<{ request: JsonValue; answer: JsonValue }>
   progress(event: TransientEngineEvent): void
 }
 

@@ -214,6 +214,11 @@ export const workflowDefinitionSchema = {
               "incomplete_response"
             ]
           }
+        },
+        "writes": {
+          "enum": [
+            "continue"
+          ]
         }
       }
     },

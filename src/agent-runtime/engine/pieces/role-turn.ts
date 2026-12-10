@@ -18,6 +18,7 @@ import { EngineError, type EngineAnswer, type HistoryEntry, type JsonObject, typ
 import type { PieceDependencies, PieceDependencyProvider } from './ports.js'
 import { REVIEWER_MARKED_KINDS, triageReviewIssues, type NonActionableIssue } from './review-triage.js'
 import { answerText, structuredQuestion } from '../question-options.js'
+import { continuationNote } from '../write-turn.js'
 import { askMachineInstalls, installedNote } from './machine-install.js'
 import { answerEntry, boundedText, historyEntry, idSchema, json, paramsSchema, invocationTimers, stringSchema, text } from './shared.js'
 
@@ -34,6 +35,9 @@ export function roleTurnPiece(bindings: PieceDependencyProvider): Piece {
     },
     execute: async (params, context) => {
       const deps = bindings()
+      // writeTurnRecovery: the checkpoint is taken before anything in this turn can write (the host's own environment preparation included).
+      const resumed = continuationNote(context.writeTurn?.())
+      if (resumed) params = { ...params, prompt: text(params.prompt) + resumed }
       // A write role whose blocker names a machine-wide install asks the person once (capability machineInstalls).
       const asksInstalls = params.machineInstalls === 'ask' && resolveRoleDescriptor(deps.config, text(params.roleId)).access === 'write'
       const turn: RoleTurn = (turnParams, key) => asksInstalls

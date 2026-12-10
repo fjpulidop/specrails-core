@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "5.21",
+  "schemaVersion": "5.22",
   "providers": {
     "claude": {
       "cli": {
@@ -511,9 +511,20 @@
       "version": 1,
       "capability": "nodeRetryCodes",
       "field": "node retry.retryOn additionally accepts 'provider_unavailable', 'provider_execution_error' and 'incomplete_response'",
-      "semantics": "A node retries a failed attempt only when it is a read node, the attempt count is below retry.maxAttempts and the error code is listed in retry.retryOn (default idle_timeout and provider_request_error, unchanged). A deterministic failure (provider_auth, provider_configuration, a spent usage limit whether typed or only worded by the provider, an unsupported capability) and launch_failed are never retried by a node, whatever retryOn lists; neither is a provider_unavailable the CLI executor already waited for (its message ends with 'The provider stayed unavailable through N retries.'), so an outage is waited for by one layer only. A provider_unavailable that cut a turn after it did work was not retried by the executor and is retried by a read node that lists it. A write node is never re-run by the engine.",
+      "semantics": "A node retries a failed attempt only when it is a read node, the attempt count is below retry.maxAttempts and the error code is listed in retry.retryOn (default idle_timeout and provider_request_error, unchanged). A deterministic failure (provider_auth, provider_configuration, a spent usage limit whether typed or only worded by the provider, an unsupported capability) and launch_failed are never retried by a node, whatever retryOn lists; neither is a provider_unavailable the CLI executor already waited for (its message ends with 'The provider stayed unavailable through N retries.'), so an outage is waited for by one layer only. A provider_unavailable that cut a turn after it did work was not retried by the executor and is retried by a read node that lists it. A write node is never re-run by this policy; a write role-turn continues only when it opts into writeTurnRecovery.",
       "compatibility": "additive: an older Core rejects the unknown enum values at definition validation, so a host lists them only when runtime capabilities advertise nodeRetryCodes",
       "documentation": "docs/agent-runtime.md#node-retry"
+    },
+    "writeTurnRecovery": {
+      "version": 1,
+      "capability": "writeTurnRecovery",
+      "field": "node retry.writes: 'continue', on a role-turn node whose role has write access (invalid_retry or invalid_role_access otherwise)",
+      "codes": ["provider_unavailable", "provider_execution_error", "incomplete_response", "idle_timeout", "provider_request_error"],
+      "semantics": "A write turn cut off by one of codes (retry.retryOn narrows the list and may name no other code, invalid_retry) is followed by a new attempt of the same node visit on the tree as it is, up to retry.maxAttempts physical attempts (default 2; an attempt a usage limit refused does not count) after retry.backoffMs. The first attempt records a checkpoint (candidate hash plus a digest of the artifact paths the hash excludes); when nothing differs the same turn runs again, otherwise its prompt says the earlier attempt was interrupted, that its partial edits are in the worktree, to inspect them and finish, and never to assume they are complete. Never after a cancellation, a usage limit, a sign-in or configuration failure, the total time limit, an output or turn limit, an invalid reply, launch_failed, a provider_unavailable the executor already waited for, or when the run would not admit another attempt (budget, reservations of unknown usage included, or failFast); those, and the last attempt, end exactly as without the field. A process that dies mid-attempt still needs an authorized recovery. The failed attempt stays recorded with its usage and never certifies anything; every admission of the turn drops the verified state as any write does.",
+      "events": "step_retrying when the attempt failed and another follows; step_continued {previousAttempt, code, treeChanged} when a later attempt of the visit starts (also after an authorized recovery or a usage-limit resume of an opted-in node)",
+      "status": "state.continuations (only when there is one, the last 8): [{nodePath, scopeId, branch?, visit, attempt, previousAttempt, code, treeChanged, at}]; the matching state.recentFailures entry carries continued: true and is never the cause in the stop record",
+      "compatibility": "additive: an older Core rejects the unknown field at definition validation, so a host sends it only when runtime capabilities advertise writeTurnRecovery",
+      "documentation": "docs/agent-runtime.md#write-turn-recovery"
     },
     "resilience": {
       "version": 1,
@@ -592,6 +603,14 @@
       "param": "verify baseline: true; verify baselineFrom: <node id of a baseline verify>",
       "semantics": "baseline: true states what the configured and detected checks say on the unchanged code. additionalCommandsFrom is ignored, no plan is a clean skip (outcome pass, output.skipped true), every command the first failure left out runs by itself and every red command runs once more, as scoped receipts. output.baseline is true and output.baselineFacts = {schemaVersion: 1, status: green | red | flaky | incomplete | skipped, source: executed | cache, candidateHash, recordedAt, commands[{key, repositoryId, command, cwd, classification: green | preexisting | flaky | unconfirmed | not-run, exitCode, durationMs, failureSet?, facts?}]}; output.baselineNote (also output.summary) is bounded text for prompts; output.baselineCache is hit | stored | miss. Outcome pass for green, flaky and skipped, fail for red and incomplete; output.valid is true only for green. A baseline never certifies ($verified stays as it was) and never counts toward no-progress. Confirmed facts are cached in project memory for 24 h under a key of the candidate manifest, plan, setup, resolved executables, check environment and platform; setup still runs on a hit. baselineFrom on a later verify adds output.baselineComparison[{key, repositoryId, command, cwd, classification: new | preexisting | unreliable-on-base | not-in-baseline, detail}] for each failed command (preexisting needs the identical failing set); it is context only and changes no outcome, receipt or certification.",
       "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise verificationBaseline",
+      "documentation": "docs/engine-v2/pieces.md#verify"
+    },
+    "verificationBaselineCached": {
+      "version": 1,
+      "capability": "verificationBaselineCached",
+      "param": "verify baselineRun: 'always' | 'cached' (default always); read only with baseline: true",
+      "semantics": "cached states a baseline already recorded for this same unchanged code (output.baselineCache hit, as always does) and otherwise runs no check, unless an earlier passing verification of the project took no more than 15 s for this same plan (then it measures, as always does): outcome pass, output.skipped true, output.notMeasured true, baselineFacts.status skipped with no commands, baselineCache miss and a baselineNote saying nothing is known to predate the change. Setup runs either way, and a setup that fails blocks as it does without the param. A baseline never certifies and never waives a failure, so the certifying verification is unchanged.",
+      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise verificationBaselineCached",
       "documentation": "docs/engine-v2/pieces.md#verify"
     },
     "verificationFailureSet": {
