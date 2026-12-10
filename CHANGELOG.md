@@ -1,5 +1,27 @@
 # Changelog
 
+## [6.14.0](https://github.com/fjpulidop/specrails-core/compare/v6.13.1...v6.14.0) (2026-12-10)
+
+
+### Features
+
+* **agent-runtime:** continue interrupted write turns, cached-only baseline ([b48fc2b](https://github.com/fjpulidop/specrails-core/commit/b48fc2b2f4292c8b4c628a95c52138298ef85ac9))
+* **agent-runtime:** continue interrupted write turns, cached-only baseline ([bc75bc7](https://github.com/fjpulidop/specrails-core/commit/bc75bc7388eb1c5a746678fccac92ac0fbcbd228))
+* **agent-runtime:** effort preference, hermetic verification, plan dedupe ([7c80395](https://github.com/fjpulidop/specrails-core/commit/7c80395f3d274c353b71f5b6cdc6f1fe254b61eb))
+* **agent-runtime:** effort preference, hermetic verification, plan dedupe ([7eca7e1](https://github.com/fjpulidop/specrails-core/commit/7eca7e101ea9c3dbfbfb4f968b542ddf2fc6a391))
+* **agent-runtime:** loops phase 1 — flaky confirmation, baseline cache, receipt carry, typed stops, requirement trace ([85cb50f](https://github.com/fjpulidop/specrails-core/commit/85cb50fd8a1f65f12d180207af9cb4282af409b0))
+* **agent-runtime:** loops phase 1 (verify, receipt carry, limits, stops, trace) ([d8d4bcd](https://github.com/fjpulidop/specrails-core/commit/d8d4bcdc193a5592ce83182d49694d41ba5dfedf))
+
+
+### Bug Fixes
+
+* **agent-runtime:** read Windows short paths in test output; pin line endings in the cache tests ([4c1f7aa](https://github.com/fjpulidop/specrails-core/commit/4c1f7aa8c79432898542b673c0ce72f24ec3c198))
+
+
+### Miscellaneous
+
+* promote staging to main ([a1ff67c](https://github.com/fjpulidop/specrails-core/commit/a1ff67c50348cda1d02b4f6d2dc49cfb262d2518))
+
 ## [6.13.1](https://github.com/fjpulidop/specrails-core/compare/v6.13.0...v6.13.1) (2026-12-06)
 
 
