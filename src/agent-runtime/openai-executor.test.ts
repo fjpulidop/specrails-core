@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { OpenAICompatibleExecutor } from './openai-executor.js'
+import { manualLivenessClock } from './liveness-clock.js'
+import { AgentLimitError, limitStopOf } from './limit-stop.js'
 import type { AgentRequest } from './executor-types.js'
 
 const temporary: string[] = [], servers: Server[] = []
@@ -141,6 +143,49 @@ describe('OpenAI-compatible coding executor', () => {
       signal.addEventListener('abort', () => reject(new Error('idle')), { once: true })
     }))
     await expect(new OpenAICompatibleExecutor(provider, { fetch }).execute(request({ timeoutMs: 0, idleTimeoutMs: 10 }))).rejects.toMatchObject({ code: 'timeout', message: expect.stringContaining('idle timeout') })
+  })
+  it('does not count machine sleep against the idle or the total bound, and still enforces both in awake time', async () => {
+    const hung = () => vi.fn<typeof globalThis.fetch>(async (_url, options) => new Promise((_resolve, reject) => {
+      const signal = options!.signal!
+      if (signal.aborted) reject(new Error('stopped'))
+      signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true })
+    }))
+    const MIN = 60_000
+    const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+    // Idle bound: twenty silent minutes, with an eight-hour sleep in the middle.
+    const idleClock = manualLivenessClock({ start: 1_000 }), idleFetch = hung(), notes: string[] = []
+    let idleState = 'pending'
+    const idle = new OpenAICompatibleExecutor(provider, { fetch: idleFetch, clock: idleClock }).execute(request({ timeoutMs: 0, idleTimeoutMs: 20 * MIN, onEvent: event => { if (event.kind === 'text') notes.push(event.text ?? '') } })).then(() => undefined, (error: unknown) => { idleState = 'rejected'; return error })
+    await vi.waitFor(() => expect(idleFetch).toHaveBeenCalled())
+    idleClock.advance(15 * MIN)
+    idleClock.suspend(8 * 60 * MIN)
+    idleClock.advance(20 * MIN - 1)
+    await settle()
+    expect(idleState).toBe('pending')
+    expect(notes.join('')).toContain('The machine was suspended for about 28800 s; that time is not counted against this role\'s limits.')
+    idleClock.advance(1)
+    const idled = await idle
+    expect(idled).toBeInstanceOf(AgentLimitError)
+    expect(idled).toMatchObject({ code: 'timeout', message: 'Agent idle timeout: no tool call, reply or usage for 20 minutes The machine was suspended once (480 min in total) while this ran; that time was not counted against the limit.' })
+    expect(limitStopOf(idled)).toMatchObject({ reason: 'idle_timeout', limitMs: 20 * MIN, suspendedMs: 8 * 60 * MIN, suspensions: 1 })
+    // Total bound: sixty awake minutes, whatever the machine slept.
+    const totalClock = manualLivenessClock({ start: 1_000 }), totalFetch = hung()
+    let totalState = 'pending'
+    const total = new OpenAICompatibleExecutor(provider, { fetch: totalFetch, clock: totalClock }).execute(request({ timeoutMs: 60 * MIN, idleTimeoutMs: 0 })).then(() => undefined, (error: unknown) => { totalState = 'rejected'; return error })
+    await vi.waitFor(() => expect(totalFetch).toHaveBeenCalled())
+    totalClock.advance(30 * MIN)
+    for (let wake = 0; wake < 6; wake++) { totalClock.suspend(15 * MIN); totalClock.advance(0) }
+    totalClock.advance(30 * MIN - 1)
+    await settle()
+    expect(totalState).toBe('pending')
+    totalClock.advance(1)
+    const timed = await total
+    expect(timed).toMatchObject({ code: 'timeout', message: expect.stringMatching(/^Agent timed out after 60 minutes The machine was suspended 6 times/) })
+    expect(limitStopOf(timed)).toMatchObject({ reason: 'total_timeout', limitMs: 60 * MIN, awakeMs: 60 * MIN, suspensions: 6 })
+    // No sleep: the typed reason is there and nothing mentions a suspend.
+    const plain = await new OpenAICompatibleExecutor(provider, { fetch: hung() }).execute(request({ timeoutMs: 0, idleTimeoutMs: 10 })).then(() => undefined, (error: unknown) => error)
+    expect(limitStopOf(plain)).toMatchObject({ reason: 'idle_timeout', limitMs: 10, suspendedMs: 0, suspensions: 0 })
+    expect((plain as Error).message).not.toMatch(/suspended/)
   })
   it('works against a real offline local HTTP endpoint with no key or proprietary SDK', async () => {
     const server = createServer((incoming, outgoing) => {

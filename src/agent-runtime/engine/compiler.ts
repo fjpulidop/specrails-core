@@ -9,7 +9,39 @@ import { boundPieceOutput } from './output.js'
 import { compileImplementationGraph, implementationContext, implementationInput } from './implementation-compiler.js'
 import type { ImplementationAdapter } from './pieces/implementation.js'
 import type { JsonObject } from './contracts.js'
-import { isProviderLimitError } from '../failure-classification.js'
+import { isDeterministicProviderFailure, isProviderLimitError, outageRetriesSpent } from '../failure-classification.js'
+
+/**
+ * Error codes a node retries when its definition does not say (`retry.retryOn`). Unchanged since
+ * contract 5.0 so an older host's definitions behave as before: a recipe opts into the provider
+ * CLI codes (`provider_unavailable`, `provider_execution_error`, `incomplete_response`) per node,
+ * gated on capability `nodeRetryCodes`.
+ */
+export const DEFAULT_RETRY_CODES: readonly string[] = ['idle_timeout', 'provider_request_error']
+/**
+ * Whether the engine re-runs a failed attempt of a node (the ONE node-level retry policy).
+ *
+ * - Only a `read` node is retried here (`retrySafe`): its attempt left nothing behind, so the
+ *   next attempt is a fresh full turn with the same inputs. A `write` node that fails mid-work
+ *   is never re-run by the engine; it stops as `interrupted` or `failed` with its typed cause.
+ * - A failure before the provider did any work (`launch_failed`) is NOT retried here: the CLI
+ *   executor owns that retry (it alone holds the invocation record that proves no work was
+ *   done), for read and write nodes alike, so the two layers never retry the same failure.
+ * - A provider outage the CLI executor already waited for (`outageRetriesSpent`) is not retried
+ *   here either. An outage that cut a turn after it did work was not retried there, so a read
+ *   node that lists `provider_unavailable` runs that turn again.
+ * - A deterministic failure (sign-in, configuration, an unsupported capability, a spent limit,
+ *   typed or only worded by the provider) is never retried, whatever the definition lists: it
+ *   would fail the same way, later.
+ */
+export function nodeRetryAllowed(input: { code: string; message: string; attempt: number; maxAttempts: number; retryOn?: readonly string[] }): boolean {
+  if (input.attempt >= input.maxAttempts) return false
+  if (input.code === 'launch_failed' || isDeterministicProviderFailure(input.code, input.message)) return false
+  // A usage limit the provider only words is as deterministic as a typed one, and an outage the
+  // executor already waited for (its own retries are spent) is not waited for again here.
+  if (isProviderLimitError(input.code, input.message) || outageRetriesSpent(input.code, input.message)) return false
+  return (input.retryOn ?? DEFAULT_RETRY_CODES).includes(input.code)
+}
 
 class ClassifiedRetry extends Error {
   constructor(public readonly cause: unknown) { super(cause instanceof Error ? cause.message : String(cause)); this.name = 'ClassifiedRetry' }
@@ -119,8 +151,7 @@ export function compileWorkflowDefinition(definition: WorkflowDefinition, regist
             await execution.interrupted(frame, error)
             throw error
           }
-          const allowedCodes = node.retry?.retryOn ?? ['idle_timeout', 'provider_request_error']
-          const failure = await execution.failed(frame, error, { retry: frame.attempt < retry.maxAttempts && allowedCodes.includes(code) })
+          const failure = await execution.failed(frame, error, { retry: nodeRetryAllowed({ code, message: error instanceof Error ? error.message : String(error), attempt: frame.attempt, maxAttempts: retry.maxAttempts, retryOn: node.retry?.retryOn }) })
           if (failure.retryable) throw new ClassifiedRetry(error)
           result = { outcome: 'failed', status: 'failed', error: { code, message: error instanceof Error ? error.message : String(error) } }
         }

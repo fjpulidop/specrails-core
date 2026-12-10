@@ -52,6 +52,8 @@ export interface SpecTraceInput {
   testsPassed?: boolean
   /** Whether a command executes a test file; Core injects its full reachability check. Default: literal argument inspection. */
   reaches?: ReachesTest
+  /** Test files scanned per repository before the scan stops and reports `truncated` (default and upper bound: 20000). */
+  maxFiles?: number
   now?: () => Date
 }
 export type UndemonstratedReason = 'no-test' | 'not-executed' | 'failed'
@@ -72,6 +74,12 @@ export interface SpecTraceReport {
   /** Touched requirements that are not demonstrated: what `--check` fails on. */
   touchedUndemonstrated: string[]
   scannedFiles: number
+  /**
+   * The scan did not read every test file: a repository holds more test files than the bound, or a
+   * test file is unreadable or larger than 1 MiB. A requirement reported `no-test` may then be
+   * tagged in a file nobody read, so a truncated report is never proof of a gap or of its absence.
+   */
+  truncated: boolean
 }
 
 const posix = (file: string): string => file.replace(/\\/g, '/').replace(/^\.\//, '')
@@ -164,22 +172,25 @@ function globToRegExp(glob: string): RegExp {
   const source = posix(glob).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\//g, '\u0001').replace(/\*\*/g, '\u0002').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\u0001/g, '(?:.*/)?').replace(/\u0002/g, '.*')
   return new RegExp(`^${source}$`)
 }
-function discoverTests(root: string, globs: RegExp[] | undefined): string[] {
+function discoverTests(root: string, globs: RegExp[] | undefined, limit = MAX_FILES): { files: string[]; truncated: boolean } {
   const found: string[] = []
+  let truncated = false
   const walk = (directory: string, relative: string): void => {
-    if (found.length >= MAX_FILES) return
+    if (truncated) return
     let entries
     try { entries = readdirSync(directory, { withFileTypes: true }) } catch { return }
     for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name, 'en'))) {
       if (entry.isSymbolicLink()) continue
       const name = relative ? relative + '/' + entry.name : entry.name
       if (entry.isDirectory()) { if (!SKIPPED_DIRECTORIES.has(entry.name)) walk(path.join(directory, entry.name), name); continue }
-      if (entry.isFile() && (globs ? globs.some(glob => glob.test(name)) : TEST_FILE.test(name))) found.push(name)
-      if (found.length >= MAX_FILES) return
+      if (!entry.isFile() || !(globs ? globs.some(glob => glob.test(name)) : TEST_FILE.test(name))) continue
+      // One more test file than the bound: the scan is incomplete and says so.
+      if (found.length >= limit) { truncated = true; return }
+      found.push(name)
     }
   }
   walk(root, '')
-  return found
+  return { files: found, truncated }
 }
 
 /** Literal reachability: a command naming test-shaped paths reaches only those; any other command is assumed to discover every test. */
@@ -209,15 +220,20 @@ export function traceSpecs(input: SpecTraceInput): SpecTraceReport {
   const globs = input.testGlobs?.length ? input.testGlobs.map(globToRegExp) : undefined
   const tags: TraceTag[] = []
   let scannedFiles = 0
+  let truncated = false
+  const limit = Math.max(1, Math.min(MAX_FILES, Math.floor(input.maxFiles ?? MAX_FILES)))
   for (const repository of input.repositories) {
-    const files = new Set(discoverTests(repository.root, globs))
+    const discovered = discoverTests(repository.root, globs, limit)
+    truncated ||= discovered.truncated
+    const files = new Set(discovered.files)
     for (const explicit of input.testFiles ?? []) if (explicit.repositoryId === repository.id) files.add(posix(explicit.file))
     for (const file of [...files].sort()) {
       const absolute = path.resolve(repository.root, file)
       const relative = posix(path.relative(repository.root, absolute))
       if (!relative || relative.startsWith('..')) continue
       const text = readText(absolute)
-      if (text === undefined) continue
+      // A discovered test file nobody could read (too large, unreadable) may hold tags.
+      if (text === undefined) { truncated ||= existsSync(absolute); continue }
       scannedFiles += 1
       for (const tag of scanTags(text)) tags.push({ ...tag, repositoryId: repository.id, file: relative })
     }
@@ -259,7 +275,7 @@ export function traceSpecs(input: SpecTraceInput): SpecTraceReport {
   const missing = new Set(undemonstrated.map(item => item.id))
   return {
     schemaVersion: SPEC_TRACE_SCHEMA_VERSION, generatedAt: (input.now?.() ?? new Date()).toISOString(), changes, evidence, receiptId: receipt?.id ?? null,
-    requirements: requirements.size, demonstrated, undemonstrated, untagged, touched: [...touched].sort(), touchedUndemonstrated: [...touched].filter(id => missing.has(id)).sort(), scannedFiles,
+    requirements: requirements.size, demonstrated, undemonstrated, untagged, touched: [...touched].sort(), touchedUndemonstrated: [...touched].filter(id => missing.has(id)).sort(), scannedFiles, truncated,
   }
 }
 function safeReach(reaches: ReachesTest, root: string, command: TraceCommand, file: string): boolean {
@@ -281,6 +297,7 @@ export function renderTraceReport(report: SpecTraceReport): string {
   if (report.touched.length) lines.push(`Touched by ${report.changes.join(', ')}: ${report.touched.length - report.touchedUndemonstrated.length}/${report.touched.length} demonstrated`)
   for (const item of report.undemonstrated) lines.push(`  ${report.touched.includes(item.id) ? '!' : '-'} ${item.id} (${item.reason}${item.tests.length ? ': ' + item.tests.map(test => test.file + ':' + test.line).join(', ') : ''})`)
   for (const tag of report.untagged) lines.push(`  ? ${tag.repositoryId}:${tag.file}:${tag.line} tags unknown requirement ${tag.tag}`)
+  if (report.truncated) lines.push('  ~ the scan was truncated (too many, unreadable or oversized test files): a requirement without a test may be tagged in a file that was not read')
   return lines.join('\n') + '\n'
 }
 

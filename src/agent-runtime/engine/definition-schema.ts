@@ -208,7 +208,10 @@ export const workflowDefinitionSchema = {
               "timeout",
               "provider_request_error",
               "session_not_found",
-              "invalid_structured_output"
+              "invalid_structured_output",
+              "provider_unavailable",
+              "provider_execution_error",
+              "incomplete_response"
             ]
           }
         }
@@ -261,6 +264,7 @@ export const workflowDefinitionSchema = {
             "derive-change",
             "artifact-contract",
             "host-task",
+            "requirement-trace",
             "end"
           ]
         },

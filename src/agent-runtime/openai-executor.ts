@@ -1,6 +1,8 @@
 import { readVerificationEvidence } from '../pipeline/pipeline-state.js'
 import { settleRequestEffort, unknownCapabilities } from './capabilities.js'
 import { OpenSpecTools, OPENSPEC_TOOL_DEFINITION, openSpecPrompt } from './openspec.js'
+import { AwakeWatch, suspendNote, type LivenessClock } from './liveness-clock.js'
+import { AgentLimitError, type LimitStop } from './limit-stop.js'
 import { AgentExecutionError, unknownUsage, normalizeAgentRequest, isBuiltinRole, type AgentExecutor, type AgentLimits, type AgentRequest, type AgentEvent, type AgentResult, type RuntimeProviderConfig } from './executor-types.js'
 import { WorkspaceTools } from './workspace-tools.js'
 import { ChatClient, record, type ChatMessage } from './compact/chat-client.js'
@@ -12,7 +14,7 @@ import { runCompactDeveloper } from './compact/developer.js'
 import { runCompactReviewer } from './compact/reviewer.js'
 
 type ApiProvider = Extract<RuntimeProviderConfig, { kind: 'openai-compatible' }>
-export interface OpenAICompatibleOptions { fetch?: typeof globalThis.fetch; env?: NodeJS.ProcessEnv; /** Test seams: the role budget used when the request carries none, and the compact idle bound. */ defaultTimeoutMs?: number; idleTimeoutMs?: number }
+export interface OpenAICompatibleOptions { fetch?: typeof globalThis.fetch; env?: NodeJS.ProcessEnv; /** Test seams: the role budget used when the request carries none, and the compact idle bound. */ defaultTimeoutMs?: number; idleTimeoutMs?: number; /** Time source of both bounds. */ clock?: LivenessClock; /** Test seam: the awake-time bounds this invocation runs under (0 = none). */ onLimits?: (limits: { totalLimitMs: number; idleLimitMs: number }) => void }
 export function parseStructuredText(text: string): Record<string, unknown> | undefined {
   try { return record(JSON.parse(text.trim().replace(/^```(?:json)?\s*\n/, '').replace(/\n```$/, ''))) } catch { return undefined }
 }
@@ -71,18 +73,26 @@ export class OpenAICompatibleExecutor implements AgentExecutor {
     // group role while it is still producing (observed: groups 1–2 verified
     // green, group 3 cut mid-patch, whole run failed). A genuine hang is the
     // idle watchdog's job: no tool call, reply or usage for IDLE_TIMEOUT_MS.
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const resetDeadline = (): void => { clearTimeout(timer); timer = timeoutMs > 0 ? setTimeout(() => controller.abort(new Error('Agent timeout')), timeoutMs) : undefined }
-    resetDeadline()
-    let lastActivity = Date.now()
-    const idle = (compact || request.idleTimeoutMs !== undefined) && idleTimeoutMs > 0 ? setInterval(() => { if (Date.now() - lastActivity > idleTimeoutMs) controller.abort(new Error('Agent idle timeout')) }, Math.min(15_000, Math.max(50, Math.floor(idleTimeoutMs / 4)))) : undefined
-    idle?.unref?.()
-    const onEvent = request.onEvent || idle ? (event: AgentEvent): void => { lastActivity = Date.now(); request.onEvent?.(event) } : undefined
+    // Both bounds count awake time (`AwakeWatch`): a suspended machine neither idles nor spends the budget.
+    const idleLimitMs = (compact || request.idleTimeoutMs !== undefined) && idleTimeoutMs > 0 ? idleTimeoutMs : 0
+    let limitStop: LimitStop | undefined
+    this.options.onLimits?.({ totalLimitMs: timeoutMs, idleLimitMs })
+    const watch = new AwakeWatch({
+      clock: this.options.clock, totalLimitMs: timeoutMs, idleLimitMs, unref: true,
+      onResume: resume => { try { request.onEvent?.({ kind: 'text', text: `\nThe machine was suspended for about ${Math.max(1, Math.round(resume.gapMs / 1000))} s; that time is not counted against this role's limits.\n` }) } catch { /* observer */ } },
+      onLimit: limit => {
+        limitStop = { reason: limit.kind === 'idle' ? 'idle_timeout' : 'total_timeout', limitMs: limit.limitMs, awakeMs: Math.round(limit.awakeMs), silentMs: Math.round(limit.silentSinceActivityMs), suspendedMs: Math.round(limit.suspendedMs), suspensions: limit.suspensions, ...(limit.kind === 'idle' ? { afterResume: limit.afterResume } : {}) }
+        controller.abort(new Error(limit.kind === 'idle' ? 'Agent idle timeout' : 'Agent timeout'))
+      },
+    })
+    const resetDeadline = (): void => watch.resetTotal()
+    const onEvent = request.onEvent || idleLimitMs ? (event: AgentEvent): void => { watch.activity(); request.onEvent?.(event) } : undefined
     const client = new ChatClient({ endpoint, headers, fetch: this.options.fetch ?? globalThis.fetch, signal: controller.signal, model: request.model, maxTokens: request.maxTokens, maxCostUsd: request.maxCostUsd, onEvent, thinking: request.thinking ?? 'off', ...(this.provider.supportsReasoningEffort && request.effort ? { reasoningEffort: request.effort } : {}), effortSupported: this.provider.supportsReasoningEffort === true })
     const contextWindowTokens = resolveContextWindow(this.provider)
     const maxOutputTokens = resolveOutputBudget(this.provider)
     let compactMode = false
     try {
+      watch.start()
       // Compact pipelines need the official workflow to drive; a plain role task
       // without an OpenSpec binding runs the guarded loop instead.
       if (compact && openspec) {
@@ -96,15 +106,19 @@ export class OpenAICompatibleExecutor implements AgentExecutor {
       ]
       const { text } = await runToolLoop({
         client, messages, tools: definitions, maxTurns: request.maxTurns ?? Number.POSITIVE_INFINITY, contextWindowTokens, ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }), onEvent, signal: controller.signal,
-        execute: async (name, args) => name === 'read_verification_evidence' && evidenceScope ? JSON.stringify(readVerificationEvidence(evidenceScope, args as Parameters<typeof readVerificationEvidence>[1])) : name === 'openspec_workflow' && openspec ? JSON.stringify(await openspec.execute(args as Parameters<OpenSpecTools['execute']>[0])) : toolset.execute(name, args),
+        // A host tool that returns is a sign of life as much as the model's next reply.
+        execute: async (name, args) => { try { return await (name === 'read_verification_evidence' && evidenceScope ? JSON.stringify(readVerificationEvidence(evidenceScope, args as Parameters<typeof readVerificationEvidence>[1])) : name === 'openspec_workflow' && openspec ? JSON.stringify(await openspec.execute(args as Parameters<OpenSpecTools['execute']>[0])) : toolset.execute(name, args)) } finally { watch.activity() } },
       })
       request.onEvent?.({ kind: 'text', text })
       return { text, usage: client.usage, structured: parseStructuredText(text) }
     } catch (error) {
       if (error instanceof AgentExecutionError) throw error
       if (controller.signal.aborted) {
-        const idled = (controller.signal.reason as Error | undefined)?.message === 'Agent idle timeout'
-        throw new AgentExecutionError(request.signal?.aborted ? 'Agent cancelled' : idled ? `Agent idle timeout: no tool call, reply or usage for ${Math.round(idleTimeoutMs / 60_000)} minutes` : `Agent timed out after ${Math.round(timeoutMs / 60_000)} minutes${compact ? ' on one task group' : ''}`, request.signal?.aborted ? 'aborted' : 'timeout', client.responses ? client.usage : unknownUsage())
+        const stopped = request.signal?.aborted ? undefined : limitStop
+        const idled = stopped?.reason === 'idle_timeout'
+        const usage = client.responses ? client.usage : unknownUsage()
+        if (!stopped) throw new AgentExecutionError(request.signal?.aborted ? 'Agent cancelled' : `Agent timed out after ${Math.round(timeoutMs / 60_000)} minutes${compact ? ' on one task group' : ''}`, request.signal?.aborted ? 'aborted' : 'timeout', usage)
+        throw new AgentLimitError((idled ? `Agent idle timeout: no tool call, reply or usage for ${Math.round(idleTimeoutMs / 60_000)} minutes` : `Agent timed out after ${Math.round(timeoutMs / 60_000)} minutes${compact ? ' on one task group' : ''}`) + suspendNote(stopped), 'timeout', stopped, usage)
       }
       // Host-driven OpenSpec calls fail with their own message; the graph repairs or reports it.
       if (compactMode && !(error instanceof TypeError)) throw new AgentExecutionError('Compact pipeline step failed: ' + (error instanceof Error ? error.message : String(error)), 'compact_step_failed', client.responses ? client.usage : unknownUsage())
@@ -112,6 +126,6 @@ export class OpenAICompatibleExecutor implements AgentExecutor {
       const code = (error as { cause?: { code?: unknown } }).cause?.code
       const diagnostic = typeof code === 'string' && /^(?:E[A-Z_]+|UND_ERR_[A-Z_]+)$/.test(code) ? ` (${code})` : ''
       throw new AgentExecutionError('OpenAI-compatible request failed' + diagnostic, 'provider_request_error', client.responses ? client.usage : unknownUsage())
-    } finally { clearTimeout(timer); if (idle) clearInterval(idle); request.signal?.removeEventListener('abort', abort) }
+    } finally { watch.stop(); request.signal?.removeEventListener('abort', abort) }
   }
 }

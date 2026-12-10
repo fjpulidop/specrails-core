@@ -46,7 +46,10 @@ export interface ExecutorRegistryOptions {
 export function createExecutorRegistry(input: RuntimeConfig, options: ExecutorRegistryOptions = {}): ExecutorRegistry {
   const config = validateRuntimeConfig(input, { registeredProviderIds: Object.keys(options.executors ?? {}) })
   const registry = new ExecutorRegistry()
-  for (const provider of config.providers) registry.register(provider.id, provider.kind === 'cli' ? new CliExecutor(provider.cli, options.cli) : new OpenAICompatibleExecutor(provider, options.openai))
+  // The launch retry is opt-in per run (`resilience.launchRetry`, capability `launchRetry`): a
+  // configuration without it keeps the earlier behaviour, where only a provider outage is waited for.
+  const cli: CliExecutorOptions = { ...options.cli, launchRetry: options.cli?.launchRetry ?? config.resilience?.launchRetry === true }
+  for (const provider of config.providers) registry.register(provider.id, provider.kind === 'cli' ? new CliExecutor(provider.cli, cli) : new OpenAICompatibleExecutor(provider, options.openai))
   for (const [id, executor] of Object.entries(options.executors ?? {})) registry.register(id, executor)
   return registry
 }

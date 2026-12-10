@@ -8,7 +8,8 @@ import { selectRoleRoute, type InvocationKind } from '../role-routing.js'
 import { hostLoadedWorkflowHeading, openSpecSkill, OPENSPEC_VERSION, OpenSpecTools, OpenSpecParticipationError, openSpecRepairPrompt } from '../openspec.js'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { frozenAcceptanceCriteria, pipelineStateDirectory, type PipelineContext } from '../../pipeline/pipeline-state.js'
+import { DEFAULT_VERIFICATION_TIMEOUT_MS, frozenAcceptanceCriteria, pipelineStateDirectory, type PipelineContext } from '../../pipeline/pipeline-state.js'
+import { toolIdleWindowMs } from '../cli-process.js'
 import type { ExecutorRegistry } from '../executors.js'
 import { effortInvocationFacts, effortSettlementNote, type EffortSettlement } from '../capabilities.js'
 import { AgentExecutionError, unknownUsage, type AgentEvent, type AgentEventRole, type AgentResult, type AgentRole, type RuntimeConfig, type RuntimeAgentConfig } from '../executor-types.js'
@@ -16,7 +17,11 @@ import { ROLE_INSTRUCTIONS_VERSION, repairInstructions } from '../prompts.js'
 import { asksBeforePlanning } from './clarifications.js'
 import type { WorkflowStepContext } from '../workflow-types.js'
 import { parseAgentObject } from './artifacts.js'
+import { reemitStructuredReply } from './reemit.js'
+import { limitStopOf, type LimitStop } from '../limit-stop.js'
 
+/** The CLI executors' idle limit when neither the turn nor the run configuration sets one. */
+const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000
 /** Executor failures that mean "this session cannot be continued", not "the role failed". */
 const SESSION_FALLBACK_CODES = new Set(['session_not_found', 'session_expired', 'session_unsupported'])
 
@@ -41,8 +46,10 @@ export interface InvokeOptions {
   idleTimeoutMs?: number
 }
 export type InvokeOutcome<T> =
-  | { ok: true; value: T; text: string; result: AgentResult }
-  | { ok: false; error: string; code?: string; failure?: typeof OPENSPEC_WORKFLOW_OMITTED }
+  /** `reemitted`: the accepted value is the role's reply re-emitted in its schema by the fresh read-only turn (evidence, capability `structuredReemit`). */
+  | { ok: true; value: T; text: string; result: AgentResult; reemitted?: true }
+  /** `limit`: the typed time or output limit that ended the turn, when one did (capability `limitReasons`). */
+  | { ok: false; error: string; code?: string; failure?: typeof OPENSPEC_WORKFLOW_OMITTED; limit?: LimitStop }
 /** The role ended its turn, and then its corrective turn, without the required OpenSpec workflow steps. */
 export const OPENSPEC_WORKFLOW_OMITTED = 'openspec_workflow_omitted'
 /** Validates and converts a role's reply. Throwing `Invalid|Expected|requires|Duplicate|malformed` requests one repair turn. */
@@ -73,6 +80,14 @@ const REPAIRABLE = /Invalid|Expected|requires|Duplicate|malformed/i
  */
 export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
   const { context, config, registry } = deps
+  // Capability `toolIdleWindow` (opt-in, `resilience.toolIdleWindow`): a role that runs the project's
+  // own checks inside its turn may stay silent as long as the longest configured check, plus a margin.
+  const longestCheckMs = Math.max(DEFAULT_VERIFICATION_TIMEOUT_MS, ...[...config.verification, ...(config.setup ?? [])].map(command => command.timeoutMs ?? 0))
+  const toolIdleTimeoutMs = (idleTimeoutMs: number | undefined): { toolIdleTimeoutMs?: number } => {
+    if (config.resilience?.toolIdleWindow !== true) return {}
+    const window = toolIdleWindowMs(idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS, longestCheckMs)
+    return window > 0 ? { toolIdleTimeoutMs: window } : {}
+  }
   const roots = [...context.repositories.map(repo => repo.path)].sort((a, b) => b.length - a.length)
   const relativize = (detail: string): string => {
     // Host logs read better with repository-relative paths; the tool call itself is unchanged.
@@ -141,6 +156,7 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
         } }),
         timeoutMs: extra.timeoutMs ?? config.limits?.timeoutMs,
         idleTimeoutMs: extra.idleTimeoutMs ?? config.limits?.idleTimeoutMs,
+        ...(toolIdleTimeoutMs(extra.idleTimeoutMs ?? config.limits?.idleTimeoutMs)),
         maxTokens: budget.maxTokens, maxCostUsd: budget.maxCostUsd,
         ...(config.guardrails ? { guardrails: config.guardrails } : {}),
         ...(extra.stance ? { stance: extra.stance } : {}),
@@ -228,18 +244,39 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
       // workflow reminder (and the reverse). Two extra turns at most.
       // Use the same provider session when possible; sessionless APIs receive the
       // complete original role prompt and existing artifacts, never another role.
-      const repaired = { workflow: false, format: false }
-      let current = result
+      // A reply that is still malformed after its repair turn gets one fresh read-only
+      // re-emit turn (reemit.ts) before the turn is declared invalid: it only re-emits
+      // that reply in the schema, and a verdict the reply does not state stays missing.
+      const repaired = { workflow: false, format: false, reemit: false }
+      let current = result, reemitted = false
       for (;;) {
         let problem: string, omitted: OpenSpecParticipationError | undefined
-        try { return evaluate(current) }
+        try { const outcome = evaluate(current); return reemitted && outcome.ok ? { ...outcome, reemitted: true } : outcome }
         catch (error) {
           problem = error instanceof Error ? error.message : String(error)
           omitted = error instanceof OpenSpecParticipationError ? error : undefined
           if (!omitted && !REPAIRABLE.test(problem)) return { ok: false, error: problem }
         }
         if (omitted && repaired.workflow) return omittedWorkflowFailure(role, problem, routed.get(current))
-        if (!omitted && repaired.format) return { ok: false, error: problem }
+        if (!omitted && repaired.format) {
+          const selected = routed.get(current)
+          // Several different results in one turn are ambiguous, not malformed: re-emitting the one
+          // the provider kept could accept a stub. Without a schema there is nothing to re-emit into.
+          if (config.resilience?.structuredReemit !== true || repaired.reemit || !structured || !options.outputSchema || !selected || /\bDuplicate structured results\b/.test(problem)) return { ok: false, error: problem }
+          repaired.reemit = true
+          note(role, `The ${role} reply was still not a valid result after its repair turn (${problem}); asking a fresh read-only session to re-emit that reply in the schema, with no new work.`)
+          const emitted = await reemitStructuredReply({ registry, role, step, selected, schema: options.outputSchema, reply: current.text, problem,
+            cwd: context.artifactRoot, allowedRoots: context.repositories.map(repo => repo.path), sessionId: current.sessionId,
+            timeoutMs: options.timeoutMs ?? config.limits?.timeoutMs, idleTimeoutMs: options.idleTimeoutMs ?? config.limits?.idleTimeoutMs,
+            onEvent: forward(options.stance === 'fixer' ? 'fixer' : role, true) })
+          if (!emitted.ok) {
+            note(role, `The re-emit turn could not produce a valid result (${emitted.reason}); the ${role} reply is invalid.`)
+            return { ok: false, error: problem }
+          }
+          routed.set(emitted.result, selected)
+          current = emitted.result; reemitted = true
+          continue
+        }
         repaired[omitted ? 'workflow' : 'format'] = true
         const repair = omitted
           ? openSpecRepairPrompt(workflow!.context, { missing: omitted.missing, steps: await workflow!.remainingSteps(omitted.missing) })
@@ -247,6 +284,7 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
         note(role, omitted
           ? `The ${role} ended its turn without required OpenSpec steps (missing ${omitted.missing.join(', ')}); giving it one corrective turn that names each missing step before accepting the result.`
           : `The ${role} reply was not a valid result (${problem}); asking the same session to resend it.`)
+        reemitted = false
         current = await execute(role, step,
           current.sessionId ? repair : (options.fallbackPrompt ?? options.prompt) + '\n' + repair,
           structured, { ...timers, kind: 'repair', resumeSessionId: current.sessionId, outputSchema: options.outputSchema,
@@ -261,7 +299,8 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
       // A usage-limit refusal stops an independent step without a completion, so the host can
       // wait for the reset (or move the role to another provider) and resume this same step.
       if (deps.propagateInterruptions && error instanceof AgentExecutionError && isProviderLimitError(error.code, error.message)) throw error
-      return { ok: false, error: error instanceof Error ? error.message : String(error), ...(error instanceof AgentExecutionError ? { code: error.code } : {}) }
+      const limit = limitStopOf(error)
+      return { ok: false, error: error instanceof Error ? error.message : String(error), ...(error instanceof AgentExecutionError ? { code: error.code } : {}), ...(limit ? { limit } : {}) }
     }
   }
 }

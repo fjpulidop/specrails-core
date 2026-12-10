@@ -83,7 +83,7 @@ For an authenticated endpoint, add `"apiKeyEnv":"MY_MODEL_API_KEY"` to its provi
 
 The configuration schema is [agent-runtime.schema.json](../schemas/agent-runtime.schema.json). `validateRuntimeConfig()` also checks relationships such as role-to-provider references and the review floors. Runtime configuration is separate from Desktop-owned profiles; it does not translate legacy profile routing into programmatic phases.
 
-The [integration contract](../integration-contract.json) is schema 5.20, API 1, legacy workflow 7 and role instructions 19. Its CLI operation catalog includes every machine operation, including offline `evaluate`; `help` is a presentation operation. This source also advertises engine 2, JSON definitions and the implemented piece catalog. Hosts must inspect the selected runtime's capabilities: older retained runtimes still report engine 1 and an empty piece catalog. Source capability support does not establish publication or rollout acceptance.
+The [integration contract](../integration-contract.json) is schema 5.21, API 1, legacy workflow 7 and role instructions 19. Its CLI operation catalog includes every machine operation, including offline `evaluate`; `help` is a presentation operation. This source also advertises engine 2, JSON definitions and the implemented piece catalog. Hosts must inspect the selected runtime's capabilities: older retained runtimes still report engine 1 and an empty piece catalog. Source capability support does not establish publication or rollout acceptance.
 
 Legacy resume identity is protected by `definitionFingerprint()` and `implementationWorkflowDefinition()`. The fingerprint fixture covers both normal and compact-developer transition budgets against the actual node descriptors, preserving declaration order, effects, retries and exits. Keep that fixture unchanged during additive engine work; existing runs must continue through their retained original runtime package.
 
@@ -188,6 +188,8 @@ Run and resume emit JSON lines: `workflow-event` (the durable ledger events; a s
 | `reviewTriage: 2` | A review `role-turn` (read role with `approved` and `issues`) moves issues the run cannot act on (host-only checks, regenerated lockfiles, frozen artifacts, criteria the person withdrew, and since version 2 findings the reviewer marked `[advice]` or `[out-of-scope]`) to the person's notes (`output.reviewNotes`) and re-judges a rejection made only of them once (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#role-turn), contract 5.17) |
 | `environmentRepairSignal: 1` | A failed `verify` output carries `environmentFailure: true` when the failure that survives the host's own repair is still environmental, so a host recipe can verify again after a correction role repaired the environment without changing the candidate (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#verify)) |
 | `machineInstalls: 1` | A blocker may name the exact machine-wide install (`install`, `tool`); with `machineInstalls: 'ask'` a write `role-turn` or `verify` asks the person once through an ordinary question interrupt (structured `options` and `data.kind: 'machine-install'`), the host runs the approved install outside the run and answers `installed`, and the node runs again (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#role-turn), contract 5.17) |
+| `verificationReverify: 1` | `verify` accepts `reverifyVars` and `personReverifyVars`: a recipe that sends a red result back on purpose names the `$vars` it sets to that result's receipt id; the requested visit does not count toward the no-progress stop when it fails the same way (at most three requests per identical failure) and a pass is recorded as `requested`, with who asked. Only a var listed in `personReverifyVars` (set from a person's own answer) lets a pass of a test the change owns through; any other request leaves it `intermittent` (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#verify)). Announced separately from `verificationFlakyConfirm` because the param was added after it |
+| `requirementTraceUntestable: 1` | `requirement-trace` accepts `untestableFrom`: requirements the author declared untestable are listed as `declaredUntestable` (outcome `attention`), never as a gap and never clean (see [docs/engine-v2/pieces.md](engine-v2/pieces.md#requirement-trace)). Announced separately from `requirementTrace` because the param was added after it |
 | `unlimitedTurns: 1` | A role or engine without `maxTurns` runs with no turn limit (Claude gets no `--max-turns`; Codex, Gemini, Kimi and OpenAI-compatible loops stop counting). Older Cores applied a default of 100. Timeouts and cost budgets still bound the run |
 | `scopedRecovery: 1` | `runtime recovery --context <json> --stdin` (see [Scoped recovery API](#scoped-recovery-api)) |
 | `hostBlockers: 1` | The `verify` piece classifies host preconditions and environment failures before a correction round, repairs the environment once, and exposes a structured `blocker` (`kind`, `reason`, `command`, `args`, `cwd`, `requiredAction`) in its output; `hostBlockers: true` adds the `blocked` outcome and `end.blockerFrom` copies the blocker into `completion.blocker` |
@@ -227,6 +229,8 @@ This is a conservative text diagnostic over the last 16,000 characters of captur
 Verification failures return to the fixer. `limits.maxAttempts` bounds fixer invocations (default: 3), after which Core blocks with `Implementation correction limit reached`. An explicit resume grants a fresh budget. If the fixer repeatedly reports no defect, inspect the quoted verification evidence before resuming; rerunning an unchanged command cannot correct a diagnostic false positive.
 
 A verification command without its own `timeoutMs` runs for at most 15 minutes (`DEFAULT_VERIFICATION_TIMEOUT_MS`): tests, lint and type checks. An admitted proposal that runs a repository script (an acceptance check such as an uncached container build, migrations and a restart) gets 60 minutes (`ACCEPTANCE_SCRIPT_TIMEOUT_MS`). Either way, a command that prints nothing for 5 minutes is stopped (`SPECRAILS_VERIFY_IDLE_TIMEOUT_MS`, guardrail `verify-idle-timeout`).
+
+Both bounds count the time the machine was awake. A machine that sleeps in the middle of a suite did not let it run for that long, so the suspended time is left out, the silence bound restarts at the resume, and the live log says so (`[specrails] the machine was suspended for about …`). A command stopped by a bound carries a typed `limit` on its command receipt (`reason`: `total_timeout`, `idle_timeout` or `deadline_exhausted`, with `limitMs`, `awakeMs`, `suspendedMs` and `suspensions`), and any command that ran across a sleep carries `suspendedMs`. The reason of a time-limit stop does not claim a re-run will stop the same way: the same stop comes from a suite slower than its limit, from a hang and from a machine busy with other work.
 
 ## Environment facts
 
@@ -402,7 +406,7 @@ Every OpenSpec requirement has a stable id and tests claim the requirements they
 
 | Location | Content |
 | --- | --- |
-| `<backlogRoot>/.specrails/pipeline/<runId>/spec-trace.json` | `{schemaVersion:1, generatedAt, changes, evidence: "receipt", receiptId, requirements, demonstrated[{id, name, tests}], undemonstrated[{id, name, reason, tests}], untagged[{tag, repositoryId, file, line, form}], touched, touchedUndemonstrated, scannedFiles}`. Desktop shows "Requirements demonstrated `demonstrated.length`/`requirements`" from it. |
+| `<backlogRoot>/.specrails/pipeline/<runId>/spec-trace.json` | `{schemaVersion:1, generatedAt, changes, evidence: "receipt", receiptId, requirements, demonstrated[{id, name, tests}], undemonstrated[{id, name, reason, tests}], untagged[{tag, repositoryId, file, line, form}], touched, touchedUndemonstrated, scannedFiles, truncated}` (`truncated`, since contract 5.21: a repository holds more test files than the scan bound of 20,000, or a test file was unreadable or larger than 1 MiB, so an absent tag may sit in a file that was not read). Desktop shows "Requirements demonstrated `demonstrated.length`/`requirements`" from it. |
 | `runtime-result.specTrace` (engine 1 `runtime run`/`resume`) | The same report, or `null` before the first passing verification. |
 
 **From the CLI or CI.**
@@ -480,7 +484,7 @@ A run that ends `failed` or `blocked` reports why in one typed record, so a host
 | `provider_unavailable` | The provider's service, or the network to it, failed for a moment and kept failing through the CLI executor's retries (contract 5.17): Codex's `workspace routing discovery failed` or `timed out`, `stream disconnected before completion`, `exceeded retry limit, last status: 5xx`, an overloaded API, a reset connection. Nothing about the work is wrong. `detail` names the provider's words; `resumablePhase` reruns the same step. A host continues the run after a short wait |
 | `environment` | The host environment cannot run verification: credentials, toolchain, a failing setup command, non-deterministic generated output, edits outside the scope |
 | `blocked` | A configured limit stopped the run: baseline characterization, attempt or budget limits, a reviewer rejecting the same change |
-| `timeout` | The total execution or active-duration limit elapsed, or a verification command hit its total or silence limit (`detail` names which) |
+| `timeout` | The total execution or active-duration limit elapsed, or a verification command hit its total or silence limit (`detail` names which). Limits count awake time: machine sleep is left out and named in `detail` |
 | `tool_inactivity` | The agent produced no tool call, reply or usage within the idle limit |
 | `crash` | The provider process, endpoint, lease or storage failed under the run |
 | `incomplete_tasks` | The run ended with approved tasks still unticked (a stall or an exhausted implementation budget). `incompleteTasks` (contract 5.15) names them, at most 20 |
@@ -496,9 +500,116 @@ A role turn that ends without its required OpenSpec steps is never failed at onc
 
 `write_artifact` takes the change-relative path (`proposal.md`, `design.md`, `specs/<capability>/spec.md`, `tasks.md`). It also accepts the repository-relative (`openspec/changes/<change>/proposal.md`) or absolute spelling of the same file of this change. A refused call says what to send instead: missing content, an artifact over 256 KB, or the accepted paths.
 
-A provider CLI that fails on a transient outage of its own service before its turn did any work (no tool call or reply was streamed) is re-run by the CLI executor after 15 s and again after 45 s, and the role's live output says so (`codex service unavailable (…); retrying in 15 s`). A turn that already did work is never re-run by the executor. When the outage outlasts the waits, the executor fails with error code `provider_unavailable` and the run is classified `provider_unavailable`, not `crash`. A usage limit (`provider_limit`) or a signed-out CLI (`environment`, including Codex's `workspace routing discovery unauthorized`) is never treated as an outage.
+A provider CLI invocation that fails before the provider did any work is re-run by the CLI executor after 15 s and again after 45 s (the outage case always; the dead-launch case when the run's configuration sets `resilience.launchRetry`, see [Resilience switches](#resilience-switches)), and the role's live output says so (`codex service unavailable (…); retrying in 15 s`, `claude stopped before doing any work (exit 1, no diagnostic); launch retry 1 of 2 in 15 s`). This is the launch retry (capability `launchRetry`), and the executor is the only layer that owns it. Two cases are re-run:
 
-A fatal argument or configuration error (a run that never started) carries no classification. The capability is announced as `failureClassification: 4` by `runtime api` and as `agentRuntime.failureClassification` in `integration-contract.json` (since schema 5.8; version 2 in 5.15, version 3 with `workflow_protocol` in 5.16, version 4 with `provider_unavailable` in 5.17). The change is additive: a host that does not know the field ignores it, and an older Core never emits it.
+- a transient outage of the provider's own service that refused the turn (no model turn, no tool call started);
+- a provider process that died at launch without reporting a failure in its own protocol: no model turn, no tool call started, no reply text, no output token, no failure event and no terminal result. A failed MCP bridge handshake and an exit with no diagnostic are this case.
+
+"No work" is read from the invocation's own stream record, never from the error text, so the retry is safe for a write role too: such an invocation cannot have changed the candidate. A turn that did any work is never re-run by the executor, and neither is a deterministic failure: a usage limit (`provider_limit`), a signed-out CLI, a configuration problem (a missing key, an untrusted project configuration that is the error and not Codex's start-up warning) or a failure the provider reported in its protocol. When the outage outlasts the waits the executor fails with error code `provider_unavailable` (classified `provider_unavailable`, not `crash`) and the message gains the sentence `The provider stayed unavailable through N retries.`, which the engine's node retry reads so it does not wait for the same outage again; when a launch keeps failing it fails with `launch_failed`. The failure message otherwise keeps its form (`<provider> execution failed (exit N). <diagnostic>`), so `kind` stays what an older host maps. A signed-out CLI now fails with error code `provider_auth` and a configuration problem with `provider_configuration`, with the same message as before. `CliExecutor` option `launchRetry: false` keeps only the outage retry.
+
+A fatal argument or configuration error (a run that never started) carries no classification. The capability is announced as `failureClassification: 5` by `runtime api` and as `agentRuntime.failureClassification` in `integration-contract.json` (since schema 5.8; version 2 in 5.15, version 3 with `workflow_protocol` in 5.16, version 4 with `provider_unavailable` in 5.17, version 5 with the typed cause below). The change is additive: a host that does not know the field ignores it, and an older Core never emits it.
+
+### Typed stop record
+
+Since `failureClassification: 5` the failure record also carries the typed cause: `code`, `nodeId`, `attempt`, `retryable` and `actor`. `kind` stays the coarse family; a host that ignores the new fields loses nothing.
+
+Every run that is not running, whatever its status, also carries one stop record (capability `stopRecord`): `runtime-result.stop`, and the same record from `stopOfRun(directory)` for a later reader. It covers `failed`, `blocked`, `interrupted`, `cancelled`, `paused` and `succeeded`:
+
+```json
+{ "code": "idle_timeout", "nodeId": "developer", "attempt": 1, "retryable": true, "actor": "host", "detail": "Agent produced no output for 900000 ms (idle timeout)" }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `code` | One value of the closed list below |
+| `nodeId` | The node path (engine 2) or step id (engine 1): the failing or interrupted node, the end node, or the node that asks |
+| `attempt` | The physical attempt of that node's visit |
+| `retryable` | Running the same step again, with nothing changed by a person, can succeed. `unknown` is never retryable |
+| `actor` | Who has to act for the work to go on: `engine` (nobody, the run finished), `host` (the host can continue on its own: resume, recover, re-run the step), `provider` (the provider's service has to recover; the host waits and retries), `person` (a person must decide or repair something) |
+| `cause` | The raw error code when it is another word than `code` (`timeout`, `provider_spawn_error`, `owner_lost`), or `text:<kind>` when no typed code existed and the cause was read from the run's sentences |
+| `reason` | An end node's declared reason, or a pause reason, passed through verbatim (at most 600 characters) |
+| `detail` | One bounded sentence for display. Never parse it |
+
+| `code` | When | `actor` | `retryable` |
+| --- | --- | --- | --- |
+| `succeeded` | The run reached a success end | engine | no |
+| `question` | The run waits for a person's answer, approval or gate | person | no |
+| `host_task` | The run waits for an effect only the host can perform | host | no |
+| `paused` | A requested pause; `reason` is the pause reason | host | yes |
+| `idle_timeout` | The provider went silent for the idle limit, a tool-call window included | host | yes |
+| `total_timeout` | A role turn reached its total execution limit (error code `timeout`) | host | yes |
+| `output_limit` | The provider's output passed the transport's cap | host | yes |
+| `max_turns` | The provider reached the configured turn limit | person | no |
+| `provider_unavailable` | The provider's service, or the network to it, failed for a moment | provider | yes |
+| `provider_execution_error` | The provider failed after its turn had started work, for no reason Core can type (also the API executor's `provider_request_error`) | provider | yes |
+| `incomplete_response` | The provider exited without a final result | provider | yes |
+| `provider_limit` | A usage, rate or quota limit; retryable after the reset | provider | yes |
+| `provider_auth` | The provider CLI is signed out or its credentials expired | person | no |
+| `provider_configuration` | A deterministic configuration failure: CLI not installed, missing key, unsupported capability or limit, untrusted project configuration | person | no |
+| `launch_failed` | The invocation failed before any work and kept failing through the launch retries | provider | yes |
+| `invalid_role_output` | The reply did not match the role's schema after the repair turn and the re-emit turn | host | yes |
+| `workflow_protocol` | The role skipped its required OpenSpec steps, also after the corrective turn | host | yes |
+| `definition_invalid` | The definition, a parameter, an expression, a template or a piece outcome is invalid | host | no |
+| `engine_error` | An engine invariant failed (missing completion, corrupt storage, terminal conflict), a piece met a state its tooling should never produce (`openspec_invalid_output`, `invalid_piece_output`), or a reply to an interrupt was not acceptable (`invalid_resume`) | host | no |
+| `lease_lost` | Another owner took the run, or the owning process died mid-attempt | host | yes |
+| `recover_required` | An interrupted write attempt needs `--recover` before the run continues | host | yes |
+| `cancelled_by_signal` | The owning process was told to stop | host | no |
+| `cancelled_by_person` | Cancellation was requested through `runtime cancel` | person | no |
+| `budget_exhausted` | The run's own budget (tokens, cost, active duration, transitions) is spent | person | no |
+| `retry_exhausted` | The visit used every physical attempt the definition allows | person | no |
+| `verification_failed` | The change does not pass verification (also the verify node's own stop after three identical failures on an unchanged candidate, `cause: "verification_no_progress"`), or a node requires the verified, reviewed candidate and there is none or it is another one (`unverified`, `unverified_candidate`, `candidate_changed`) | person | no |
+| `verification_environment` | Verification cannot run in this environment | person | no |
+| `verification_timeout` | A verification command reached its own limit | host | yes |
+| `host_blocker` | A role or the host reported a precondition only the host or the person can repair; also a failed OpenSpec command (`openspec_command_failed`), a failed host task (`host_task_failed`) and a derivation with no change to derive (`empty_change_set`) | person | no |
+| `budget_stop` | A recipe budget stopped the run (the end node declares it, or its id ends in `exhausted` or names a `budget`) | person | no |
+| `scope_decision` | The run stopped for a person's scope decision (end node `scope-decision`) | person | no |
+| `policy_end` | Another deliberate policy end the recipe declares, or a decider that stopped on its own no-progress bound (`cause: "no_progress"`) | person | no |
+| `recipe_end` | A failure end with no typed code: `nodeId` is the end node and `reason` its sentence | person | no |
+| `unknown` | No documented signal explains the stop. Never continue it automatically | person | no |
+
+The record is a pure function of what the run already stored: what it waits for, a success end, the end node's own declaration, the run-level typed error, then the failing or interrupted attempt's typed error. Text is read only where a provider CLI reports its cause as a sentence and nothing typed exists (a limit, a sign-in, a configuration problem, an outage), and for a run whose error is a sentence without a code (engine 1, a piece that threw a plain error); the second case is marked `cause: "text:<kind>"`. The engine's own facts are never guessed: the stopping process records who cancelled and which engine limit ended the run, and writes the record on the run's `workflow_failed` or `workflow_cancelled` event (`payload.stop`), so the ledger alone answers why.
+
+A write node that a limit or a lost lease cut mid-work stays `interrupted`, as before, and resuming it still needs an authorized recovery. Its record now names the cause and is `retryable: true` with `actor: "host"`, so a host can continue it without a person. A deterministic cause (`provider_auth`, `provider_configuration`) never becomes retryable because the run was interrupted.
+
+Every error code a piece can end its node with has a stop code (a test fails for one that has none), so a node that failed with no route is recorded with its `nodeId`, its `attempt` and the piece's own message in `detail`; the raw code is in `cause`. A code Core does not know still keeps the node and the attempt, with `code: "unknown"`.
+
+An end node's completion may carry `stopCode` (`budget_stop`, `scope_decision`, `policy_end`, `recipe_end`, `host_blocker`, `verification_failed`, `budget_exhausted`); it then decides `code`. Without it the end node's id is the recipe's identifier of the end and its reason is passed through unparsed.
+
+### Node retry
+
+A node's `retry` object declares the engine's retry: `maxAttempts` (default 2 for a node that calls a provider, else 1), `backoffMs` (default 5000, doubled per attempt) and `retryOn`. The default `retryOn` is unchanged (`idle_timeout`, `provider_request_error`), so a definition that says nothing behaves as before. Since capability `nodeRetryCodes` a definition may also list the codes a provider CLI really fails with: `provider_unavailable`, `provider_execution_error`, `incomplete_response`. An outage is waited for by one layer only: a `provider_unavailable` whose message ends with `The provider stayed unavailable through N retries.` already used the CLI executor's own waits and is not retried by the node; one that cut a turn after it did work was not retried by the executor, and a read node that lists the code runs that turn again. A usage limit the provider only words (`provider_execution_error` with the limit sentence) is not retried either.
+
+- Only a `read` node is retried. Its failed attempt left nothing behind, so the next attempt is a fresh full turn with the same request, never a shortened re-ask.
+- A `write` node that fails mid-work is never re-run by the engine, whatever its `retry` lists.
+- A deterministic failure is never retried, whatever the definition lists: a signed-out CLI, a configuration problem, an unsupported capability, a spent turn or budget limit.
+- `launch_failed` is never retried by a node and is not accepted in `retryOn`: the executor's launch retry already retried it, so one failure is never retried by two layers.
+- The bound is per visit and stored in the ledger: a resume replays a retried node from its committed attempts and never spends another one.
+
+### Structured replies
+
+A role's structured reply is validated by the host on every provider. Three steps stand between a malformed reply and an `invalid` turn:
+
+1. On Codex the role's schema also constrains a resumed turn when the installed CLI lists `--output-schema` for `codex exec resume` (probed once per process; `runtime capabilities` reports `schemaOnResume: true` for such a transport). An older CLI resumes unconstrained, as before.
+2. One repair turn in the role's own session (unchanged).
+3. One fresh re-emit turn (capability `structuredReemit`, only when the run's configuration sets `resilience.structuredReemit`; without it the reply is `invalid` after step 2, as before). A new session with read access, no role instructions, no artifact access and no OpenSpec binding is given the invalid reply and must re-emit it in the schema, with no new work. It answers `{"impossible": [...], "result": {...}}`: a value the reply does not state, or states outside an enumeration, goes in `impossible` and the reply stays invalid. The host then checks that every verdict of the re-emitted object, at any depth, is in the reply it came from: every boolean (`true` or `false`), number and enumerated string, and the length of every list, because a dropped finding or an invented score decides a review as much as `approved` does. When the reply is a JSON object, a value is grounded by the same value at the same place in it and a list by a list of the same length there. A top-level value may also be grounded by the reply's text: a boolean needs the reply to state it (`approved: true`) and nowhere to state the opposite, an enumerated value needs that exact word and no other value of the same enumeration, a number needs that number. A list in a reply that is not JSON cannot be counted and is never grounded. The role's own validation still decides, and no value is coerced. An accepted re-emitted value is flagged on the node output (`evidenceFlags: ["structured_reemit"]`). The turn is on the record: a line in the run log, its usage, and a provider invocation with `kind: "repair"` and the route reason `Fresh read-only re-emit of an invalid structured reply`.
+
+A turn that submitted several different structured results is ambiguous rather than malformed and is not re-emitted. A re-emit turn that itself fails (a provider outage, a transport without a read-only mode) leaves the reply invalid with its own cause, error code `invalid_role_output`.
+
+### Resilience switches
+
+Three recovery behaviours of a role turn are opt-in, so a host that does not ask for them gets exactly the behaviour of a Core that predates them. They live in the runtime configuration and each is announced by a capability of the same name in `runtime api`:
+
+```json
+{ "resilience": { "launchRetry": true, "structuredReemit": true, "toolIdleWindow": true } }
+```
+
+| Switch | Capability | Effect when `true` |
+| --- | --- | --- |
+| `launchRetry` | `launchRetry: 1` | The CLI executor also re-runs (15 s, 45 s) an invocation whose provider process died before any work, for read and write roles; when spent, the step fails with `launch_failed`. Without it only a provider outage is waited for. |
+| `structuredReemit` | `structuredReemit: 1` | A structured reply still invalid after its repair turn gets the one fresh read-only re-emit turn described under [Structured replies](#structured-replies). An accepted re-emitted value is flagged on the `role-turn` output as `evidenceFlags: ["structured_reemit"]`. |
+| `toolIdleWindow` | `toolIdleWindow: 1` | While a tool call a CLI role started has produced no further output, the silence limit is the longest configured verification or setup command timeout (default 15 min) plus 2 min, at most 60 min, instead of the plain idle limit. See [Time and output limits of a role turn](#time-and-output-limits-of-a-role-turn). |
+
+An older Core rejects the unknown `resilience` key, so a host sends a switch only when the capability is advertised. Every switch defaults to `false`. The typed error codes `provider_auth` and `provider_configuration`, the typed stop record and the awake-time limits are not switches: they change no outcome of a run that was not asleep.
 
 ## Route overrides
 
@@ -566,6 +677,39 @@ The reviewer may anchor a finding to a place in the change with `acceptance.find
 | `limits.maxCostUsd` | Accepted by the built-in Claude executor through its native dollar limit; rejected by built-in Codex and OpenAI-compatible executors |
 
 Do not configure `maxCostUsd` for a mixed-provider run unless every selected custom executor can enforce the requested cap. An observed token limit cannot guarantee that an opaque CLI stops before spending those tokens. Provider spend is accounted the moment each call returns, so a pause or failure after a call never loses it. Unknown usage stays `null`; known spend is tracked as a lower bound, never fabricated as zero. Local endpoints can report zero cost, but absent billing data remains unknown.
+
+### Time and output limits of a role turn
+
+Every limit that can end a role turn counts awake time and has a typed cause.
+
+| Limit | Default | `AgentExecutionError.code` | `limit.reason` |
+|---|---|---|---|
+| Idle: no output (CLI) or no tool call, reply or usage (OpenAI-compatible) | 15 min for CLI providers | `idle_timeout` (CLI), `timeout` (OpenAI-compatible) | `idle_timeout` |
+| Idle while a tool call is in flight | the idle limit, unless the caller passes a longer tool window (hard ceiling 60 min) | `idle_timeout` | `tool_idle_timeout` |
+| Total execution | none for CLI providers unless `timeoutMs` is set | `timeout` | `total_timeout` |
+| Buffered stdout of one CLI turn | 8 MiB | `output_limit` | `output_limit` |
+| Stdout streamed by a truncating CLI turn | 256 MiB | `output_limit` | `stream_limit` |
+
+The tool window is installed only when the run's configuration sets [`resilience.toolIdleWindow`](#resilience-switches): the role invoker then passes the longest configured verification or setup command timeout plus 2 min, and the CLI executor marks each tool call the provider's stream announces. Without the switch no tool call is tracked and a silent turn ends with `limit.reason: idle_timeout` exactly as before.
+
+The codes are the ones hosts already map; the finer cause is `AgentLimitError.limit` (`limitStopOf(error)`), with the limit's value, the awake and silent time counted, and `suspendedMs` / `suspensions` when machine sleep was seen. The error message says the same in words.
+
+**Machine sleep.** Limits are measured by a ticker that never lets more than five seconds pass between two observations while the host runs (`AwakeWatch`, `src/agent-runtime/liveness-clock.ts`). An observation that arrives more than ten seconds after its timer was due means the host was suspended: that gap is not counted as elapsed or silent time, and the silence window restarts, because a provider needs a moment to notice the network is back. Where the timer clock itself stands still during sleep, the divergence from the wall clock reports the same resume. A machine that keeps dozing cannot keep a hung turn alive for ever: awake silence since the last real output is capped at twice the idle limit. `CliProcessOptions.onLimitEvent` reports each resume as `suspended_resume`, and `CliProcessResult.suspendedMs` / `suspensions` record it on a turn that completed. The clock is injectable (`CliProcessOptions.clock`, `OpenAICompatibleOptions.clock`, `executeVerificationCommand(…, { clock })`); `manualLivenessClock()` drives it in tests and sleep fixtures.
+
+**Tool calls.** A role that runs a long check inside its turn prints nothing while the check runs. `CliProcessOptions.liveness` hands the transport a control: `toolStarted()` marks the line just read as the start of a tool call, and until the next output line the silence limit is `toolIdleTimeoutMs`. `toolIdleWindowMs(idleTimeoutMs, longestCheckMs)` derives that window from the longest check the project allows plus a two-minute margin, never shorter than the idle limit and never longer than 60 minutes; without a known check it is the idle limit, so a stuck tool is not waited for longer than before. What each transport can signal:
+
+| Transport | Tool start | Tool end |
+|---|---|---|
+| Claude Code CLI (`stream-json`) | `assistant` message with a `tool_use` block | not reported as such; the next line (the `user` tool result or the next message) closes the window |
+| Codex CLI (`--json`) | `item.started` for shell, MCP, function and file-change items | not parsed as a tool end; the next line (normally `item.completed`) closes the window |
+| Gemini CLI (`stream-json`) | `tool_use` event | not parsed; the next line closes the window |
+| Kimi CLI print mode | assistant message with `tool_calls` | not reported; the next line closes the window |
+| Kimi ACP | `session/update` tool calls arrive as lines, so they reset the idle limit; the ACP transport does not mark tool starts today | same |
+| OpenAI-compatible | the host runs the tools: the tool event and the tool's return both reset the idle limit | the tool's return |
+
+The window is bound to output, not to a tool-end event, so stderr noise does not close it and any stdout line does. A turn stopped inside the window reports `tool_idle_timeout`.
+
+**Output cap.** By default a turn whose stdout exceeds 8 MiB ends with `output_limit`; every line read until then has reached `onLine`, so usage and the session id are kept. A caller that takes its totals from `onLine` can pass `outputOverflow: 'truncate'`: every line still reaches `onLine`, and the buffered result keeps the first whole lines (about 1 MiB) and a rolling tail of whole lines, so the session line and the terminal result line survive (`stdoutTruncated`, `stdoutDroppedBytes`, event `output_truncated`). A single line larger than the cap, or more than 256 MiB in one turn, still ends the turn, typed.
 
 ## Embed and extend
 

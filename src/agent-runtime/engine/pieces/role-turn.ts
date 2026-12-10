@@ -4,6 +4,9 @@ import { Ajv2020 } from 'ajv/dist/2020.js'
 import { withScopeDefault } from '../../change-scope.js'
 import { resolveRoleDescriptor } from '../../config.js'
 import { AgentExecutionError } from '../../executor-types.js'
+import { AgentLimitError } from '../../limit-stop.js'
+import type { RequirementTraceContext } from '../../prompts.js'
+import { isRequirementTrace } from './requirement-trace.js'
 import type { VerificationCommand } from '../../../pipeline/pipeline-state.js'
 import { createRoleInvoker } from '../../graph/roles.js'
 import { admitVerificationProposals } from '../../verification-proposals.js'
@@ -249,8 +252,9 @@ export async function executeRoleTurn(deps: PieceDependencies, params: JsonObjec
   const verification = descriptor.access === 'write' ? hostVerificationPlan(deps, context, params) : undefined
   const adopted = adoptedVerificationOutputs(context.state.$outputs)
   const derivation = roleId === 'reviewer' ? committedDerivation(context.state.$outputs) : undefined
+  const requirementTrace = roleId === 'reviewer' ? committedRequirementTrace(context.state.$outputs, before?.hash ?? null) : undefined
   const projectRules = roleId === 'architect' || roleId === 'reviewer' ? projectRulesContext(deps.context) : undefined
-  const full = roleInstructions(descriptor, deps.context, openspec?.[roleId]?.change, { definition: stance && roleId === 'developer' ? deps.config.rolePrompts?.fixer : descriptor.prompt, ...(stance && roleId === 'developer' ? { stance } : {}), verification, ...(adopted.length ? { adoptedOutputs: adopted } : {}), ...(derivation ? { derivation } : {}), ...(projectRules ? { projectRules } : {}) }) + '\n## Current workflow task\n' + task
+  const full = roleInstructions(descriptor, deps.context, openspec?.[roleId]?.change, { definition: stance && roleId === 'developer' ? deps.config.rolePrompts?.fixer : descriptor.prompt, ...(stance && roleId === 'developer' ? { stance } : {}), verification, ...(adopted.length ? { adoptedOutputs: adopted } : {}), ...(derivation ? { derivation } : {}), ...(requirementTrace ? { requirementTrace } : {}), ...(projectRules ? { projectRules } : {}) }) + '\n## Current workflow task\n' + task
   const result = await invoke(roleId, deps.stepContext(context), { prompt: previous ? task : full, ...(previous ? { resumeSessionId: previous, fallbackPrompt: full } : {}),
     ...(stance ? { stance } : {}), ...(fixerEngine ? { agentOverride: fixerEngine } : {}), ...(artifacts ? { artifacts } : {}),
     structured: schema !== undefined, lenient: options.normalizeStructuredOutput !== undefined, outputSchema: schema, timeoutMs: params.timeoutMs as number | undefined, idleTimeoutMs: params.idleTimeoutMs as number | undefined }, (output, responseText) => {
@@ -259,7 +263,8 @@ export async function executeRoleTurn(deps: PieceDependencies, params: JsonObjec
     return normalized
   })
   if (!result.ok) {
-    if (result.code) throw new AgentExecutionError(result.error, result.code)
+    // A limit keeps its typed cause (which limit, awake time, suspension) on the way to the stop record.
+    if (result.code) throw result.limit ? new AgentLimitError(result.error, result.code, result.limit) : new AgentExecutionError(result.error, result.code)
     // A skipped OpenSpec workflow keeps its own code so the run is diagnosed as a
     // workflow-protocol failure, not an unknown invalid reply.
     const code = result.failure ?? (schema ? 'invalid_role_output' : 'role_failed')
@@ -287,8 +292,31 @@ export async function executeRoleTurn(deps: PieceDependencies, params: JsonObjec
     if (descriptor.access === 'read') await memory.put(['review', 'notes'], finalKey, { roleId, candidateHash: before?.hash ?? null,
       text: boundedText(result.text, 4000), lastAttemptId: context.frame.attemptId })
   })
-  return { outcome: 'next', output: { candidateHash: deps.executionSnapshot(context).candidate?.hash ?? null, text: boundedText(result.text), ...(result.value ? { structured: json(result.value) } : {}) },
+  return { outcome: 'next', output: { candidateHash: deps.executionSnapshot(context).candidate?.hash ?? null, text: boundedText(result.text), ...(result.value ? { structured: json(result.value) } : {}),
+      // Every shortcut is named: the accepted value came from the fresh read-only re-emit turn (capability `structuredReemit`).
+      ...(result.reemitted ? { evidenceFlags: [STRUCTURED_REEMIT_FLAG] } : {}) },
     history: [historyEntry(context, result.text)], ...(params.sessionContinuity !== 'none' && !fixerEngine && session ? { session: { sessionId: session.sessionId, identity: session.identity } } : {}) }
+}
+
+/** Evidence flag of a role output whose structured value was re-emitted by the fresh read-only turn. */
+export const STRUCTURED_REEMIT_FLAG = 'structured_reemit'
+
+/**
+ * The host-computed requirement trace of the candidate under review (capability `requirementTrace`):
+ * the committed `requirement-trace` output measured on exactly this candidate, a receipt-mode
+ * trace before a static one. A trace of another candidate is dropped, so the reviewer never reads
+ * a stale one as current.
+ */
+export function committedRequirementTrace(outputs: Record<string, JsonValue | undefined>, candidateHash: string | null): RequirementTraceContext | undefined {
+  let found: RequirementTraceContext | undefined
+  for (const output of Object.values(outputs)) {
+    if (!isRequirementTrace(output) || typeof output.mode !== 'string' || !output.requirements || !Array.isArray(output.incomplete)) continue
+    if (candidateHash === null || output.candidateHash !== candidateHash) continue
+    const receipt = output.receipt && typeof output.receipt === 'object' && !Array.isArray(output.receipt) && typeof output.receipt.id === 'string' ? output.receipt.id : null
+    const trace: RequirementTraceContext = { summary: String(output.summary).slice(0, 8000), status: String(output.status), mode: output.mode === 'receipt' ? 'receipt' : 'static', receiptId: receipt }
+    if (!found || (trace.mode === 'receipt' && found.mode !== 'receipt')) found = trace
+  }
+  return found
 }
 
 /** The coverage report a committed `derive-change` output carries (its derivation.json), for the reviewer. */

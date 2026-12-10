@@ -331,16 +331,19 @@ describe('compact pipeline helpers', () => {
 
 describe('compact role timeout', () => {
   it('defaults to 45 minutes for compact pipelines and keeps an explicit or free-loop timeout', async () => {
-    const seen: number[] = []
+    // The bounds are no longer one long timer each: they count awake time on a short ticker
+    // (see openai-executor.test.ts for the firing), so the defaults are read where they are set.
+    const seen: Array<{ totalLimitMs: number; idleLimitMs: number }> = []
     const fetch: typeof globalThis.fetch = async () => reply({ content: 'done' })
-    const spy = vi.spyOn(globalThis, 'setTimeout')
+    const onLimits = (limits: { totalLimitMs: number; idleLimitMs: number }): void => { seen.push(limits) }
     const openspec = { context: { change: 'x' } } as unknown as AgentRequest['openspec']
-    await new OpenAICompatibleExecutor(provider, { fetch }).execute(request({ openspec })).catch(() => undefined)
-    await new OpenAICompatibleExecutor({ ...provider, agentLoop: 'free' }, { fetch }).execute(request({ openspec })).catch(() => undefined)
-    await new OpenAICompatibleExecutor(provider, { fetch }).execute(request({ openspec, timeoutMs: 60_000 })).catch(() => undefined)
-    for (const call of spy.mock.calls) if (typeof call[1] === 'number' && call[1] >= 60_000) seen.push(call[1])
-    spy.mockRestore()
-    expect(seen).toEqual(expect.arrayContaining([45 * 60_000, 15 * 60_000, 60_000]))
+    await new OpenAICompatibleExecutor(provider, { fetch, onLimits }).execute(request({ openspec })).catch(() => undefined)
+    await new OpenAICompatibleExecutor({ ...provider, agentLoop: 'free' }, { fetch, onLimits }).execute(request({ openspec })).catch(() => undefined)
+    await new OpenAICompatibleExecutor(provider, { fetch, onLimits }).execute(request({ openspec, timeoutMs: 60_000 })).catch(() => undefined)
+    expect(seen.map(limits => limits.totalLimitMs)).toEqual([45 * 60_000, 15 * 60_000, 60_000])
+    // Only a compact pipeline (or an explicit request) has an idle bound; the free loop has none by default.
+    expect(seen[0]!.idleLimitMs).toBeGreaterThan(0)
+    expect(seen[1]!.idleLimitMs).toBe(0)
   })
 })
 

@@ -91,7 +91,7 @@ function uniqueKeys(commands: RuntimeConfig['verification'], list: string): void
 }
 export function validateRuntimeConfig(input: unknown, options: { registeredProviderIds?: string[] } = {}): RuntimeConfig {
   const config = object(input, '$')
-  keys(config, ['schemaVersion', 'enabled', 'providers', 'agents', 'roles', 'fixer', 'limits', 'verification', 'setup', 'approvalBeforeArchive', 'baselineOnTouch', 'review', 'architect', 'rolePrompts', 'efficiency', 'guardrails'], '$')
+  keys(config, ['schemaVersion', 'enabled', 'providers', 'agents', 'roles', 'fixer', 'limits', 'verification', 'setup', 'approvalBeforeArchive', 'baselineOnTouch', 'review', 'architect', 'rolePrompts', 'efficiency', 'guardrails', 'resilience'], '$')
   if (config.schemaVersion !== 1) fail('schemaVersion', 'expected 1')
   if (config.enabled !== undefined && typeof config.enabled !== 'boolean') fail('enabled', 'expected boolean')
   if (!Array.isArray(config.providers)) fail('providers', 'expected an array')
@@ -201,6 +201,13 @@ export function validateRuntimeConfig(input: unknown, options: { registeredProvi
       if (verification.maxConcurrency !== undefined && positive(verification.maxConcurrency, 'efficiency.verification.maxConcurrency') > 4) fail('efficiency.verification.maxConcurrency', 'maximum 4')
     }
   }
+  let resilience: RuntimeConfig['resilience']
+  if (config.resilience !== undefined) {
+    const policy = object(config.resilience, 'resilience')
+    keys(policy, ['launchRetry', 'structuredReemit', 'toolIdleWindow'], 'resilience')
+    for (const key of ['launchRetry', 'structuredReemit', 'toolIdleWindow']) if (policy[key] !== undefined) boolean(policy[key], `resilience.${key}`)
+    resilience = { ...policy } as RuntimeConfig['resilience']
+  }
   let guardrails: RuntimeConfig['guardrails']
   if (config.guardrails !== undefined) {
     try { guardrails = validateGuardrailSettings(config.guardrails) }
@@ -256,6 +263,7 @@ export function validateRuntimeConfig(input: unknown, options: { registeredProvi
     ...(review === undefined ? {} : { review }),
     ...(architect === undefined ? {} : { architect }),
     ...(guardrails === undefined ? {} : { guardrails }),
+    ...(resilience === undefined ? {} : { resilience }),
     ...(fixer === undefined ? {} : { fixer }),
   }
 }

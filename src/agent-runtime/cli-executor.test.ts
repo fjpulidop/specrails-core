@@ -3,10 +3,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { buildCliInvocation, CliExecutor, cliToolEvents, parseCliOutput } from './cli-executor.js'
+import { buildCliInvocation, CliExecutor, cliToolEvents, diedAtLaunch, failedBeforeWork, parseCliOutput, TRANSIENT_RETRY_DELAYS_MS } from './cli-executor.js'
+import { AgentLimitError, limitStopOf } from './limit-stop.js'
+import { classifyStop, isProviderLimitError } from './failure-classification.js'
 import { agentProcessEnvironment, cliProcessEnvironment, runCliProcess, windowsKimiInvocation, type CliProcessRunner } from './cli-process.js'
 import { AgentExecutionError, type AgentRequest, type CliProvider } from './executor-types.js'
-import { classifyFailure } from './failure-classification.js'
+import { classifyFailure, outageRetriesSpent } from './failure-classification.js'
+import { createExecutorRegistry } from './executors.js'
 import { GEMINI_READONLY_POLICY } from './gemini-policy.js'
 
 const temporary: string[] = []
@@ -55,7 +58,9 @@ describe('four CLI execution contracts', () => {
     const error = await new CliExecutor('codex', { runProcess, transientRetryDelaysMs: [1, 1] }).execute(request()).catch((caught: unknown) => caught)
     expect(runProcess).toHaveBeenCalledTimes(3)
     expect(error).toBeInstanceOf(AgentExecutionError)
-    expect(error).toMatchObject({ code: 'provider_unavailable', message: 'codex execution failed (exit 1). workspace routing discovery failed' })
+    // The message says this layer already waited, so the engine's node retry does not wait for the same outage again.
+    expect(error).toMatchObject({ code: 'provider_unavailable', message: 'codex execution failed (exit 1). workspace routing discovery failed The provider stayed unavailable through 2 retries.' })
+    expect(outageRetriesSpent('provider_unavailable', (error as Error).message)).toBe(true)
     expect(classifyFailure({ status: 'failed', recentFailures: [{ nodePath: 'architect', status: 'failed', error: { code: 'provider_execution_error', message: (error as Error).message } }] }))
       .toMatchObject({ kind: 'provider_unavailable', phase: 'architect', resumablePhase: 'architect', confidence: 'high', detail: expect.stringContaining('codex: workspace routing discovery failed') })
   })
@@ -479,5 +484,239 @@ describe('Claude usage limits in CLI runs', () => {
     const stdout = jsonl(limitEvent('rejected'), { type: 'result', subtype: 'success', is_error: true, result: "You've hit your session limit · resets 3am (Europe/Madrid)" })
     const failure = new CliExecutor('claude', { runProcess: streaming(stdout, 1) }).execute(request())
     await expect(failure).rejects.toMatchObject({ code: 'provider_limit', message: expect.stringContaining(`usage limit reached (five_hour window, resets ${new Date(1791368400_000).toISOString()})`) })
+  })
+})
+
+describe('launch retry (capability launchRetry): one policy, owned by the executor', () => {
+  const died = (stderr = '', exitCode = 1, stdout = '') => ({ stdout, stderr, exitCode })
+  const fast = { transientRetryDelaysMs: [1, 1] as const, launchRetry: true }
+
+  it('reads "no work" from the invocation record, not from the error text', () => {
+    const nothing = { exitCode: 1, turns: 0, toolCalls: 0, replyChunks: 0, outputTokens: null, reportedFailure: false, terminal: false }
+    expect(failedBeforeWork(nothing)).toBe(true)
+    expect(diedAtLaunch(nothing)).toBe(true)
+    // Any sign of work, or a clean exit, is not a launch failure.
+    for (const work of [{ turns: 1 }, { toolCalls: 1 }, { replyChunks: 1 }, { outputTokens: 12 }, { exitCode: 0 }]) expect(failedBeforeWork({ ...nothing, ...work })).toBe(false)
+    expect(failedBeforeWork({ ...nothing, outputTokens: 0 })).toBe(true)
+    // The provider said why in its own protocol: that is its answer, not a process that died.
+    expect(diedAtLaunch({ ...nothing, reportedFailure: true })).toBe(false)
+    expect(diedAtLaunch({ ...nothing, terminal: true })).toBe(false)
+    expect(TRANSIENT_RETRY_DELAYS_MS).toEqual([15_000, 45_000])
+  })
+
+  it.each(['claude', 'codex', 'gemini', 'kimi'] as const)('re-runs a %s process that died before any work, for a write role too, then succeeds', async provider => {
+    const runProcess = vi.fn<CliProcessRunner>(async (invocation) => {
+      // Capability probes of the read-only transports are not role invocations.
+      if (invocation.args.includes('--help')) return { stdout: '--admin-policy --agent-file', stderr: '', exitCode: 0 }
+      return died()
+    })
+    let launches = 0
+    const runner: CliProcessRunner = async (invocation, options) => {
+      if (invocation.args.includes('--help')) return runProcess(invocation, options)
+      return ++launches === 1 ? runProcess(invocation, options) : { stdout: fixtures[provider], stderr: '', exitCode: 0 }
+    }
+    const events: Array<{ kind: string; text?: string }> = []
+    const result = await new CliExecutor(provider, { runProcess: runner, ...fast }).execute(request({ role: 'developer', onEvent: event => events.push(event) }))
+    expect(result.text).toBe('done')
+    expect(launches).toBe(2)
+    expect(events).toContainEqual(expect.objectContaining({ kind: 'text', text: expect.stringContaining(`${provider} stopped before doing any work (exit 1, no diagnostic); launch retry 1 of 2`) }))
+  })
+
+  it('types a launch that keeps failing as launch_failed after exactly two retries, with the message older readers know', async () => {
+    const runProcess = vi.fn<CliProcessRunner>(async () => died())
+    const error = await new CliExecutor('claude', { runProcess, ...fast }).execute(request()).catch((caught: unknown) => caught)
+    expect(runProcess).toHaveBeenCalledTimes(3)
+    expect(error).toBeInstanceOf(AgentExecutionError)
+    expect(error).toMatchObject({ code: 'launch_failed', message: 'claude execution failed (exit 1). The provider did not report a diagnostic.' })
+    const signals = { status: 'failed', recentFailures: [{ nodePath: 'architect', status: 'failed', attempt: 1, error: { code: 'launch_failed', message: (error as Error).message } }] }
+    // An older host still reads the version-4 family; a newer one reads the typed cause.
+    expect(classifyFailure(signals)).toMatchObject({ kind: 'crash', resumablePhase: 'architect', code: 'launch_failed', retryable: true, actor: 'provider' })
+    expect(classifyStop(signals)).toMatchObject({ code: 'launch_failed', nodeId: 'architect', attempt: 1 })
+  })
+
+  it('re-runs a Codex start whose only diagnostic is the project-configuration warning (the bridge handshake failed behind it)', async () => {
+    const warning = 'warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to enable it.\nError: MCP client for `specrails_openspec` failed to start: handshake failed'
+    const runProcess = vi.fn<CliProcessRunner>().mockResolvedValueOnce(died(warning)).mockResolvedValueOnce({ stdout: fixtures.codex, stderr: '', exitCode: 0 })
+    await expect(new CliExecutor('codex', { runProcess, ...fast }).execute(request())).resolves.toMatchObject({ text: 'done' })
+    expect(runProcess).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['a signed-out CLI', 'Not logged in · Please run /login', 'provider_auth'],
+    ['an untrusted project configuration', 'Untrusted project-local configuration is disabled. Run `codex exec --trust` to enable it.', 'provider_configuration'],
+    ['a missing key', 'Error: MOONSHOT_API_KEY is not set', 'provider_configuration'],
+  ] as const)('never waits for %s: it would fail the same way, later', async (_name, stderr, code) => {
+    const runProcess = vi.fn<CliProcessRunner>(async () => died(stderr))
+    const error = await new CliExecutor('codex', { runProcess, ...fast }).execute(request()).catch((caught: unknown) => caught)
+    expect(runProcess).toHaveBeenCalledTimes(1)
+    expect(error).toMatchObject({ code })
+    expect(classifyStop({ status: 'failed', error: { code, message: (error as Error).message } })).toMatchObject({ code, retryable: false, actor: 'person' })
+  })
+
+  it('never waits for a usage limit the provider only words, and keeps the code its readers match', async () => {
+    const runProcess = vi.fn<CliProcessRunner>(async () => died("You've hit your usage limit. Try again at 3am."))
+    const error = await new CliExecutor('codex', { runProcess, ...fast }).execute(request()).catch((caught: unknown) => caught) as AgentExecutionError
+    expect(runProcess).toHaveBeenCalledTimes(1)
+    expect(error.code).toBe('provider_execution_error')
+    expect(isProviderLimitError(error.code, error.message)).toBe(true)
+    expect(classifyStop({ status: 'interrupted', error: { code: error.code, message: error.message } })).toMatchObject({ code: 'provider_limit', retryable: true })
+  })
+
+  it('never re-runs an invocation whose tool call had started, whatever it says afterwards', async () => {
+    const runProcess = vi.fn<CliProcessRunner>(async (_invocation, options) => {
+      options.onLine?.(JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: 'npm run migrate' } }))
+      return died('', 1)
+    })
+    await expect(new CliExecutor('codex', { runProcess, ...fast }).execute(request())).rejects.toMatchObject({ code: 'provider_execution_error' })
+    expect(runProcess).toHaveBeenCalledTimes(1)
+    // The same for an outage sentence: a started tool call may have written something.
+    const outage = vi.fn<CliProcessRunner>(async (_invocation, options) => {
+      options.onLine?.(JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: 'npm run migrate' } }))
+      return { stdout: jsonl({ type: 'turn.failed', error: { message: 'stream disconnected before completion' } }), stderr: '', exitCode: 1 }
+    })
+    await expect(new CliExecutor('codex', { runProcess: outage, ...fast }).execute(request())).rejects.toMatchObject({ code: 'provider_unavailable' })
+    expect(outage).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not treat a failure the provider reported in its protocol as a launch failure', async () => {
+    const reported = vi.fn<CliProcessRunner>(async () => ({ stdout: jsonl({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'Tool permission denied' }), stderr: '', exitCode: 1 }))
+    await expect(new CliExecutor('claude', { runProcess: reported, ...fast }).execute(request())).rejects.toMatchObject({ code: 'provider_execution_error' })
+    expect(reported).toHaveBeenCalledTimes(1)
+  })
+
+  it('is opt-in: an executor that was not asked for it fails a dead launch at once, with the earlier code', async () => {
+    const runProcess = vi.fn<CliProcessRunner>(async () => died())
+    await expect(new CliExecutor('claude', { runProcess, transientRetryDelaysMs: [1, 1] }).execute(request())).rejects.toMatchObject({ code: 'provider_execution_error' })
+    expect(runProcess).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps only the outage retry when the launch retry is switched off', async () => {
+    const runProcess = vi.fn<CliProcessRunner>(async () => died())
+    await expect(new CliExecutor('claude', { runProcess, ...fast, launchRetry: false }).execute(request())).rejects.toMatchObject({ code: 'provider_execution_error' })
+    expect(runProcess).toHaveBeenCalledTimes(1)
+    const outage = vi.fn<CliProcessRunner>(async () => ({ stdout: jsonl({ type: 'turn.failed', error: { message: 'workspace routing discovery failed' } }), stderr: '', exitCode: 1 }))
+    await expect(new CliExecutor('codex', { runProcess: outage, ...fast, launchRetry: false }).execute(request())).rejects.toMatchObject({ code: 'provider_unavailable' })
+    expect(outage).toHaveBeenCalledTimes(3)
+  })
+
+  it('stops waiting for a launch retry when the run is cancelled', async () => {
+    const controller = new AbortController()
+    const runProcess = vi.fn<CliProcessRunner>(async () => { setTimeout(() => controller.abort(), 5); return died() })
+    await expect(new CliExecutor('claude', { runProcess, transientRetryDelaysMs: [60_000], launchRetry: true }).execute(request({ signal: controller.signal }))).rejects.toMatchObject({ code: 'aborted' })
+    expect(runProcess).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the typed limit of a turn a time or output limit ended', async () => {
+    const limit = { reason: 'tool_idle_timeout' as const, limitMs: 900_000, suspendedMs: 0, suspensions: 0, toolInFlight: true }
+    const runProcess: CliProcessRunner = async () => { throw new AgentLimitError('Agent produced no output for 900000 ms (idle timeout)', 'idle_timeout', limit) }
+    const error = await new CliExecutor('claude', { runProcess }).execute(request()).catch((caught: unknown) => caught)
+    expect(error).toMatchObject({ code: 'idle_timeout' })
+    expect(limitStopOf(error)).toEqual(limit)
+  })
+})
+
+describe('opt-in wiring of the executor (capabilities launchRetry and toolIdleWindow)', () => {
+  const config = (resilience?: Record<string, boolean>) => ({ schemaVersion: 1 as const, enabled: true, providers: [{ id: 'claude', kind: 'cli' as const, cli: 'claude' as const }],
+    agents: { architect: { provider: 'claude' }, developer: { provider: 'claude' }, reviewer: { provider: 'claude' } }, verification: [], ...(resilience ? { resilience } : {}) })
+
+  it('gives the registry the launch retry only when the run configuration asks for it', async () => {
+    for (const [resilience, launches, code] of [[undefined, 1, 'provider_execution_error'], [{ launchRetry: false }, 1, 'provider_execution_error'], [{ structuredReemit: true }, 1, 'provider_execution_error'], [{ launchRetry: true }, 3, 'launch_failed']] as const) {
+      const runProcess = vi.fn<CliProcessRunner>(async () => ({ stdout: '', stderr: '', exitCode: 1 }))
+      const registry = createExecutorRegistry(config(resilience), { cli: { runProcess, transientRetryDelaysMs: [1, 1] } })
+      await expect(registry.get('claude').execute(request())).rejects.toMatchObject({ code })
+      expect(runProcess).toHaveBeenCalledTimes(launches)
+    }
+  })
+
+  it('installs no tool tracking and no tool window unless the request carries one', async () => {
+    const seen: Array<Parameters<CliProcessRunner>[1]> = []
+    const runProcess: CliProcessRunner = async (_invocation, options) => { seen.push(options); return { stdout: fixtures.claude, stderr: '', exitCode: 0 } }
+    await new CliExecutor('claude', { runProcess }).execute(request())
+    expect(seen[0]).not.toHaveProperty('liveness')
+    expect(seen[0]).not.toHaveProperty('toolIdleTimeoutMs')
+    expect(seen[0]!.idleTimeoutMs).toBe(15 * 60_000)
+  })
+
+  it('marks each tool call the stream announces when the request carries a tool window', async () => {
+    let started = 0
+    const tool = { type: 'assistant', message: { id: 'tool', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }] } }
+    const runProcess: CliProcessRunner = async (_invocation, options) => {
+      expect(options.toolIdleTimeoutMs).toBe(17 * 60_000)
+      options.liveness!({ toolStarted: () => { started++ }, activity: () => {} })
+      for (const line of (jsonl(tool) + fixtures.claude).trim().split('\n')) options.onLine?.(line)
+      return { stdout: jsonl(tool) + fixtures.claude, stderr: '', exitCode: 0 }
+    }
+    await expect(new CliExecutor('claude', { runProcess }).execute(request({ toolIdleTimeoutMs: 17 * 60_000 }))).resolves.toMatchObject({ text: 'done' })
+    expect(started).toBe(1)
+  })
+
+  it('says a resume after machine sleep in the role log without failing the turn', async () => {
+    const texts: string[] = []
+    const runProcess: CliProcessRunner = async (_invocation, options) => {
+      options.onLimitEvent?.({ type: 'suspended_resume', gapMs: 8 * 60_000, suspendedMs: 8 * 60_000, suspensions: 1 })
+      return { stdout: fixtures.claude, stderr: '', exitCode: 0 }
+    }
+    await expect(new CliExecutor('claude', { runProcess }).execute(request({ onEvent: event => { if (event.kind === 'text') texts.push(event.text ?? '') } }))).resolves.toMatchObject({ text: 'done' })
+    expect(texts.join('')).toContain('suspended for about 8 min')
+  })
+
+  it('rejects a malformed tool window like any other limit', async () => {
+    const runProcess = vi.fn<CliProcessRunner>(async () => ({ stdout: fixtures.claude, stderr: '', exitCode: 0 }))
+    const registry = createExecutorRegistry(config(), { cli: { runProcess } })
+    await expect(registry.execute('claude', request({ toolIdleTimeoutMs: -1 }))).rejects.toMatchObject({ code: 'invalid_limit' })
+    expect(runProcess).not.toHaveBeenCalled()
+  })
+})
+
+describe('Codex structured output on a resumed turn (capability schemaOnResume)', () => {
+  const RESUME_HELP = 'Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]\n  --json --config --model --skip-git-repo-check'
+  function codex(resumeHelp: string) {
+    const launches: Array<{ args: string[]; schema?: unknown }> = []
+    const runProcess: CliProcessRunner = async invocation => {
+      if (invocation.args[0] === '--help') return { stdout: 'Usage: codex [OPTIONS]\n  -c, --config <key=value>', stderr: '', exitCode: 0 }
+      if (invocation.args.join(' ') === 'exec resume --help') return { stdout: resumeHelp, stderr: '', exitCode: 0 }
+      if (invocation.args[0] === 'debug' || invocation.args[0] === '--version') return { stdout: '', stderr: 'unsupported', exitCode: 2 }
+      const index = invocation.args.indexOf('--output-schema')
+      launches.push({ args: invocation.args, ...(index >= 0 ? { schema: JSON.parse(readFileSync(invocation.args[index + 1]!, 'utf8')) } : {}) })
+      return { stdout: jsonl({ type: 'item.completed', item: { type: 'agent_message', text: '{"approved":true}' } }, { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }), stderr: '', exitCode: 0 }
+    }
+    const home = mkdtempSync(path.join(tmpdir(), 'codex-home-')); temporary.push(home)
+    return { launches, executor: new CliExecutor('codex', { runProcess, env: { PATH: '/nowhere', HOME: home } }) }
+  }
+  const outputSchema = { type: 'object', required: ['approved'], properties: { approved: { type: 'boolean' }, note: { type: 'string' } } }
+
+  it('passes the schema on resume when the installed CLI lists the flag', async () => {
+    const { launches, executor } = codex(RESUME_HELP + ' --output-schema <FILE>')
+    const result = await executor.execute(request({ role: 'reviewer', outputSchema, resumeSessionId: 'thread-1' }))
+    expect(result.structured).toEqual({ approved: true })
+    const args = launches[0]!.args
+    expect(args.slice(0, 2)).toEqual(['exec', 'resume'])
+    // The flag precedes the positional session id and prompt marker.
+    expect(args.indexOf('--output-schema')).toBeLessThan(args.indexOf('thread-1'))
+    expect(args.slice(-2)).toEqual(['thread-1', '-'])
+    // Codex strict output: every key required, optional ones nullable.
+    expect(launches[0]!.schema).toMatchObject({ required: ['approved', 'note'], additionalProperties: false })
+  })
+
+  it('resumes unconstrained, as before, when the installed CLI lacks the flag or cannot be probed', async () => {
+    for (const help of [RESUME_HELP, 'error: unrecognized subcommand']) {
+      const { launches, executor } = codex(help)
+      await executor.execute(request({ role: 'reviewer', outputSchema, resumeSessionId: 'thread-1' }))
+      expect(launches[0]!.args).not.toContain('--output-schema')
+      expect(launches[0]!.args.slice(0, 2)).toEqual(['exec', 'resume'])
+    }
+  })
+
+  it('still constrains a fresh turn whatever the resume transport supports', async () => {
+    const { launches, executor } = codex(RESUME_HELP)
+    await executor.execute(request({ role: 'reviewer', outputSchema }))
+    expect(launches[0]!.args).toContain('--output-schema')
+    expect(launches[0]!.args[1]).not.toBe('resume')
+  })
+
+  it('builds the resume argv with and without a schema file', () => {
+    const base = { role: 'reviewer', cwd: '/repo', allowedRoots: ['/repo'], prompt: 'Review', resumeSessionId: 'thread-9' } as AgentRequest
+    expect(buildCliInvocation('codex', base, { codexSchemaFile: '/tmp/schema.json' }).args.slice(-4)).toEqual(['--output-schema', '/tmp/schema.json', 'thread-9', '-'])
+    expect(buildCliInvocation('codex', base).args).not.toContain('--output-schema')
   })
 })

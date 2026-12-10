@@ -67,6 +67,24 @@ describe('traceSpecs', () => {
     write('node_modules/pkg/index.test.js', '// spec: search/sort-order\n')
   })
 
+  it('says when the scan is truncated instead of silently reporting a requirement as untested', () => {
+    const complete = traceSpecs({ specsRoot: root, repositories: [{ id: 'app', root }], testsPassed: true })
+    expect(complete.truncated).toBe(false)
+    expect(complete.scannedFiles).toBe(2)
+    // Two test files, a bound of one: the second file's tag is never read.
+    const bounded = traceSpecs({ specsRoot: root, repositories: [{ id: 'app', root }], testsPassed: true, maxFiles: 1 })
+    expect(bounded).toMatchObject({ truncated: true, scannedFiles: 1 })
+    expect(bounded.undemonstrated.map(item => item.id)).toEqual(['search/sort-order'])
+    expect(renderTraceReport(bounded)).toContain('the scan was truncated')
+    expect(traceSpecs({ specsRoot: root, repositories: [{ id: 'app', root }], maxFiles: 2 }).truncated).toBe(false)
+    // A test file too large to read may hold tags too.
+    write('src/huge.test.ts', '// spec: search/sort-order\n' + 'x'.repeat(1_048_577))
+    expect(traceSpecs({ specsRoot: root, repositories: [{ id: 'app', root }] }).truncated).toBe(true)
+    // A reported test file that does not exist is not a truncation.
+    rmSync(path.join(root, 'src/huge.test.ts'))
+    expect(traceSpecs({ specsRoot: root, repositories: [{ id: 'app', root }], testFiles: [{ repositoryId: 'app', file: 'src/missing.test.ts' }] }).truncated).toBe(false)
+  })
+
   it('reports two of three demonstrated across two languages when one file is not run', () => {
     const report = traceSpecs({ specsRoot: root, repositories: repositories(), receipt: { id: 'r1', commands: [passing(['run', 'vitest', 'src/search.test.ts'])] }, reaches: literalReaches })
     expect(traceSummary(report)).toBe('Requirements demonstrated 2/3')
