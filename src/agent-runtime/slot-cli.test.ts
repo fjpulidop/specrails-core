@@ -149,7 +149,10 @@ built('specrails-core slot run (compiled CLI)', () => {
     expect(result.status, result.stderr).toBe(3)
   })
 
-  it('keeps the slot while the command of a SIGKILLed wrapper runs, and frees it when the command ends', async () => {
+  // POSIX: the command runs in its own process group and outlives a SIGKILLed wrapper.
+  // Windows (libuv puts non-detached children in a kill-on-close job object): the
+  // command dies with the wrapper, so the slot frees at once (test below).
+  it.skipIf(process.platform === 'win32')('keeps the slot while the command of a SIGKILLed wrapper runs, and frees it when the command ends', async () => {
     declare('alpha')
     const go = path.join(root, 'go'), done = path.join(root, 'done')
     const script = `const fs = require('fs'); const tick = setInterval(() => { if (fs.existsSync(${JSON.stringify(go)})) { fs.writeFileSync(${JSON.stringify(done)}, 'x'); clearInterval(tick); clearTimeout(limit) } }, 25); const limit = setTimeout(() => process.exit(0), 60000)`
@@ -170,6 +173,19 @@ built('specrails-core slot run (compiled CLI)', () => {
       expect(owner('alpha')).toMatchObject({ pid: process.pid })
       lease.release()
     } finally { writeFileSync(go, 'x') }
+  })
+
+  it.runIf(process.platform === 'win32')('on Windows a SIGKILLed wrapper takes its command with it and the slot frees at once', async () => {
+    declare('alpha')
+    const wrapper = start(['alpha', '--label', 'killed wrapper', '--', ...node('setTimeout(() => process.exit(0), 60000)')])
+    await until(() => owner('alpha')?.childPid !== undefined)
+    const childPid = owner('alpha')!.childPid!
+    wrapper.kill('SIGKILL')
+    await exited(wrapper)
+    await until(() => { try { process.kill(childPid, 0); return false } catch { return true } })
+    const lease = await acquireSlots(['alpha'], { root, env: {}, pollMs: 50 })
+    expect(owner('alpha')).toMatchObject({ pid: process.pid })
+    lease.release()
   })
 
   it.skipIf(process.platform === 'win32')('forwards a termination signal to the command and releases the slot', async () => {

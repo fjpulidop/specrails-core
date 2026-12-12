@@ -67,7 +67,7 @@ Hosts declare classes in this layout:
 - Once its command has started, the command's process group lives (POSIX).
 - On Windows, which has no process groups: the command lives, or a process it started directly.
 
-So a wrapper killed with SIGKILL while its command runs keeps the slot, and the slot is freed only when the command is gone too. A dead holder, a slot directory left without an owner for 30 s, and a dead waiter's ticket are reclaimed by the next waiter or by `slot release --stale`. A record from another host that shares the home directory is never judged.
+So on POSIX a wrapper killed with SIGKILL while its command runs keeps the slot, and the slot is freed only when the command is gone too. On Windows, Node puts the command in a job object that closes with the wrapper, so a killed wrapper takes its command with it and the slot frees at once; either way the slot is held exactly while the command runs. A dead holder, a slot directory left without an owner for 30 s, and a dead waiter's ticket are reclaimed by the next waiter or by `slot release --stale`. A record from another host that shares the home directory is never judged.
 
 **Queue.** Every waiter writes a ticket. Ticket names are fixed-width (time, pid, sequence), so sorting them gives arrival order. A waiter takes a free slot only when its position among the live tickets is below the number of free slots. Slots therefore go out first come, first served, whatever the timing of wake-ups.
 
