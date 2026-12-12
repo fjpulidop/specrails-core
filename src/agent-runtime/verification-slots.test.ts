@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -77,6 +77,24 @@ describe('acquireVerificationSlot', () => {
     const release = await acquireVerificationSlot({ root: path.join(root, 'none'), slots: 0 })
     release()
     expect(existsSync(path.join(root, 'none'))).toBe(false)
+  })
+
+  it('queues verifications in arrival order on the same root, in the layout older Cores read', async () => {
+    const first = await acquireVerificationSlot({ root, slots: 1 })
+    // An older Core reads slot-<n>/owner.json for pid, host and since only.
+    expect(JSON.parse(readFileSync(path.join(root, 'slot-0', 'owner.json'), 'utf8'))).toMatchObject({ pid: process.pid, host: os.hostname(), since: expect.any(String) })
+    const order: string[] = []
+    const waits: string[] = []
+    const second = acquireVerificationSlot({ root, slots: 1, pollMs: 20, onWait: () => waits.push('second') }).then(release => { order.push('second'); return release })
+    const third = acquireVerificationSlot({ root, slots: 1, pollMs: 20, onWait: () => waits.push('third') }).then(release => { order.push('third'); return release })
+    await new Promise(r => setTimeout(r, 80))
+    expect(waits).toEqual(['second', 'third'])
+    expect(readdirSync(path.join(root, 'queue')).filter(name => name.endsWith('.json'))).toHaveLength(2)
+    first()
+    ;(await second)()
+    ;(await third)()
+    expect(order).toEqual(['second', 'third'])
+    expect(readdirSync(path.join(root, 'queue')).filter(name => name.endsWith('.json'))).toEqual([])
   })
 
   it('finds a real live holder and its own process ancestry with the default probes', async () => {

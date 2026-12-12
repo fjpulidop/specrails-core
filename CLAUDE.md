@@ -16,7 +16,7 @@ Agent workflow engine for specrails-desktop: a deterministic installer that rend
 ```
 bin/specrails-core.mjs        npm bin shim → dist/installer/cli.js
 src/installer/
-  cli.ts                      single dispatcher: init, install-framework, swap-current, assemble, pipeline, rules, runtime
+  cli.ts                      single dispatcher: init, install-framework, swap-current, assemble, pipeline, rules, runtime, slot
   commands/                   init + offline framework lifecycle
   phases/                     prereqs, provider detection, scaffold (provider rendering), manifest, install-config
   util/                       fs, exec, git, registry, install transaction, logger
@@ -24,7 +24,7 @@ src/pipeline/pipeline-state.ts  pipeline journal, gates and verification receipt
 src/agent-runtime/            runtime: workflow engine, graph nodes/roles, executors, compact loop, recovery, CLI, project rules inventory (.specrails/rules.json)
 src/shared/                   helpers shared by the CLIs (argument parsing, Specrails home, secret redaction)
 templates/                    implement/retry commands, provider settings, Kimi runner (roles are runtime-defined, never templated)
-integration-contract.json     Desktop ⇄ Core contract (schemaVersion 5.22)
+integration-contract.json     Desktop ⇄ Core contract (schemaVersion 5.23)
 ```
 
 ## Commands

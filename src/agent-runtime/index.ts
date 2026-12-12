@@ -32,3 +32,9 @@ export * from './efficiency-summary.js'
 export { readVerificationEvidence, type CandidateFileChange, type VerificationEvidenceQuery, type VerificationSelfMutation } from '../pipeline/pipeline-state.js'
 export { NONDETERMINISTIC_OUTPUT_CODE } from './verification-repair.js'
 export { runRecovery, recoveryRequestSchema, type RecoveryRequest } from './recovery.js'
+export {
+  MACHINE_SLOT_SCOPE, MAX_SLOT_CAPACITY, SLOTS_ROOT_ENV, SLOT_CLASS_FILE, SLOT_HELD_ENV, SLOT_LABEL_ENV, SLOT_SCOPE_ENV, SlotUsageError, SlotWaitTimeoutError,
+  acquireSlots, declareSlotClass, executionSlotsRoot, holderAlive, readSlotClass, releaseStaleSlots, resolveSlotClass, slotClassProblem, slotStatus,
+  type AcquireSlotsOptions, type SlotClassDeclaration, type SlotClassStatus, type SlotHolderInfo, type SlotLease, type SlotLeaseEntry, type SlotOwnerRecord, type SlotProbes,
+  type SlotQueueEvent, type SlotStatusReport,
+} from './execution-slots.js'

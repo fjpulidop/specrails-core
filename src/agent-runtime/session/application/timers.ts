@@ -1,7 +1,7 @@
 import type { Clock, TimerHandle } from '../ports.js'
 
 /** The timers one session can hold; each kind has at most one armed timer. */
-export type TimerKind = 'idle' | 'stall' | 'backgroundMax' | 'turnInactivity' | 'settle' | 'interruptGrace' | 'flush'
+export type TimerKind = 'idle' | 'stall' | 'backgroundMax' | 'limitGrace' | 'turnInactivity' | 'settle' | 'interruptGrace' | 'flush'
 
 /** Named, cancellable timers for one session. Re-arming a kind replaces it. */
 export class SessionTimers {

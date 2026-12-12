@@ -1,5 +1,6 @@
 import { SessionError } from './errors.js'
 import { fingerprint } from './fingerprint.js'
+import { DEFAULT_LIMITS, withDefaultLimits } from './policy.js'
 import type { SessionEvent, SessionEventEnvelope } from './events.js'
 import {
   INPUT_TRANSITIONS,
@@ -101,6 +102,11 @@ export interface SessionSnapshot {
   closedReason: string | null
   /** The provider account's last reported usage-limit state; absent until the driver reports one. */
   rateLimit?: RateLimitInfo
+  /**
+   * Configuration changes `session.update` deferred and no terminal outcome
+   * settled yet (merged in order); absent when none. Restored after a restart.
+   */
+  pendingUpdate?: Record<string, unknown>
 }
 
 export function emptySnapshot(sessionId: string): SessionSnapshot {
@@ -174,10 +180,13 @@ export function applyEvent(state: SessionSnapshot, event: SessionEvent): Session
     case 'session.provider-ref':
       return { ...state, providerSessionRef: event.providerSessionRef }
     case 'session.updated': {
-      if (event.outcome === 'deferred') return state
+      if (event.outcome === 'deferred') return { ...state, pendingUpdate: { ...(state.pendingUpdate ?? {}), ...event.changes } }
+      // Every other outcome settles whatever was pending (an applied change includes it).
+      const { pendingUpdate: _settled, ...rest } = state
+      if (event.outcome !== 'applied') return rest
       const changes = event.changes as { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicy }
       return {
-        ...state,
+        ...rest,
         model: changes.model ?? state.model,
         effort: changes.effort ?? state.effort,
         systemPrompt: changes.systemPrompt ?? state.systemPrompt,
@@ -268,9 +277,10 @@ export function applyEvent(state: SessionSnapshot, event: SessionEvent): Session
       const live = isLiveSubagentPhase(event.phase)
       // A refinement (stopped → killed) keeps the original reason unless a new one is given.
       const next = withSubagent(state, { ...node, phase: event.phase, reason: event.reason ?? (live ? null : node.reason), endedAt: live ? null : event.at })
-      return NOTIFIABLE.has(event.phase)
+      const notified = NOTIFIABLE.has(event.phase)
         ? { ...next, pendingInterruptions: { ...next.pendingInterruptions, subagentIds: addUnique(next.pendingInterruptions.subagentIds, event.subagentId) } }
         : next
+      return live ? notified : pruneSubagents(notified)
     }
     case 'subagent.output':
       requireSubagent(state, event.subagentId)
@@ -312,6 +322,30 @@ function pruneInputs(inputs: Record<string, InputRecord>): Record<string, InputR
   return Object.fromEntries(Object.entries(inputs).filter(([id]) => !drop.has(id)))
 }
 
+/**
+ * Keep running sub-agents and the `subagentHistory` most recently finished
+ * ones (plus those an interruption notice still names, and the ancestors of
+ * every kept node). Older finished nodes leave the snapshot; their events stay
+ * in the journal. Part of the fold, so replay equals the live state.
+ */
+function pruneSubagents(state: SessionSnapshot): SessionSnapshot {
+  const keep = state.policy?.limits.subagentHistory ?? DEFAULT_LIMITS.subagentHistory
+  const nodes = Object.values(state.subagents)
+  const finished = nodes.filter((node) => !isLiveSubagentPhase(node.phase))
+  if (finished.length <= keep) return state
+  const kept = new Set(nodes.filter((node) => isLiveSubagentPhase(node.phase)).map((node) => node.subagentId))
+  for (const id of state.pendingInterruptions.subagentIds) kept.add(id)
+  // Most recently finished first; ISO times compare as strings, ties keep insertion order.
+  const recent = finished.map((node, index) => ({ node, index }))
+    .sort((a, b) => (b.node.endedAt ?? '').localeCompare(a.node.endedAt ?? '') || b.index - a.index)
+  for (const { node } of recent.slice(0, keep)) kept.add(node.subagentId)
+  for (const id of [...kept]) {
+    for (let parent = state.subagents[id]?.parentId; parent && !kept.has(parent); parent = state.subagents[parent]?.parentId) kept.add(parent)
+  }
+  if (kept.size === nodes.length) return state
+  return { ...state, subagents: Object.fromEntries(Object.entries(state.subagents).filter(([id]) => kept.has(id))) }
+}
+
 function withSubagent(state: SessionSnapshot, node: SubagentNode): SessionSnapshot {
   return { ...state, subagents: { ...state.subagents, [node.subagentId]: node } }
 }
@@ -334,9 +368,10 @@ export function liveSubagents(state: SessionSnapshot): SubagentNode[] {
 
 /**
  * Journals written before `subagentRuntime` existed carry policies without it:
- * those sessions ran native sub-agents, so replay reads them as such.
+ * those sessions ran native sub-agents, so replay reads them as such. Limits
+ * added since a policy was journaled read as their defaults.
  */
 export function normalizePolicy(policy: SessionPolicy): SessionPolicy {
-  return policy.subagentRuntime ? policy : { ...policy, subagentRuntime: { mode: 'native' } }
+  return { ...policy, subagentRuntime: policy.subagentRuntime ?? { mode: 'native' }, limits: withDefaultLimits(policy.limits) }
 }
 

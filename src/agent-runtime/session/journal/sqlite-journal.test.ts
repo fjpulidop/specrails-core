@@ -149,3 +149,26 @@ describe('SqliteSessionJournal after process death', () => {
     } finally { journal.close() }
   })
 })
+
+describe('SqliteSessionJournal — snapshots written before redaction', () => {
+  it('redacts a snapshot read back from disk in full on its next commit', async () => {
+    const root = await home()
+    const secret = 'ghp_' + 'Q1w2E3r4T5'.repeat(4)
+    const first = await SqliteSessionJournal.open({ scope: 'p', owner: 'host-a', home: root, heartbeat: false })
+    first.createSession({ sessionId: 's1', driver: 'claude', cwd: '/repo', createdAt: at, metadata: {} })
+    first.append('s1', [opened, { type: 'subagent.started', subagentId: 'a1', parentId: null, kind: 'background', description: 'harmless', at }])
+    const file = first.filename
+    first.close()
+    // An older Core stored the node unredacted.
+    const db = new DatabaseSync(file)
+    const stored = JSON.parse(String((db.prepare('SELECT snapshot_json FROM sessions WHERE session_id=?').get('s1') as { snapshot_json: string }).snapshot_json))
+    stored.subagents.a1.description = `uses ${secret}`
+    db.prepare('UPDATE sessions SET snapshot_json=? WHERE session_id=?').run(JSON.stringify(stored), 's1')
+    db.close()
+    const second = await SqliteSessionJournal.open({ scope: 'p', owner: 'host-b', home: root, heartbeat: false })
+    try {
+      second.append('s1', [{ type: 'provider.diagnostic', level: 'info', code: 'x', message: 'y', at }])
+      expect(second.snapshot('s1')?.subagents.a1?.description).toBe('uses [REDACTED]')
+    } finally { second.close() }
+  })
+})

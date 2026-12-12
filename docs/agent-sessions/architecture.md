@@ -78,6 +78,8 @@ Extension is a reviewed Core change.
 
 - Events are committed before any notification. A provider write happens only after its input is committed, so a crash in between yields `input.interrupted`, never a replay.
 - A restarted host marks running turns, inputs and sub-agents `interrupted` (reason `restart`). It starts no provider process until a client opens the session.
+- A deferred configuration change is owned by the session until it is settled: it applies at the first point a process restart would cut nothing (idle, after any retirement or crash, at host startup, before the next input), or ends `superseded` / `dropped`. It is never left pending.
+- Background caps (`backgroundMaxMs`, `backgroundBudgetUsd`) are application policy, the same for every driver: they retire a process only between turns, or between tool calls once `limitGraceMs` has passed, and the retirement says why so a host can resume. Hang guards (`stallMs`, inactivity limits) are separate.
 - One host owns a scope's journal through an epoch-fenced lease. Stale owners are fenced.
 
 See [journal.md](journal.md) for storage details, [drivers.md](drivers.md) for
