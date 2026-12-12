@@ -2,6 +2,7 @@ import { SessionError, isSessionError } from '../domain/errors.js'
 import type { SessionEvent, SessionEventBody, SessionEventEnvelope, ToolActivity } from '../domain/events.js'
 import { fingerprint } from '../domain/fingerprint.js'
 import { buildInterruptionNotice } from '../domain/interruption.js'
+import { capSessionEvent } from '../domain/payload-caps.js'
 import { nativeSubagentsAllowed, subagentsActive } from '../domain/policy.js'
 import { applyEvent, liveSubagents, type SessionSnapshot } from '../domain/snapshot.js'
 import { EMPTY_USAGE, type ContextUsage, type DriverDescriptor, type InputDelivery, type LimitKind, type LimitRetirement, type SessionPolicy, type SubagentPhase, type Usage } from '../domain/types.js'
@@ -1115,7 +1116,8 @@ export class ActiveSession {
     const all = [...leading, ...bodies]
     if (all.length === 0) return
     const at = this.deps.clock.iso()
-    const events = all.map((body) => ({ ...body, at }) as SessionEvent)
+    // Same caps as the journal applies, so the live state equals the stored one.
+    const events = all.map((body) => ({ ...capSessionEvent(body), at }) as SessionEvent)
     let next = this.state
     for (const event of events) next = applyEvent(next, event)
     const envelopes = this.deps.journal.append(this.sessionId, events, options)

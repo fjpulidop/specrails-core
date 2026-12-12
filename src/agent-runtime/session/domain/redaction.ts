@@ -58,20 +58,29 @@ function redactTool(tool: ToolActivity): Partial<ToolActivity> {
  * Redact the free text a snapshot carries (open turn text, sub-agent
  * descriptions, reasons and results). Input fingerprints, configuration and
  * usage are untouched.
+ *
+ * `redactedBase` is the redacted snapshot `snapshot` was folded from. The fold
+ * keeps every part an event did not change as the same object, so a sub-agent
+ * node or open turn identical (`===`) to the base's is already redacted and is
+ * reused: a commit costs what it changed, not the size of the session. The
+ * result equals a full redaction because redaction is idempotent.
  */
-export function redactSessionSnapshot(snapshot: SessionSnapshot): SessionSnapshot {
+export function redactSessionSnapshot(snapshot: SessionSnapshot, redactedBase?: SessionSnapshot): SessionSnapshot {
   const subagents: SessionSnapshot['subagents'] = {}
   for (const [id, node] of Object.entries(snapshot.subagents)) {
-    subagents[id] = {
+    subagents[id] = redactedBase?.subagents[id] === node ? node : {
       ...node,
       description: redactSecrets(node.description),
       reason: node.reason === null ? null : redactSecrets(node.reason),
       resultSummary: node.resultSummary === null ? null : redactSecrets(node.resultSummary),
     }
   }
+  const openTurn = snapshot.openTurn === null || redactedBase?.openTurn === snapshot.openTurn
+    ? snapshot.openTurn
+    : { ...snapshot.openTurn, text: redactSecrets(snapshot.openTurn.text) }
   return {
     ...snapshot,
-    openTurn: snapshot.openTurn === null ? null : { ...snapshot.openTurn, text: redactSecrets(snapshot.openTurn.text) },
+    openTurn,
     subagents,
     closedReason: snapshot.closedReason === null ? null : redactSecrets(snapshot.closedReason),
   }

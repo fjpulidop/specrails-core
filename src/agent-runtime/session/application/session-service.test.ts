@@ -428,6 +428,23 @@ describe('SessionService — output, recovery, eviction, shutdown', () => {
     expect(of(ctx.events(sessionId), 'output.truncated')[0]).toMatchObject({ scope: { turnId: 'turn-1' }, droppedEvents: 2, droppedBytes: 6 })
   })
 
+  it('caps tool inputs and sub-agent descriptions at commit, so the live state equals the journaled one', async () => {
+    const ctx = setup()
+    const { sessionId, driver } = await openAndSend(ctx)
+    driver.emit(
+      { kind: 'turn.started', trigger: 'input', inputIds: ['u1'] },
+      { kind: 'turn.tool', toolUseId: 't1', name: 'Write', phase: 'started', input: { file_path: '/r/a.ts', content: 'c'.repeat(50_000) } },
+      { kind: 'subagent.started', subagentId: 'a1', parentId: null, agentKind: 'background', description: 'd'.repeat(10_000) },
+      { kind: 'subagent.output', subagentId: 'a1', channel: 'tool', tool: { toolUseId: 's1', name: 'Write', phase: 'started', input: { content: 'e'.repeat(30_000) } } },
+    )
+    const tool = of(ctx.events(sessionId), 'turn.tool')[0]!
+    expect(JSON.stringify(tool.input).length).toBeLessThanOrEqual(16_384)
+    expect((tool.input as { file_path: string; content: string })).toMatchObject({ file_path: '/r/a.ts', content: expect.stringMatching(/…\[truncated from 50000 chars\]$/) })
+    expect(JSON.stringify(of(ctx.events(sessionId), 'subagent.output')[0]!.tool?.input).length).toBeLessThanOrEqual(16_384)
+    expect(ctx.service.snapshot(sessionId).subagents.a1?.description).toBe(ctx.journal.snapshot(sessionId)?.subagents.a1?.description)
+    expect(ctx.service.snapshot(sessionId).subagents.a1?.description).toMatch(/…\[truncated from 10000 chars\]$/)
+  })
+
   it('flushes buffered deltas on a timer', async () => {
     const ctx = setup()
     const { sessionId, driver } = await openAndSend(ctx)

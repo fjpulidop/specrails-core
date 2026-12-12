@@ -182,6 +182,50 @@ describe('session snapshot', () => {
     }
   })
 
+  describe('finished sub-agent history', () => {
+    const at = (second: number) => new Date(Date.UTC(2026, 9, 7, 10, 0, second)).toISOString()
+    const opened = (history: number): SessionEventBody => ({ type: 'session.opened', driver: 'claude', model: 'm', policy: { ...policy, limits: { ...DEFAULT_LIMITS, subagentHistory: history } }, resumed: false, providerSessionRef: null })
+    const start = (id: string, parentId: string | null = null): SessionEventBody => ({ type: 'subagent.started', subagentId: id, parentId, kind: 'background', description: id })
+    const end = (id: string, phase: 'idle' | 'failed' | 'stopped' = 'idle'): SessionEventBody => ({ type: 'subagent.phase', subagentId: id, phase })
+    const timed = (bodies: SessionEventBody[]) => bodies.map((body, index) => ({ sessionId: 's1', seq: index + 1, event: { ...body, at: at(index) } as never }))
+
+    it('keeps the running sub-agents and the most recently finished ones', () => {
+      const state = foldEvents(emptySnapshot('s1'), timed([opened(2), start('a'), start('b'), start('c'), start('d'), end('a'), end('c'), end('b')]))
+      expect(Object.keys(state.subagents).sort()).toEqual(['b', 'c', 'd'])
+      expect(state.subagents.d?.phase).toBe('running')
+    })
+
+    it('keeps what an interruption notice still names and the ancestors of kept nodes', () => {
+      const state = foldEvents(emptySnapshot('s1'), timed([opened(1), start('p'), start('child', 'p'), start('x'), start('y'), end('x', 'stopped'), end('p'), end('y')]))
+      // y is the most recent; x is owed a notice; p is the parent of the running child.
+      expect(Object.keys(state.subagents).sort()).toEqual(['child', 'p', 'x', 'y'])
+      expect(buildInterruptionNotice(state)?.text).toContain('"x"')
+    })
+
+    it('gives the same state from a snapshot plus later events as from the whole log', () => {
+      const bodies: SessionEventBody[] = [opened(3)]
+      for (let index = 0; index < 20; index++) bodies.push(start(`s${index}`), { type: 'subagent.usage', subagentId: `s${index}`, usage: EMPTY_USAGE }, end(`s${index}`, index % 3 === 0 ? 'failed' : 'idle'))
+      const all = timed(bodies)
+      const whole = foldEvents(emptySnapshot('s1'), all)
+      expect(Object.keys(whole.subagents)).toEqual(['s17', 's18', 's19'])
+      for (let split = 1; split < all.length; split++) {
+        expect(foldEvents(foldEvents(emptySnapshot('s1'), all.slice(0, split)), all.slice(split))).toEqual(whole)
+      }
+    })
+
+    it('reads a sub-agent restarted after it left the snapshot as a new one', () => {
+      const state = foldEvents(emptySnapshot('s1'), timed([opened(1), start('old'), end('old'), start('new'), end('new'), start('old')]))
+      expect(state.subagents.old).toMatchObject({ phase: 'running', restarts: 0 })
+    })
+
+    it('uses the default history for policies journaled before the limit existed', () => {
+      const { subagentHistory: _added, ...older } = DEFAULT_LIMITS
+      const bodies: SessionEventBody[] = [{ type: 'session.opened', driver: 'claude', model: 'm', policy: { ...policy, limits: older as never }, resumed: false, providerSessionRef: null }]
+      for (let index = 0; index < DEFAULT_LIMITS.subagentHistory + 5; index++) bodies.push(start(`s${index}`), end(`s${index}`))
+      expect(Object.keys(foldEvents(emptySnapshot('s1'), timed(bodies)).subagents)).toHaveLength(DEFAULT_LIMITS.subagentHistory)
+    })
+  })
+
   it('reads limits added after a policy was journaled at their defaults', () => {
     const { limitGraceMs: _added, ...older } = DEFAULT_LIMITS
     const state = fold([{ type: 'session.opened', driver: 'claude', model: 'm', policy: { ...policy, limits: older as never }, resumed: false, providerSessionRef: null }])

@@ -6,6 +6,7 @@ import { sessionsRoot } from '../../../shared/specrails-home.js'
 import { PersistenceError, privateSqlitePath } from '../../engine/storage/private-path.js'
 import { SessionError } from '../domain/errors.js'
 import type { SessionEvent, SessionEventEnvelope } from '../domain/events.js'
+import { capSessionEvent } from '../domain/payload-caps.js'
 import { redactSessionEvent, redactSessionSnapshot } from '../domain/redaction.js'
 import { emptySnapshot, foldEvents, type SessionSnapshot } from '../domain/snapshot.js'
 import type { UsageBaseline } from '../domain/usage.js'
@@ -48,6 +49,8 @@ type Row = Record<string, SQLOutputValue>
  */
 export class SqliteSessionJournal implements SessionJournal {
   private readonly cache = new Map<string, SessionSnapshot>()
+  /** Snapshots this journal redacted itself: safe bases for an incremental redaction. */
+  private readonly redacted = new WeakSet<SessionSnapshot>()
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private closed = false
 
@@ -111,8 +114,12 @@ export class SqliteSessionJournal implements SessionJournal {
       // Fold the events as produced (input fingerprints must match the live
       // session), then persist and return only redacted copies: what is
       // stored, published and replayed is the same redacted stream.
-      const next = redactSessionSnapshot(foldEvents(current, events.map((event, index) => ({ sessionId, seq: current.lastSeq + index + 1, event }))))
-      const envelopes = events.map((event, index) => ({ sessionId, seq: current.lastSeq + index + 1, event: redactSessionEvent(event) }))
+      const capped = events.map(capSessionEvent)
+      // A snapshot read back from disk may predate redaction: redact it in full once.
+      const base = this.redacted.has(current) ? current : undefined
+      const next = redactSessionSnapshot(foldEvents(current, capped.map((event, index) => ({ sessionId, seq: current.lastSeq + index + 1, event }))), base)
+      this.redacted.add(next)
+      const envelopes = capped.map((event, index) => ({ sessionId, seq: current.lastSeq + index + 1, event: redactSessionEvent(event) }))
       const insert = this.db.prepare('INSERT INTO events(session_id,seq,type,at,payload_json) VALUES (?,?,?,?,?)')
       for (const envelope of envelopes) insert.run(sessionId, envelope.seq, envelope.event.type, envelope.event.at, JSON.stringify(envelope.event))
       this.db.prepare('UPDATE sessions SET last_seq=?, status=?, snapshot_json=?, updated_at=? WHERE session_id=?')

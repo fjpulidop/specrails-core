@@ -16,7 +16,7 @@ and workspaces.
 | --- | --- |
 | Session records | Driver, working directory, host metadata (for example a conversation id) |
 | Events | The append-only, gap-free sequence of every session; the source of truth |
-| Snapshots | The folded state of each session, committed with its events (latest 100 turns and 500 finished inputs; `turnCount` counts all) |
+| Snapshots | The folded state of each session, committed with its events (latest 100 turns, 500 finished inputs, running sub-agents plus the `limits.subagentHistory` most recently finished ones, 100 by default; `turnCount` counts all turns) |
 | Usage baselines | The last cumulative provider totals per provider session, so per-turn usage stays correct across processes and `--resume` |
 | Host lease | One live host per scope, fenced by an epoch |
 
@@ -33,6 +33,33 @@ and workspaces.
 - **Schema evolution:** ordered, forward-only migrations. A journal written by a newer Core is refused (`store_incompatible`) and left untouched.
 - **Private:** directory 0700 and file 0600 on POSIX; current-user ACLs on Windows.
 - **Redacted:** secrets in tool I/O and free text are replaced with `[REDACTED]` before they are stored (see below).
+
+## Size bounds
+
+A long session must not make each commit slower. Three rules keep the cost of
+a commit proportional to what it changed:
+
+- **Bounded snapshot.** The snapshot keeps every running sub-agent and the
+  `policy.limits.subagentHistory` (default 100, 0–10000) most recently
+  finished ones, plus any an interruption notice still names and the ancestors
+  of every kept node. Older finished sub-agents leave the snapshot; their
+  events stay in the journal. Pruning is part of the fold, so a snapshot plus
+  the events after it gives exactly the state of the whole log. A sub-agent a
+  provider restarts after it left the snapshot reappears as a new node.
+- **Incremental redaction.** The fold keeps unchanged parts of the snapshot as
+  the same objects, so only the sub-agents and open turn a batch touched are
+  redacted again. The result is identical to a full redaction; a snapshot read
+  back from disk is redacted in full on its first commit.
+- **Payload caps.** Tool call inputs (`turn.tool.input`,
+  `subagent.output.tool.input`) are capped at 16,384 JSON characters and
+  `subagent.started.description` at 4,096 characters, at the commit and again
+  at the journal. Keys, numbers, booleans and array lengths are kept; the
+  longest strings are cut to a common length and end with
+  `…[truncated from N chars]`, `N` being the original length. Tool outputs were
+  already capped at 16,384 characters by the drivers. Capping is idempotent.
+
+On a 23-hour mission journal (1,288 sub-agents, 2.4 MB snapshot) a commit
+went from 140–245 ms to 3–6 ms, and the snapshot to 0.29 MB.
 
 ## Secret redaction
 

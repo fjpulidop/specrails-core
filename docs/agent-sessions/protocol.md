@@ -157,6 +157,13 @@ Every event has `{ type, at }`, where `at` is an ISO-8601 commit time.
 | `provider.diagnostic` | `level: 'info' \| 'warning', code, message` |
 | `provider.rate-limit` | `rateLimit: RateLimitInfo` — the account's usage-limit state as last reported (see [Usage limits](#usage-limits)) |
 
+Tool call inputs are capped at 16,384 JSON characters and sub-agent
+descriptions at 4,096 characters; a cut string ends with
+`…[truncated from N chars]` ([size bounds](journal.md#size-bounds)). The
+snapshot's `subagents` holds running sub-agents and the most recently finished
+ones (`limits.subagentHistory`); a host that needs every sub-agent folds the
+events.
+
 `parentId: null` means the session's main agent. A sub-agent's phase can return
 from `idle` to `running`, because providers restart sub-agents. `subagents.settled`
 is the authoritative "all sub-agent work is done" signal; it is computed with a
@@ -245,7 +252,7 @@ interface SessionPolicy {
   tools: { mode: 'default' | 'read-only' | 'none'; allow?: string[]; deny?: string[] }
   permissions: 'bypass' | 'workspace-write' | 'read-only'
   mcp: { servers: McpServerSpec[]; inheritUserScope: boolean }
-  limits?: Partial<SessionLimits>   // idleMs, stallMs, backgroundMaxMs, limitGraceMs, backgroundBudgetUsd, turnInactivityMs, toolInactivityMs, maxSettleHandoffs, settleDebounceMs
+  limits?: Partial<SessionLimits>   // idleMs, stallMs, backgroundMaxMs, limitGraceMs, backgroundBudgetUsd, turnInactivityMs, toolInactivityMs, maxSettleHandoffs, settleDebounceMs, subagentHistory
   subagentRuntime?:                  // who launches sub-agents (default: native)
     | { mode: 'native'; model?: string; effort?: string }
     | { mode: 'delegated'; driver: string; model?: string; effort?: string; maxConcurrent?: number }
@@ -287,9 +294,10 @@ supports sub-agents but cannot turn them off.
 | `toolInactivityMs` | 60 min | 1 s – 24 h | Replaces `turnInactivityMs` while a tool call runs. |
 | `maxSettleHandoffs` | 3 | 0 – 20 | Core-initiated turns per settle cycle (`resume-agent`, delegated results). |
 | `settleDebounceMs` | 1.5 s | 0 – 60 s | Debounce before an empty sub-agent roster counts as settled. |
+| `subagentHistory` | 100 | 0 – 10000 | Finished sub-agents the snapshot keeps (most recent first); running ones are always kept and the journal keeps every event. See [size bounds](journal.md#size-bounds). |
 
 Durations and counts are integers; `backgroundBudgetUsd` is any number in its
-bounds. Send `limitGraceMs` and `backgroundBudgetUsd` only when `initialize`
+bounds. Send `limitGraceMs`, `backgroundBudgetUsd` and `subagentHistory` only when `initialize`
 advertises `sessionBackgroundLimits`: an older Core rejects them. A policy
 journaled by an older Core replays with the newer limits at their defaults.
 

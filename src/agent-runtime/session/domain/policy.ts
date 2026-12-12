@@ -11,6 +11,7 @@ export const DEFAULT_LIMITS: SessionLimits = Object.freeze({
   toolInactivityMs: 60 * 60_000,
   maxSettleHandoffs: 3,
   settleDebounceMs: 1_500,
+  subagentHistory: 100,
 })
 
 /** `[min, max, kind]`: integers for durations and counts, any finite number for money. */
@@ -24,6 +25,7 @@ const LIMIT_BOUNDS: Readonly<Record<keyof SessionLimits, readonly [number, numbe
   toolInactivityMs: [1_000, 24 * 60 * 60_000, 'integer'],
   maxSettleHandoffs: [0, 20, 'integer'],
   settleDebounceMs: [0, 60_000, 'integer'],
+  subagentHistory: [0, 10_000, 'integer'],
 })
 
 /** What a host may send in `session.open` / `session.update`. Only `subagents` is mandatory. */

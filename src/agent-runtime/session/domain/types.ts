@@ -109,6 +109,11 @@ export interface SessionLimits {
   maxSettleHandoffs: number
   /** Debounce before an empty sub-agent roster counts as settled. */
   settleDebounceMs: number
+  /**
+   * Finished sub-agents the snapshot keeps (the most recently finished);
+   * running ones are always kept. The journal keeps every event.
+   */
+  subagentHistory: number
 }
 
 /** Which background cap retired a process. */

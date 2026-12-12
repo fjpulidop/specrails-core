@@ -91,6 +91,12 @@ describe('session policy', () => {
     expect(code(() => resolvePolicy({ subagents: 'enabled', limits: { backgroundBudgetUsd: Number.NaN } }, native))).toBe('invalid_params')
   })
 
+  it('keeps the 100 most recently finished sub-agents in the snapshot unless the host says otherwise', () => {
+    expect(DEFAULT_LIMITS.subagentHistory).toBe(100)
+    expect(resolvePolicy({ subagents: 'enabled', limits: { subagentHistory: 0 } }, native).limits.subagentHistory).toBe(0)
+    expect(code(() => resolvePolicy({ subagents: 'enabled', limits: { subagentHistory: 10_001 } }, native))).toBe('invalid_params')
+  })
+
   it('reads a policy journaled before a limit existed with that limit at its default', () => {
     const { limitGraceMs: _added, ...older } = DEFAULT_LIMITS
     expect(withDefaultLimits(older as never)).toEqual(DEFAULT_LIMITS)

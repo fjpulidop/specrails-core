@@ -21,6 +21,7 @@ import { workflowDefinitionSchema } from './engine/definition-schema.js'
 import { PAUSE_OUTCOMES } from './engine/runs.js'
 import { PAUSE_REASON } from './engine/steering/inbox.js'
 import { SESSION_EVENT_TYPES, SESSION_UPDATE_OUTCOMES } from './session/domain/events.js'
+import { SUBAGENT_DESCRIPTION_CAP, TOOL_INPUT_CAP } from './session/domain/payload-caps.js'
 import { DEFAULT_LIMITS } from './session/domain/policy.js'
 import { SESSION_DELIVERIES, SESSION_HOST_CAPABILITIES, SESSION_PROTOCOL_VERSIONS, validatorFor } from './session/host/protocol.js'
 
@@ -166,9 +167,12 @@ describe('Desktop integration contract', () => {
     for (const outcome of SESSION_UPDATE_OUTCOMES) expect(sessions.updateOutcomes).toContain(outcome)
     expect(sessions.backgroundLimits).toContain(`limitGraceMs (default ${DEFAULT_LIMITS.limitGraceMs})`)
     expect(sessions.backgroundLimits).toMatch(/initialize advertises sessionBackgroundLimits/)
+    expect(sessions.sizeBounds).toContain(`subagentHistory (default ${DEFAULT_LIMITS.subagentHistory}`)
+    expect(sessions.sizeBounds).toContain(`at ${TOOL_INPUT_CAP} JSON characters`)
+    expect(sessions.sizeBounds).toContain(`at ${SUBAGENT_DESCRIPTION_CAP} characters`)
     const open = validatorFor('session.open')!
     const policyWith = (limits: Record<string, unknown>) => ({ driver: 'claude', model: 'm', cwd: '/r', policy: { subagents: 'enabled', limits } })
-    expect(open(policyWith({ limitGraceMs: 0, backgroundBudgetUsd: 2.5 }))).toBe(true)
+    expect(open(policyWith({ limitGraceMs: 0, backgroundBudgetUsd: 2.5, subagentHistory: 50 }))).toBe(true)
     expect(open(policyWith({ limitGraceMs: 1.5 }))).toBe(false)
     expect(open(policyWith({ backgroundBudgetUsd: 0 }))).toBe(false)
     expect(contract.agentRuntime.failureClassification.record).toContain('resetsAt?')

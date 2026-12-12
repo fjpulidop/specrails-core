@@ -10,8 +10,8 @@ export const SESSION_DELIVERIES = Object.freeze(['queue', 'steer', 'interrupt'] 
  * Capabilities `initialize` advertises (mirrored into integration-contract.json).
  * `delegation`: session.delegate / session.waitSubagents and subagentRuntime.mode 'delegated'.
  * `flowSessions`: session.send delivery 'interrupt' and per-driver capabilities.interrupt.
- * `sessionBackgroundLimits`: policy.limits.limitGraceMs / backgroundBudgetUsd, graceful background
- * caps, `session.process.limit` and the `superseded` / `dropped` update outcomes.
+ * `sessionBackgroundLimits`: policy.limits.limitGraceMs / backgroundBudgetUsd / subagentHistory,
+ * graceful background caps, `session.process.limit` and the `superseded` / `dropped` update outcomes.
  */
 export const SESSION_HOST_CAPABILITIES = Object.freeze({ sessions: 1, delegation: 1, flowSessions: 1, sessionBackgroundLimits: 1 } as const)
 /** Longest accepted request line. */
@@ -37,7 +37,7 @@ const mcpServer = {
 const limits = {
   type: 'object', additionalProperties: false,
   properties: {
-    ...Object.fromEntries(['idleMs', 'stallMs', 'backgroundMaxMs', 'limitGraceMs', 'turnInactivityMs', 'toolInactivityMs', 'maxSettleHandoffs', 'settleDebounceMs'].map((key) => [key, { type: 'integer', minimum: 0 }])),
+    ...Object.fromEntries(['idleMs', 'stallMs', 'backgroundMaxMs', 'limitGraceMs', 'turnInactivityMs', 'toolInactivityMs', 'maxSettleHandoffs', 'settleDebounceMs', 'subagentHistory'].map((key) => [key, { type: 'integer', minimum: 0 }])),
     backgroundBudgetUsd: { type: 'number', exclusiveMinimum: 0 },
   },
 }
