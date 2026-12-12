@@ -38,6 +38,7 @@ function usageText(): string {
     '  pipeline            Inspect and verify durable implementation phases (pipeline trace: requirement ↔ test traceability)',
     '  rules               Inventory project gates and written rules (rules inventory → .specrails/rules.json)',
     '  runtime             Run, inspect and resume programmatic agents',
+    '  slot                Run a command within machine-wide execution slots (slot run | status | release)',
     '  help                Show this help message',
     '  version             Print the installed version',
     '',
@@ -104,6 +105,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     const [{ runSpecTraceCli }, { commandReachesTest }] = await Promise.all([import('../pipeline/spec-trace.js'), import('../agent-runtime/compact/test-reachability.js')])
     return runSpecTraceCli(argv.slice(2), { reaches: commandReachesTest })
   }
+  // `slot run … -- <command> [args…]` passes the command's own arguments through untouched.
+  if (argv[0] === 'slot') return (await import('../agent-runtime/slot-cli.js')).runSlotCli(argv.slice(1))
   const { subcommand, flags, positionals } = parseArgs(argv)
 
   // `--version` is global only before a command: `swap-current --version <v>`

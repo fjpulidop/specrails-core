@@ -28,6 +28,7 @@ The agent workflow engine behind [Specrails Desktop](https://github.com/fjpulido
    - The built-in implementation workflow of the [programmatic agent runtime](docs/agent-runtime.md) remains for saved runs.
 3. **Hosts** long-lived interactive [agent sessions](docs/agent-sessions/architecture.md) (missions, Intent sessions, chats, sub-agents) over a JSON-RPC stdio [protocol](docs/agent-sessions/protocol.md). Sessions report context usage per turn.
 4. **Inventories** a repository's gates and written rules (`.specrails/rules.json`), which Desktop turns into specs and checks.
+5. **Rations** heavy work across every agent on the machine with host-declared [execution slots](docs/execution-slots.md) (`specrails-core slot run <class> -- <command>`).
 
 ## How Desktop calls Core
 
@@ -39,6 +40,7 @@ specrails-core assemble            Link the framework into a project workspace (
 specrails-core pipeline            Inspect and verify durable implementation phases (incl. `pipeline trace`)
 specrails-core rules               Inventory a repository's gates and written rules
 specrails-core runtime             Run, inspect, resume and fork runs; serve agent sessions (`runtime host`)
+specrails-core slot                Run a command within machine-wide execution slots (`slot run|status|release`)
 ```
 
 For runs and sessions, Desktop launches `dist/agent-runtime/cli.js` directly.

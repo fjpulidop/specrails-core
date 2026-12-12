@@ -972,6 +972,46 @@
       "sizeBounds": "snapshot.subagents keeps running sub-agents plus the policy.limits.subagentHistory (default 100, 0-10000) most recently finished ones (and those snapshot.pendingInterruptions names, and ancestors of kept nodes); every event stays in the journal, so a host needing all sub-agents folds events. turn.tool.input and subagent.output.tool.input are capped at 16384 JSON characters and subagent.started.description at 4096 characters: keys, numbers, booleans and array lengths are kept and a cut string ends with '…[truncated from N chars]' (N = original length). Event shapes are unchanged",
       "updateOutcomes": "session.updated outcome: applied | deferred | superseded | dropped (reason?). A deferred change is followed, for the pending change as a whole, by exactly one of applied, superseded (a later update reverted it; reason reverted | unchanged) or dropped (reason session_closed); it applies as soon as no turn, native sub-agent or input on its way to the provider would be cut, including after any process retirement, crash or host restart (snapshot.pendingUpdate carries it across restarts). session.update returns applied whenever the effective configuration is the requested one",
       "rateLimits": "event provider.rate-limit {rateLimit: {status: allowed | allowed_warning | rejected, rateLimitType, resetsAt (ISO), utilization (0..1), windows: {<provider window id>: {utilization, resetsAt, windowMinutes?}}, overage: {status, inUse, disabledReason, resetsAt} | null}} carries the provider account's usage-limit state as last reported (a snapshot that replaces the previous one, journaled only on change, kept as snapshot.rateLimit); drivers declare initialize drivers[].capabilities.reportsRateLimits (claude: rate_limit_event, codex: account/rateLimits/updated; absent on older Cores)"
+    },
+    "slots": {
+      "version": 1,
+      "capability": "slots",
+      "purpose": "Machine-wide execution slots: a host declares named classes of work with a small capacity; a process takes one slot of each class it names before starting that work and waits first come, first served while all are held. Core names no class; hosts may offer generic presets (for example heavy).",
+      "root": "~/.specrails/execution-slots (SPECRAILS_SLOTS_ROOT overrides it, SPECRAILS_REGISTRY_HOME moves it with the rest of the home)",
+      "layout": "<root>/<scope>/<class>/{class.json, slot-<n>/owner.json, queue/<ts>-<pid>-<n>.json, .bell}; scope is a project slug or 'machine'; class is ^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+      "classDeclaration": "class.json {name, capacity: integer 1..16, scope, maxWaitSec?: number >= 0}, written by the host; name and scope must match the directory. An undeclared class, or one whose class.json is invalid, runs immediately with a warning on stderr",
+      "owner": "slot-<n>/owner.json {pid, host, since (ISO), label?, token, childPid?, pgid?}; a slot is the directory, created atomically",
+      "ticket": "queue/<ts>-<pid>-<n>.json, the same fields as owner without childPid/pgid; fixed-width names sort in arrival order; a waiter takes a free slot only when its position among live tickets is below the number of free slots",
+      "liveness": "A holder or waiter is alive while its pid lives, or once it runs a command while that command's process group lives (POSIX) or the command or a process it started directly lives (Windows). A record from another host is never judged. Dead holders, abandoned slot directories (no owner.json for 30 s) and dead tickets are reclaimed by the next waiter or by slot release --stale",
+      "wake": "Waiters watch the class's .bell file (fs.watch), rewritten on every release, reclaim and ticket removal, and poll every 2 s",
+      "resolution": "A bare class is looked up in the project scope (slot run --scope, else SPECRAILS_SLOT_SCOPE), then in machine; <scope>/<class> names one exactly. Several classes are always acquired in sorted <scope>/<class> order",
+      "nesting": "A process whose environment carries SPECRAILS_SLOT_HELD naming a live slot of the class (<scope>/<class>@<token>[,...], set for every command slot run starts), or that descends from the command a holder runs, passes through without taking a slot",
+      "cli": [
+        "specrails-core slot run <class[,class...]> [--scope <slug|machine>] [--max-wait <seconds>] [--label <text>] -- <command> [args...]",
+        "specrails-core slot status [--json]",
+        "specrails-core slot release --stale [--json]"
+      ],
+      "run": "Runs the command in its own process group (POSIX; a terminal stdin is not passed on), forwards SIGINT/SIGTERM/SIGHUP to the group (Windows: a repeated Ctrl+C or a termination ends the tree with taskkill /T /F), always releases, and prints progress to stderr: 'slot: waiting for <class>: position <p>/<n>, held by <label> since HH:MM:SS (<elapsed>)', then 'slot: acquired <class> after <s> s'. The label defaults to SPECRAILS_SLOT_LABEL, then the command line. --max-wait defaults to the smallest maxWaitSec of the named classes, else no limit",
+      "exitCodes": {
+        "command": "the command's exit code; 128+n when signal n ended it",
+        "maxWait": 75,
+        "usage": 64,
+        "internal": 70,
+        "notExecutable": 126,
+        "notFound": 127
+      },
+      "statusJson": "slot status --json: {type: slot-status, root, classes: [{scope, name, key, declared, capacity?, maxWaitSec?, problem?, holders: [{slot, state: held|pending|stale, pid?, host?, since?, label?, childPid?, pgid?}], queue: [{position: number|null, state: waiting|stale, pid, host, since, label?}]}]}; read-only",
+      "releaseJson": "slot release --stale --json: {type: slot-release, root, removed: [{class, kind: holder|pending|ticket|leftover, slot?, pid?, label?, path}]}; live holders are never touched",
+      "env": {
+        "SPECRAILS_SLOTS_ROOT": "store root",
+        "SPECRAILS_SLOT_SCOPE": "project scope for bare class names",
+        "SPECRAILS_SLOT_HELD": "slots the enclosing work holds; set by Core for the command",
+        "SPECRAILS_SLOT_LABEL": "default holder label"
+      },
+      "moduleExport": "specrails-core/agent-runtime: acquireSlots, declareSlotClass, slotStatus, releaseStaleSlots, holderAlive, executionSlotsRoot",
+      "verificationTurns": "Verification turns keep <home>/.specrails/verification-slots/slot-<n> and SPECRAILS_VERIFY_SLOTS; since this capability they are built on the same primitive and also queue first come, first served in its queue/ directory",
+      "compatibility": "additive: a host writes class.json and puts its slot shim on PATH only when runtime capabilities advertise slots",
+      "documentation": "docs/execution-slots.md"
     }
   },
   "execution": {

@@ -24,6 +24,8 @@ import { SESSION_EVENT_TYPES, SESSION_UPDATE_OUTCOMES } from './session/domain/e
 import { SUBAGENT_DESCRIPTION_CAP, TOOL_INPUT_CAP } from './session/domain/payload-caps.js'
 import { DEFAULT_LIMITS } from './session/domain/policy.js'
 import { SESSION_DELIVERIES, SESSION_HOST_CAPABILITIES, SESSION_PROTOCOL_VERSIONS, validatorFor } from './session/host/protocol.js'
+import { MACHINE_SLOT_SCOPE, MAX_SLOT_CAPACITY, SLOTS_ROOT_ENV, SLOT_CLASS_FILE, SLOT_HELD_ENV, SLOT_LABEL_ENV, SLOT_SCOPE_ENV } from './execution-slots.js'
+import { SLOT_EXIT_CODES } from './slot-cli.js'
 
 const ENGINE_V2_CAPABILITIES = ['workflowAgentSteps', 'implementationSteps', 'engineV2', 'workflowDefinitions', 'openRoles', 'fanOut', 'fork', 'steeringInbox', 'sessions', 'flowSessions', 'deriveChange', 'pauseRuns'] as const
 
@@ -115,6 +117,21 @@ describe('Desktop integration contract', () => {
     const messages: unknown[] = []
     expect(await runRuntimeCommand({}, ['api'], value => messages.push(value))).toBe(0)
     expect((messages[0] as { capabilities: Record<string, unknown> }).capabilities.effortPreference).toBe(1)
+  })
+
+  it('documents execution slots as an additive capability the runtime advertises (contract 5.23)', async () => {
+    const slots = contract.agentRuntime.slots
+    expect(slots).toMatchObject({ version: 1, capability: 'slots', documentation: 'docs/execution-slots.md' })
+    expect(slots.classDeclaration).toContain(`capacity: integer 1..${MAX_SLOT_CAPACITY}`)
+    expect(slots.layout).toContain(`<root>/<scope>/<class>/{${SLOT_CLASS_FILE}`)
+    expect(slots.layout).toContain(`'${MACHINE_SLOT_SCOPE}'`)
+    expect(slots.exitCodes).toMatchObject({ maxWait: SLOT_EXIT_CODES.maxWait, usage: SLOT_EXIT_CODES.usage, internal: SLOT_EXIT_CODES.internal, notExecutable: SLOT_EXIT_CODES.notExecutable, notFound: SLOT_EXIT_CODES.notFound })
+    expect(Object.keys(slots.env).sort()).toEqual([SLOTS_ROOT_ENV, SLOT_HELD_ENV, SLOT_LABEL_ENV, SLOT_SCOPE_ENV].sort())
+    expect(slots.cli[0]).toContain('slot run <class[,class...]>')
+    expect(existsSync(new URL(`../../${slots.documentation}`, import.meta.url))).toBe(true)
+    const messages: unknown[] = []
+    expect(await runRuntimeCommand({}, ['api'], value => messages.push(value))).toBe(0)
+    expect((messages[0] as { capabilities: Record<string, unknown> }).capabilities.slots).toBe(1)
   })
 
   it('covers every machine operation exactly once and classifies presentation separately', () => {

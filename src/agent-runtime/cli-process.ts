@@ -133,6 +133,22 @@ export function cliProcessEnvironment(base: NodeJS.ProcessEnv, platform: NodeJS.
 export function agentProcessEnvironment(base: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, probe?: LoginShellPathProbe): NodeJS.ProcessEnv {
   return cliProcessEnvironment(headlessEnvironment(projectCommandEnvironment(base, { platform, ...(probe ? { probe } : {}) })), platform)
 }
+/**
+ * Signal a child started detached (on POSIX it leads its own process group)
+ * together with what it started. POSIX: the signal goes to the group, or to the
+ * process alone when it leads none. Windows has neither groups nor POSIX
+ * signals: taskkill /T ends the tree, forced (/F) for SIGKILL.
+ */
+export function signalProcessTree(pid: number, signal: NodeJS.Signals, options: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform } = {}): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 1) return Promise.resolve()
+  if ((options.platform ?? process.platform) === 'win32') {
+    const env = options.env ?? process.env
+    const taskkill = path.win32.join(env.SystemRoot ?? env.windir ?? 'C:\\Windows', 'System32', 'taskkill.exe')
+    return new Promise<void>(done => { execFile(taskkill, ['/PID', String(pid), '/T', ...(signal === 'SIGKILL' ? ['/F'] : [])], { windowsHide: true, timeout: 10_000 }, () => done()) })
+  }
+  try { process.kill(-pid, signal) } catch { try { process.kill(pid, signal) } catch { /* exited */ } }
+  return Promise.resolve()
+}
 export const runCliProcess: CliProcessRunner = async (raw, options) => {
   if (options.signal?.aborted) throw new AgentExecutionError('Agent cancelled', 'aborted')
   for (const value of [options.timeoutMs, options.idleTimeoutMs, options.toolIdleTimeoutMs]) {

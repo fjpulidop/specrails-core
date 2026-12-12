@@ -216,7 +216,9 @@ export async function runRuntimeCommand(flags: Record<string, string | boolean>,
         stopRecord: 1, endStopCode: 1, nodeRetryCodes: 1, launchRetry: 1, structuredReemit: 1, toolIdleWindow: 1, schemaOnResume: 1, awakeTimeLimits: 1, limitReasons: 1,
         verificationFlakyConfirm: 1, verificationBaseline: 1, verificationBaselineCached: 1, verificationFailureSet: 1, receiptCarry: 1, archiveBinding: 1, archiveAlreadyDoneFirst: 1, requirementTrace: 1,
         // Params added after their piece's flag: each has its own, so a host never sends one to a Core that only has the earlier flag.
-        verificationReverify: 1, requirementTraceUntestable: 1, writeTurnRecovery: 1 }, guardrails: GUARDRAIL_CATALOG })
+        verificationReverify: 1, requirementTraceUntestable: 1, writeTurnRecovery: 1,
+        // Contract 5.23: `specrails-core slot` and the execution-slot store (see agentRuntime.slots).
+        slots: 1 }, guardrails: GUARDRAIL_CATALOG })
     return 0
   }
   if (command === 'host') return runSessionHost(flags)
