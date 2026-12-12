@@ -3,8 +3,7 @@ updates:
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     open-pull-requests-limit: 10
     labels: [dependencies]
     # @fission-ai/openspec is an EXACT, deliberate pin: pinned-versions.json and
@@ -14,6 +13,8 @@ updates:
     # hand in both repos instead, as 1.4.1 → 1.14.3 was.
     ignore:
       - dependency-name: "@fission-ai/openspec"
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       compatible-development:
         dependency-type: development
@@ -25,10 +26,12 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     open-pull-requests-limit: 5
     labels: [dependencies, github-actions]
     groups:
       compatible-actions:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
