@@ -28,6 +28,7 @@ The agent workflow engine behind [Specrails Desktop](https://github.com/fjpulido
    - The built-in implementation workflow of the [programmatic agent runtime](docs/agent-runtime.md) remains for saved runs.
 3. **Hosts** long-lived interactive [agent sessions](docs/agent-sessions/architecture.md) (missions, Intent sessions, chats, sub-agents) over a JSON-RPC stdio [protocol](docs/agent-sessions/protocol.md). Sessions report context usage per turn.
 4. **Inventories** a repository's gates and written rules (`.specrails/rules.json`), which Desktop turns into specs and checks.
+5. **Rations** heavy work across every agent on the machine with host-declared [execution slots](docs/execution-slots.md) (`specrails-core slot run <class> -- <command>`).
 
 ## How Desktop calls Core
 
@@ -39,12 +40,13 @@ specrails-core assemble            Link the framework into a project workspace (
 specrails-core pipeline            Inspect and verify durable implementation phases (incl. `pipeline trace`)
 specrails-core rules               Inventory a repository's gates and written rules
 specrails-core runtime             Run, inspect, resume and fork runs; serve agent sessions (`runtime host`)
+specrails-core slot                Run a command within machine-wide execution slots (`slot run|status|release`)
 ```
 
 For runs and sessions, Desktop launches `dist/agent-runtime/cli.js` directly.
 
 **The contract between the two:**
-- **[`integration-contract.json`](integration-contract.json)** is machine-readable (schema version 5.22). Hosts gate features on the capabilities `runtime api` reports, not on the package version.
+- **[`integration-contract.json`](integration-contract.json)** is machine-readable (schema version 5.23). Hosts gate features on the capabilities `runtime api` reports, not on the package version.
 - **Paired changes:** any change to what Desktop reads (that file, CLI flags, `.specrails/runtime/*`, the runtime status JSON) needs a paired Desktop change.
 - **Configuration schema:** [`schemas/agent-runtime.schema.json`](schemas/agent-runtime.schema.json).
 - **Integration guide:** [`docs/engine-v2/desktop-integration.md`](docs/engine-v2/desktop-integration.md).
