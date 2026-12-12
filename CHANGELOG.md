@@ -1,5 +1,26 @@
 # Changelog
 
+## [6.15.0](https://github.com/fjpulidop/specrails-core/compare/v6.14.0...v6.15.0) (2026-12-12)
+
+
+### Features
+
+* **agent-runtime:** machine-wide execution slots ([973a26f](https://github.com/fjpulidop/specrails-core/commit/973a26fa8491564513c5b1b6789ad570f3a743f4))
+* **cli:** slot run, status and release ([823f3d5](https://github.com/fjpulidop/specrails-core/commit/823f3d53e6b5c25a6ade80ab53ce80637a423d38))
+* **contract:** execution slots capability (contract 5.23) ([c7be264](https://github.com/fjpulidop/specrails-core/commit/c7be2642dd051a1d23f3613619b317fb377756f0))
+* **sessions:** never strand deferred updates, graceful background limits, bounded session size, execution slots ([4c953a2](https://github.com/fjpulidop/specrails-core/commit/4c953a2de5cb1bbaafb561b720a45fa54467e663))
+* **sessions:** never strand deferred updates; graceful background limits ([861ec89](https://github.com/fjpulidop/specrails-core/commit/861ec89a741b628d4d1188ce2fc3f119c3131937))
+
+
+### Documentation
+
+* **sessions:** configuration updates and background limits ([a741ecd](https://github.com/fjpulidop/specrails-core/commit/a741ecd1dc09bd4680a508b931f97dd6110e54ba))
+
+
+### Miscellaneous
+
+* promote staging to main ([41521b6](https://github.com/fjpulidop/specrails-core/commit/41521b6ed2a4d30d020fcf5eaff88b0016035173))
+
 ## [6.14.0](https://github.com/fjpulidop/specrails-core/compare/v6.13.1...v6.14.0) (2026-12-10)
 
 
