@@ -5,8 +5,10 @@ JSON-RPC 2.0. Each message is one JSON object on one line (NDJSON) of at most
 2 MiB. stdout carries protocol messages only; diagnostics go to stderr.
 
 `runtime api` advertises `capabilities.sessions = 1` when this protocol is
-available, and `capabilities.flowSessions = 1` when `session.send` accepts
-`delivery: 'interrupt'`. `integration-contract.json` → `agentRuntime.sessions`
+available, `capabilities.flowSessions = 1` when `session.send` accepts
+`delivery: 'interrupt'`, and `capabilities.sessionBackgroundLimits = 1` when
+policies accept the [background limits](#background-limits) and
+`session.updated` can report `superseded` or `dropped`. `integration-contract.json` → `agentRuntime.sessions`
 lists the protocol versions, the CLI operation, the journal root, the event
 types, the `initialize` capabilities and the deliveries; a contract test keeps
 them in sync with the code.
@@ -40,7 +42,7 @@ A scope has at most one live host. A second host for the same scope fails
 | `host.ping` | `{}` | `{ uptimeMs, sessions, residentProcesses }` |
 | `host.shutdown` | `{ graceMs? }` | `{}` (sent before the process exits) |
 
-`initialize` returns `capabilities: { sessions: 1, delegation: 1, flowSessions: 1 }`.
+`initialize` returns `capabilities: { sessions: 1, delegation: 1, flowSessions: 1, sessionBackgroundLimits: 1 }`.
 Each driver descriptor in `drivers` may carry `capabilities.interrupt:
 'native' | 'emulated'`; treat its absence as "interrupt delivery unsupported"
 (an older Core). `capabilities.deferredMcpTools: true` means the driver defers
@@ -87,7 +89,25 @@ were inside the dead provider's own queue are recorded `interrupted`
 host restart an interrupted turn is never re-run, and an interrupting input that
 had not started is recorded `interrupted` (reason `restart`), like any input.
 
-`session.update` replaces the fields it carries; `policy` is resolved as a whole, so send the complete policy. An update that leaves the effective configuration unchanged is a no-op: nothing is journaled and the resident process keeps running. Hosts may re-send their configuration before every turn. A real change applies at once when the session is idle and retires the process, because provider flags are fixed at spawn. While a turn or sub-agents run, the change is `deferred` until the session goes idle.
+### Configuration updates
+
+`session.update` replaces the fields it carries; `policy` is resolved as a whole, so send the complete policy. An update that leaves the effective configuration unchanged is a no-op: nothing is journaled and the resident process keeps running. Hosts may re-send their configuration before every turn. A real change retires the process, because provider flags are fixed at spawn, so it applies at once only when that would cut nothing. It is `deferred` while any of these runs:
+
+- a turn (the user's, a continuation or a system turn);
+- a native sub-agent (delegated sub-agents are child sessions and do not block it);
+- an input already written to the provider whose turn has not started, or an input Core holds for delivery.
+
+A deferred change is never left pending. It applies at the first point where nothing blocks it: when the session goes idle, right after any process retirement (idle, stall, limit, stop, interrupt grace, shutdown) or crash, at host startup (`snapshot.pendingUpdate` carries it across a restart), before the next `session.send`, and on the next `session.update`. `session.update` returns `applied` whenever the effective configuration is the requested one, including when it applied a change that was pending.
+
+Every `deferred` is followed, for the pending change as a whole, by exactly one `session.updated` with a terminal outcome:
+
+| `outcome` | Meaning |
+| --- | --- |
+| `applied` | The change is in place; `changes` lists what differed. Later deferrals merge into one pending change, so one `applied` settles all of them. |
+| `superseded` | Nothing is left to apply: a later update reverted it (`reason: 'reverted'`; that update returns `applied`), or it equals the configuration when it applies (`reason: 'unchanged'`). The process keeps running. |
+| `dropped` | It was never applied; `reason` says why (`session_closed`: the session closed first). |
+
+A host that holds user input until a deferred change applies waits for the next `session.updated` whose outcome is not `deferred`.
 
 `resume` reopens a closed, retired or interrupted session from the journal.
 The provider session is resumed (Claude `--resume`, Codex `thread/resume`)
@@ -115,9 +135,9 @@ Every event has `{ type, at }`, where `at` is an ISO-8601 commit time.
 | --- | --- |
 | `session.opened` | `driver, model, effort?, policy, resumed, providerSessionRef \| null` |
 | `session.phase` | `phase: 'idle' \| 'turn' \| 'background'` |
-| `session.process` | `state: 'started' \| 'retired' \| 'exited', generation, reason?, exitCode?` |
+| `session.process` | `state: 'started' \| 'retired' \| 'exited', generation, reason?, exitCode?, limit?: LimitRetirement` (`limit` only when a [background limit](#background-limits) retired the process, `reason: 'limit'`) |
 | `session.provider-ref` | `providerSessionRef` (provider session/thread id, learned after the first turn) |
-| `session.updated` | `changes, outcome: 'applied' \| 'deferred'` |
+| `session.updated` | `changes, outcome: 'applied' \| 'deferred' \| 'superseded' \| 'dropped', reason?` (see [configuration updates](#configuration-updates)) |
 | `session.closed` | `reason` |
 | `input.accepted` | `inputId, delivery, text, attachments?` |
 | `input.state` | `inputId, state: 'queued' \| 'started' \| 'completed' \| 'rejected' \| 'interrupted', turnId?, reason?` |
@@ -225,7 +245,7 @@ interface SessionPolicy {
   tools: { mode: 'default' | 'read-only' | 'none'; allow?: string[]; deny?: string[] }
   permissions: 'bypass' | 'workspace-write' | 'read-only'
   mcp: { servers: McpServerSpec[]; inheritUserScope: boolean }
-  limits?: Partial<SessionLimits>   // idleMs, stallMs, backgroundMaxMs, turnInactivityMs, toolInactivityMs, maxSettleHandoffs
+  limits?: Partial<SessionLimits>   // idleMs, stallMs, backgroundMaxMs, limitGraceMs, backgroundBudgetUsd, turnInactivityMs, toolInactivityMs, maxSettleHandoffs, settleDebounceMs
   subagentRuntime?:                  // who launches sub-agents (default: native)
     | { mode: 'native'; model?: string; effort?: string }
     | { mode: 'delegated'; driver: string; model?: string; effort?: string; maxConcurrent?: number }
@@ -253,6 +273,69 @@ session on `driver` and switches the provider's own tool off (see
 `session.open` fails with `policy_unenforceable` when the selected driver cannot
 enforce a requested value. For example, `subagents: 'disabled'` on a driver that
 supports sub-agents but cannot turn them off.
+
+### Limits
+
+| Limit | Default | Bounds | What it does |
+| --- | --- | --- | --- |
+| `idleMs` | 10 min | 1 s – 24 h | Retire a resident process after this long `idle`. |
+| `stallMs` | 15 min | 1 s – 24 h | In `background`, retire when no provider frame arrives for this long (hang guard). |
+| `backgroundMaxMs` | 2 h | 1 s – 7 d | Cap on autonomous work; see [background limits](#background-limits). |
+| `limitGraceMs` | 10 min | 0 – 24 h | How long a running turn may still finish after a background cap is reached. |
+| `backgroundBudgetUsd` | none | 0.01 – 100000 | Optional USD cap on autonomous work since the last user input. |
+| `turnInactivityMs` | 5 min | 1 s – 24 h | Fail a running turn with no provider frame (sub-agent frames count) for this long. |
+| `toolInactivityMs` | 60 min | 1 s – 24 h | Replaces `turnInactivityMs` while a tool call runs. |
+| `maxSettleHandoffs` | 3 | 0 – 20 | Core-initiated turns per settle cycle (`resume-agent`, delegated results). |
+| `settleDebounceMs` | 1.5 s | 0 – 60 s | Debounce before an empty sub-agent roster counts as settled. |
+
+Durations and counts are integers; `backgroundBudgetUsd` is any number in its
+bounds. Send `limitGraceMs` and `backgroundBudgetUsd` only when `initialize`
+advertises `sessionBackgroundLimits`: an older Core rejects them. A policy
+journaled by an older Core replays with the newer limits at their defaults.
+
+### Background limits
+
+These apply to every driver alike. Autonomous work is everything the session
+does without the user: continuation turns the provider starts by itself,
+system turns Core starts (collecting sub-agents, delegated results), and
+background sub-agents. `backgroundMaxMs` counts from the later of the last user
+input and the end of the last user turn; `backgroundBudgetUsd` adds up the
+cost (billed or rate-card estimated) of autonomous turns and of separately
+billed delegated sub-agents since the last user input. Native sub-agents' spend
+is part of their parent's turn cost and counts when that turn completes. With
+no reported cost the budget cannot trigger. The user's own turn is never capped.
+
+Reaching a cap never cuts work outright:
+
+1. With no turn and no tool call running, the process retires at once (background sub-agents end `stopped`, reason `limit`).
+2. Otherwise the cap is soft: Core journals `provider.diagnostic { code: 'session.limit_reached' }` and the process retires when the turn ends, without cutting it.
+3. After `limitGraceMs` Core stops waiting for the turn and retires at the first point where no tool call (the turn's or a sub-agent's) is in flight; the turn ends `stopped`.
+4. A tool call still running `toolInactivityMs` after the grace is cut.
+
+A user input clears a soft cap and restarts both caps, and Core never retires
+for a cap while a user input is waiting. When autonomous work ends by itself
+(the session goes `idle`), a soft cap is dropped: nothing is left to stop.
+`stallMs`, `turnInactivityMs` and `toolInactivityMs` still guard against hangs
+independently of the caps.
+
+The retirement is `session.process { state: 'retired', reason: 'limit', limit }`:
+
+```ts
+interface LimitRetirement {
+  kind: 'time' | 'budget'
+  sinceLastUserTurnMs: number | null  // last user input → retirement; null when Core never saw one
+  spentUsd: number | null             // autonomous spend since the last user input; null when no cost was reported
+  limitMs?: number                    // the backgroundMaxMs that was reached (kind 'time')
+  budgetUsd?: number                  // the backgroundBudgetUsd that was reached (kind 'budget')
+  turnCut: boolean                    // a running turn was ended (the grace ran out)
+  toolCut: boolean                    // a tool call was cut (it outlived the grace plus toolInactivityMs)
+}
+```
+
+After it, Core starts no autonomous turn of its own (delegated results wait)
+until the next user input. A host that wants work to go on, for example a user
+who asked for an overnight run, resumes it by sending an input; the next
+process resumes the provider session.
 
 ## Delegated sub-agents
 

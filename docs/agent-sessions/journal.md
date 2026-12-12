@@ -28,6 +28,7 @@ and workspaces.
   - A restarted host marks running turns, inputs and sub-agents `interrupted`. The reason is `restart`, or `host_lost` when the previous owner died without releasing the lease.
   - Nothing is relaunched.
   - The next user input carries a one-time notice listing the affected work.
+  - A configuration change that was still deferred (`snapshot.pendingUpdate`) is applied at startup, so it always reaches a terminal `session.updated` outcome.
 - **One owner:** a second host for the same scope fails with `journal_locked`. A host whose lease was taken over gets `host.leaseLost` and stops.
 - **Schema evolution:** ordered, forward-only migrations. A journal written by a newer Core is refused (`store_incompatible`) and left untouched.
 - **Private:** directory 0700 and file 0600 on POSIX; current-user ACLs on Windows.
