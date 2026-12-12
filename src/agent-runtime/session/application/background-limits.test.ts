@@ -185,6 +185,53 @@ describe('background caps never cut useful work', () => {
     expect(driver.closed).toBe('limit')
   })
 
+  it('re-arms the cap from the end of a user turn that came and went while sub-agents stayed live (no idle in between)', async () => {
+    const ctx = setup()
+    const MAX = 2 * 60 * MINUTE
+    const { sessionId } = await ctx.service.open({ driver: 'claude-like', model: 'm', cwd: '/r', policy: { subagents: 'enabled', limits: { backgroundMaxMs: MAX } } })
+    await ctx.service.send(sessionId, { inputId: 'u1', text: 'start the jobs', delivery: 'queue' })
+    const driver = ctx.factory.last
+    const keepReporting = (untilMs: number) => {
+      while (ctx.clock.now() < untilMs && driver.closed === null) {
+        driver.emit({ kind: 'subagent.output', subagentId: 'a1', channel: 'text', delta: '.' })
+        ctx.clock.advance(MINUTE)
+      }
+    }
+    // T0: the user's turn ends with a background sub-agent live; the cap is armed for T0 + 2 h.
+    driver.emit(
+      { kind: 'input.receipt', inputId: 'u1', state: 'started' },
+      { kind: 'turn.started', trigger: 'input', inputIds: ['u1'] },
+      { kind: 'subagent.started', subagentId: 'a1', parentId: null, agentKind: 'background', description: 'Long job' },
+      { kind: 'turn.completed', status: 'completed', text: 'LAUNCHED', usage: {} },
+    )
+    const t0 = ctx.clock.now()
+    expect(ctx.service.snapshot(sessionId).phase).toBe('background')
+    keepReporting(t0 + 100 * MINUTE)
+    // T0 + 1 h 40: a user turn runs for 5 minutes and ends with the sub-agent still live.
+    await ctx.service.send(sessionId, { inputId: 'u2', text: 'status?', delivery: 'queue' })
+    driver.emit({ kind: 'input.receipt', inputId: 'u2', state: 'started' }, { kind: 'turn.started', trigger: 'input', inputIds: ['u2'] })
+    keepReporting(t0 + 105 * MINUTE)
+    driver.emit({ kind: 'turn.completed', status: 'completed', text: 'still running', usage: {} })
+    const userTurnEnd = ctx.clock.now()
+    expect(ctx.service.snapshot(sessionId).phase).toBe('background')
+
+    // The old deadline (T0 + 2 h, 14 min after the user's message) passes without a retirement.
+    keepReporting(userTurnEnd + MAX - MINUTE)
+    await tick()
+    expect(ctx.clock.now()).toBeGreaterThan(t0 + MAX)
+    expect(driver.closed).toBeNull()
+    // The cap fires at the end of the user turn + backgroundMaxMs.
+    keepReporting(userTurnEnd + MAX + MINUTE)
+    await tick()
+    expect(driver.closed).toBe('limit')
+    const retired = ctx.of(sessionId, 'session.process').find((event) => event.state === 'retired')!
+    expect(Date.parse(retired.at)).toBe(userTurnEnd + MAX)
+    expect(ctx.service.snapshot(sessionId).subagents.a1).toMatchObject({ phase: 'stopped', reason: 'limit' })
+    // Live sub-agents throughout: the session never passed through idle before the retirement.
+    const phases = ctx.of(sessionId, 'session.phase').filter((event) => Date.parse(event.at) < userTurnEnd + MAX).map((event) => event.phase)
+    expect(phases).not.toContain('idle')
+  })
+
   it('keeps a process idle after autonomous work ended on its own, even past the cap', async () => {
     const ctx = setup()
     const start = ctx.clock.now()
