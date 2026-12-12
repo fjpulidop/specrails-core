@@ -300,6 +300,9 @@ export class ClaudeTranslator {
     const usage = frame.usage as Frame | undefined
     const modelUsage = frame.modelUsage as Frame | undefined
     const context = this.context(modelUsage)
+    // The turn's model is the main agent's (the init model), not whichever key `modelUsage` lists
+    // first: the CLI also bills auxiliary calls (a small model for titles, hooks or summaries).
+    const mainModel = modelUsage ? contextWindow(modelUsage, this.initModel, this.messageModel).model ?? Object.keys(modelUsage)[0] ?? null : null
     return [{
       kind: 'turn.completed',
       status: interrupted ? 'stopped' : failed ? 'failed' : 'completed',
@@ -311,7 +314,7 @@ export class ClaudeTranslator {
         outputTokens: num(usage?.output_tokens) ?? null,
         cacheReadTokens: num(usage?.cache_read_input_tokens) ?? null,
         cacheWriteTokens: num(usage?.cache_creation_input_tokens) ?? null,
-        model: modelUsage ? Object.keys(modelUsage)[0] ?? null : null,
+        model: mainModel,
       },
       ...(context ? { context } : {}),
     }]
