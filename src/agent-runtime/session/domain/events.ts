@@ -2,6 +2,7 @@ import type {
   Attachment,
   ContextUsage,
   InputDelivery,
+  LimitRetirement,
   OutputChannel,
   RateLimitInfo,
   SessionPhase,
@@ -19,6 +20,11 @@ import type {
  * protocol version (docs/agent-sessions/protocol.md).
  */
 
+export type UpdateOutcome = 'applied' | 'deferred' | 'superseded' | 'dropped'
+
+/** Closed list of `session.updated` outcomes (mirrored into integration-contract.json). */
+export const SESSION_UPDATE_OUTCOMES = Object.freeze(['applied', 'deferred', 'superseded', 'dropped'] as const satisfies readonly UpdateOutcome[])
+
 export interface ToolActivity {
   toolUseId: string
   name: string
@@ -31,9 +37,15 @@ export interface ToolActivity {
 export type SessionEventBody =
   | { type: 'session.opened'; driver: string; model: string; effort?: string; systemPrompt?: string; policy: SessionPolicy; resumed: boolean; providerSessionRef: string | null }
   | { type: 'session.phase'; phase: SessionPhase }
-  | { type: 'session.process'; state: 'started' | 'retired' | 'exited'; generation: number; reason?: string; exitCode?: number | null }
+  /** `limit` is set when a background cap retired the process (reason `limit`). */
+  | { type: 'session.process'; state: 'started' | 'retired' | 'exited'; generation: number; reason?: string; exitCode?: number | null; limit?: LimitRetirement }
   | { type: 'session.provider-ref'; providerSessionRef: string }
-  | { type: 'session.updated'; changes: Record<string, unknown>; outcome: 'applied' | 'deferred' }
+  /**
+   * A configuration change. `deferred` is always followed, for the pending change
+   * as a whole, by exactly one `applied`, `superseded` (a later update made it a
+   * no-op) or `dropped` (`reason`, e.g. the session closed first).
+   */
+  | { type: 'session.updated'; changes: Record<string, unknown>; outcome: UpdateOutcome; reason?: string }
   | { type: 'session.closed'; reason: string }
   | { type: 'input.accepted'; inputId: string; delivery: InputDelivery; text: string; attachments?: Attachment[] }
   | { type: 'input.state'; inputId: string; state: 'queued' | 'started' | 'completed' | 'rejected' | 'interrupted'; turnId?: string; reason?: string }

@@ -1,5 +1,6 @@
 import { SessionError } from './errors.js'
 import { fingerprint } from './fingerprint.js'
+import { withDefaultLimits } from './policy.js'
 import type { SessionEvent, SessionEventEnvelope } from './events.js'
 import {
   INPUT_TRANSITIONS,
@@ -101,6 +102,11 @@ export interface SessionSnapshot {
   closedReason: string | null
   /** The provider account's last reported usage-limit state; absent until the driver reports one. */
   rateLimit?: RateLimitInfo
+  /**
+   * Configuration changes `session.update` deferred and no terminal outcome
+   * settled yet (merged in order); absent when none. Restored after a restart.
+   */
+  pendingUpdate?: Record<string, unknown>
 }
 
 export function emptySnapshot(sessionId: string): SessionSnapshot {
@@ -174,10 +180,13 @@ export function applyEvent(state: SessionSnapshot, event: SessionEvent): Session
     case 'session.provider-ref':
       return { ...state, providerSessionRef: event.providerSessionRef }
     case 'session.updated': {
-      if (event.outcome === 'deferred') return state
+      if (event.outcome === 'deferred') return { ...state, pendingUpdate: { ...(state.pendingUpdate ?? {}), ...event.changes } }
+      // Every other outcome settles whatever was pending (an applied change includes it).
+      const { pendingUpdate: _settled, ...rest } = state
+      if (event.outcome !== 'applied') return rest
       const changes = event.changes as { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicy }
       return {
-        ...state,
+        ...rest,
         model: changes.model ?? state.model,
         effort: changes.effort ?? state.effort,
         systemPrompt: changes.systemPrompt ?? state.systemPrompt,
@@ -334,9 +343,10 @@ export function liveSubagents(state: SessionSnapshot): SubagentNode[] {
 
 /**
  * Journals written before `subagentRuntime` existed carry policies without it:
- * those sessions ran native sub-agents, so replay reads them as such.
+ * those sessions ran native sub-agents, so replay reads them as such. Limits
+ * added since a policy was journaled read as their defaults.
  */
 export function normalizePolicy(policy: SessionPolicy): SessionPolicy {
-  return policy.subagentRuntime ? policy : { ...policy, subagentRuntime: { mode: 'native' } }
+  return { ...policy, subagentRuntime: policy.subagentRuntime ?? { mode: 'native' }, limits: withDefaultLimits(policy.limits) }
 }
 

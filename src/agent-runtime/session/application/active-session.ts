@@ -4,7 +4,7 @@ import { fingerprint } from '../domain/fingerprint.js'
 import { buildInterruptionNotice } from '../domain/interruption.js'
 import { nativeSubagentsAllowed, subagentsActive } from '../domain/policy.js'
 import { applyEvent, liveSubagents, type SessionSnapshot } from '../domain/snapshot.js'
-import { EMPTY_USAGE, type ContextUsage, type DriverDescriptor, type InputDelivery, type SessionPolicy, type SubagentPhase, type Usage } from '../domain/types.js'
+import { EMPTY_USAGE, type ContextUsage, type DriverDescriptor, type InputDelivery, type LimitKind, type LimitRetirement, type SessionPolicy, type SubagentPhase, type Usage } from '../domain/types.js'
 import { FRESH_BASELINE, UNKNOWN_BASELINE, computeTurnUsage, withEstimatedCost, type RateCard, type ReportedUsage, type UsageBaseline } from '../domain/usage.js'
 import type { Clock, CloseReason, DriverEvent, DriverFactory, DriverInput, DriverSession, Ids, SessionJournal } from '../ports.js'
 import { OutputBuffer, type OutputLimits } from './output-buffer.js'
@@ -44,6 +44,8 @@ interface Teardown {
   keepInputIds?: ReadonlySet<string>
   /** The cut turn consumed its started inputs: complete them instead of reporting them unseen. */
   completeStarted?: boolean
+  /** Set when a background cap retires the process; journaled on `session.process`. */
+  limit?: LimitRetirement
 }
 
 /** Delegated results the parent never saw: the agent receives them in a system turn. */
@@ -89,11 +91,19 @@ export class ActiveSession {
   private pendingInterrupt: { turnId: string; inputs: DriverInput[] } | null = null
   /** Inputs the application wrote on its own (policy-driven turns). */
   private readonly systemInputIds = new Set<string>()
-  private pendingDeferred: Record<string, unknown> | null = null
+  /** Changes `update` deferred; applied (or settled) at the first point nothing would be cut. */
+  private pendingDeferred: Record<string, unknown> | null
   private roster: string[] | null = null
   private handoffs = 0
-  /** Tool calls (the turn's and its sub-agents') that started and have not completed. */
-  private readonly toolsInFlight = new Set<string>()
+  /**
+   * Tool calls that started and have not completed, with their owner: the
+   * sub-agent id, or null for the turn's own calls.
+   */
+  private readonly toolsInFlight = new Map<string, string | null>()
+  /** The retirement in progress; writes wait for it instead of reaching a closing process. */
+  private retiring: Promise<void> | null = null
+  /** Inputs written to the live process whose turn has not started yet (they die with it). */
+  private readonly inFlightInputs = new Set<string>()
   /**
    * Text the turn streams around its tool calls arrives as separate messages
    * with no whitespace between them. `broken` = text was streamed and a tool
@@ -103,7 +113,16 @@ export class ActiveSession {
   private finishedSinceLastTurn = new Set<string>()
   /** Finished delegated sub-agents whose results the agent has not received yet. */
   private readonly delegatedResults = new Map<string, { description: string; status: string; result: string }>()
-  private lastUserTurnAt: number | null = null
+  /** Last user input (accepted or starting a turn); null when Core never saw one. */
+  private lastUserTurnAt: number | null
+  /** Start of autonomous work: the later of the last user input and the end of the last user turn. */
+  private autonomousSince: number | null
+  /** USD spent by autonomous turns and delegated sub-agents since the last user input; null until one reports a cost. */
+  private backgroundSpentUsd: number | null = null
+  /** A background cap was reached while work was running: retire at the next safe point. */
+  private softLimit: { kind: LimitKind; graceExpired: boolean } | null = null
+  /** A cap retired the process: Core starts no autonomous turn until the user is back. */
+  private limitRetired = false
   lastUsedAt: number
 
   constructor(readonly sessionId: string, snapshot: SessionSnapshot, private config: SessionConfig, private readonly deps: ActiveSessionDeps) {
@@ -115,11 +134,29 @@ export class ActiveSession {
     this.lastUsedAt = deps.clock.now()
     const ref = snapshot.providerSessionRef
     this.baseline = ref ? deps.journal.baseline(ref) ?? UNKNOWN_BASELINE : FRESH_BASELINE
+    // A change deferred before a restart is still owed an outcome.
+    this.pendingDeferred = snapshot.pendingUpdate ? { ...snapshot.pendingUpdate } : null
+    const lastUserTurn = [...snapshot.turns].reverse().find((turn) => turn.origin === 'user')
+    const startedAt = lastUserTurn ? Date.parse(lastUserTurn.startedAt) : Number.NaN
+    this.lastUserTurnAt = Number.isFinite(startedAt) ? startedAt : null
+    this.autonomousSince = this.lastUserTurnAt
   }
 
   get processAlive(): boolean { return this.driver !== null || this.opening !== null }
   get isBusy(): boolean { return this.state.openTurn !== null || liveSubagents(this.state).length > 0 }
   get policy(): SessionPolicy { return this.config.policy }
+
+  /**
+   * A configuration change restarts the provider process, so it waits while
+   * that would cut work: a turn, a native sub-agent, or an input on its way to
+   * the provider. Delegated sub-agents are child sessions and do not block it.
+   */
+  private get configBlocked(): boolean {
+    if (this.state.openTurn || this.pendingInterrupt || this.heldInputs.length > 0 || this.interruptQueue.length > 0) return true
+    if (liveSubagents(this.state).some((node) => !node.delegated)) return true
+    // Inputs already written (queued by the provider, or about to start a turn) would die with the process.
+    return this.processAlive && this.inFlightInputs.size > 0
+  }
 
   // ── Use cases ─────────────────────────────────────────────────────────────
 
@@ -132,6 +169,10 @@ export class ActiveSession {
       }
       return { inputId: input.inputId, state: existing.state }
     }
+    // The user is back: background caps count from here.
+    this.noteUserActivity(true)
+    // A change deferred while work ran is in place before this input's turn.
+    await this.applyPending()
     const notice = buildInterruptionNotice(this.state)
     this.commit([
       { type: 'input.accepted', inputId: input.inputId, delivery: input.delivery, text: input.text, ...(input.attachments ? { attachments: input.attachments } : {}) },
@@ -196,25 +237,44 @@ export class ActiveSession {
     }
   }
 
-  /** Apply now when nothing is running; otherwise defer to the next idle point. */
+  /**
+   * Apply now when nothing would be cut (together with any change still
+   * pending); otherwise defer to the first point where nothing would be.
+   * `applied` means the effective configuration is the requested one.
+   */
   async update(changes: { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicy }): Promise<'applied' | 'deferred'> {
     this.assertOpen()
     const recorded: Record<string, unknown> = Object.fromEntries(Object.entries(changes).filter(([, value]) => value !== undefined))
     // Hosts re-send their whole configuration before every turn. A change that
     // leaves the effective configuration as it is must not restart the process.
-    const effective: Record<string, unknown> = { ...this.config, ...(this.pendingDeferred ?? {}) }
-    if (Object.entries(recorded).every(([key, value]) => sameValue(effective[key], value))) return this.pendingDeferred ? 'deferred' : 'applied'
-    if (this.isBusy) {
-      this.pendingDeferred = { ...(this.pendingDeferred ?? {}), ...recorded }
-      this.commit([{ type: 'session.updated', changes: recorded, outcome: 'deferred' }])
-      return 'deferred'
+    const wanted = this.differences({ ...(this.pendingDeferred ?? {}), ...recorded })
+    const pending = this.pendingDeferred
+    if (Object.keys(wanted).length === 0) {
+      // A later update reverted what was pending: nothing is left to apply.
+      if (pending) {
+        this.pendingDeferred = null
+        this.commit([{ type: 'session.updated', changes: recorded, outcome: 'superseded', reason: 'reverted' }])
+      }
+      return 'applied'
     }
-    await this.applyChanges(recorded)
-    return 'applied'
+    if (!this.configBlocked) {
+      this.pendingDeferred = null
+      await this.applyChanges(wanted)
+      return 'applied'
+    }
+    if (pending && sameValue(pending, wanted)) return 'deferred'
+    this.pendingDeferred = wanted
+    this.commit([{ type: 'session.updated', changes: recorded, outcome: 'deferred' }])
+    return 'deferred'
   }
 
   async close(reason: string): Promise<void> {
     if (this.state.status === 'closed') return
+    if (this.pendingDeferred) {
+      const changes = this.pendingDeferred
+      this.pendingDeferred = null
+      this.commit([{ type: 'session.updated', changes, outcome: 'dropped', reason: 'session_closed' }])
+    }
     await this.retire('session_closed', { turnStatus: 'stopped', subagentPhase: 'stopped', reason: 'host_request' })
     this.commit([{ type: 'session.closed', reason }])
     this.timers.cancelAll()
@@ -231,11 +291,29 @@ export class ActiveSession {
     if (delegated.length > 0) this.commit(delegated.map((subagentId) => ({ type: 'subagent.phase' as const, subagentId, phase: 'interrupted' as const, reason })))
     this.endRunningWork({ turnStatus: 'interrupted', subagentPhase: 'interrupted', reason })
     if (hadProcess) this.commit([{ type: 'session.process', state: 'exited', generation: this.state.process.generation, reason, exitCode: null }])
+    // Nothing runs any more: a change deferred before the restart applies now.
+    void this.applyPending()
   }
 
-  /** Retire the provider process; running work ends as described by `teardown`. */
+  /**
+   * Retire the provider process; running work ends as described by `teardown`.
+   * A retirement already in progress is joined, never repeated.
+   */
   async retire(reason: CloseReason, teardown: Teardown): Promise<void> {
-    this.timers.cancel('idle', 'stall', 'backgroundMax', 'turnInactivity', 'settle', 'interruptGrace')
+    if (this.retiring) return this.retiring
+    let done!: () => void
+    this.retiring = new Promise<void>((resolve) => { done = resolve })
+    try {
+      await this.retireProcess(reason, teardown)
+    } finally {
+      this.retiring = null
+      done()
+    }
+  }
+
+  private async retireProcess(reason: CloseReason, teardown: Teardown): Promise<void> {
+    this.timers.cancel('idle', 'stall', 'backgroundMax', 'limitGrace', 'turnInactivity', 'settle', 'interruptGrace')
+    this.softLimit = null
     const driver = this.driver ?? (this.opening ? await this.opening.catch(() => null) : null)
     if (!driver) return
     this.closing = true
@@ -245,8 +323,11 @@ export class ActiveSession {
       this.closing = false
       this.driver = null
       this.liveGeneration = null
+      this.toolsInFlight.clear()
       this.endRunningWork(teardown)
-      this.commit([{ type: 'session.process', state: 'retired', generation: this.generation, reason }])
+      this.commit([{ type: 'session.process', state: 'retired', generation: this.generation, reason, ...(teardown.limit ? { limit: teardown.limit } : {}) }])
+      // Nothing runs any more: a deferred change applies to the next process.
+      void this.applyPending()
       this.deps.touched(this)
     }
   }
@@ -338,9 +419,20 @@ export class ActiveSession {
   /** Write one input to the provider; a failed write leaves the input `interrupted`, never half-sent. */
   private async write(input: DriverInput): Promise<void> {
     try {
-      const driver = await this.ensureDriver()
-      await driver.send(input)
+      for (;;) {
+        // Never hand an input to a process that is being retired: wait, then
+        // deliver it to the next one unless the teardown ended it.
+        if (this.retiring) { await this.retiring; continue }
+        const state = this.state.inputs[input.inputId]?.state
+        if (state !== undefined && state !== 'accepted' && state !== 'queued') return
+        const driver = await this.ensureDriver()
+        if (this.retiring) continue
+        this.inFlightInputs.add(input.inputId)
+        await driver.send(input)
+        return
+      }
     } catch (error) {
+      this.inFlightInputs.delete(input.inputId)
       const current = this.state.inputs[input.inputId]?.state
       if (current === 'accepted' || current === 'queued') {
         this.commit([{ type: 'input.state', inputId: input.inputId, state: 'interrupted', reason: 'delivery_failed' }])
@@ -395,6 +487,8 @@ export class ActiveSession {
       }
       throw error
     }
+    // A cap reached mid-work retires the process at the first safe point.
+    this.maybeRetireForLimit()
   }
 
   private handleDriverEvent(event: DriverEvent): void {
@@ -408,10 +502,12 @@ export class ActiveSession {
         if (this.closing) return
         this.driver = null
         this.liveGeneration = null
-        this.timers.cancel('idle', 'stall', 'backgroundMax', 'turnInactivity', 'settle', 'interruptGrace')
+        this.timers.cancel('idle', 'stall', 'backgroundMax', 'limitGrace', 'turnInactivity', 'settle', 'interruptGrace')
+        this.softLimit = null
         this.toolsInFlight.clear()
         this.endRunningWork({ turnStatus: 'failed', subagentPhase: 'interrupted', reason: 'crashed', error: `Provider process exited (code ${event.exitCode ?? 'none'}${event.signal ? `, signal ${event.signal}` : ''})` })
         this.commit([{ type: 'session.process', state: 'exited', generation: this.generation, exitCode: event.exitCode, reason: 'crashed' }])
+        void this.applyPending()
         this.deps.touched(this)
         return
       case 'provider.ref':
@@ -425,6 +521,7 @@ export class ActiveSession {
         const input = this.state.inputs[event.inputId]
         if (!input || input.state === event.state) return
         if (event.state === 'rejected') this.forgetPendingInterrupt([event.inputId])
+        if (event.state === 'completed' || event.state === 'rejected') this.inFlightInputs.delete(event.inputId)
         this.commit([{ type: 'input.state', inputId: event.inputId, state: event.state, ...(this.state.openTurn && event.state !== 'queued' ? { turnId: this.state.openTurn.turnId } : {}), ...(event.reason ? { reason: event.reason } : {}) }])
         return
       }
@@ -463,6 +560,7 @@ export class ActiveSession {
           { type: 'subagent.phase', subagentId: event.subagentId, phase: event.phase, ...(event.reason ? { reason: event.reason } : {}) },
           ...(event.phase === 'running' ? [] : this.output.drainSubagent(event.subagentId)),
         ])
+        if (event.phase !== 'running') this.forgetTools((owner) => owner === event.subagentId)
         this.afterSubagentChange()
         return
       case 'subagent.output':
@@ -499,12 +597,13 @@ export class ActiveSession {
     const origin = trigger === 'continuation' ? 'subagent' : system ? 'system' : 'user'
     const triggeredBy = origin === 'user' ? undefined : [...this.finishedSinceLastTurn]
     if (origin === 'user') {
-      this.lastUserTurnAt = this.deps.clock.now()
+      this.noteUserActivity(false)
       // The handoff bound is per settle cycle: a user turn starts a new one.
       this.handoffs = 0
     }
     this.finishedSinceLastTurn.clear()
     this.textSegment = 'none'
+    for (const id of inputIds) this.inFlightInputs.delete(id)
     if (this.pendingInterrupt?.inputs.some((input) => inputIds.includes(input.inputId))) this.pendingInterrupt = null
     this.timers.cancel('idle', 'stall')
     this.commit([
@@ -517,7 +616,8 @@ export class ActiveSession {
   private completeTurn(reportedStatus: 'completed' | 'failed' | 'stopped', reportedText: string, reported: ReportedUsage, error?: string, context?: ContextUsage): void {
     const turn = this.requireTurn()
     this.timers.cancel('turnInactivity', 'interruptGrace')
-    this.toolsInFlight.clear()
+    // The turn's own tool calls end with it; background sub-agents' calls go on.
+    this.forgetTools((owner) => owner === null || this.state.subagents[owner]?.phase !== 'running')
     // A stop the application asked for to run an interrupting input is an interruption.
     const status = reportedStatus === 'stopped' && this.pendingInterrupt?.turnId === turn.turnId ? 'interrupted' : reportedStatus
     // Commit buffered deltas first so a cut turn keeps the partial text it streamed.
@@ -532,6 +632,14 @@ export class ActiveSession {
       ],
       baselineOption,
     )
+    // Inputs this turn consumed are no longer on their way.
+    for (const id of [...this.inFlightInputs]) {
+      const state = this.state.inputs[id]?.state
+      if (state !== 'accepted' && state !== 'queued') this.inFlightInputs.delete(id)
+    }
+    // Autonomous work is counted from the end of the user's own turn.
+    if (turn.origin === 'user') this.autonomousSince = this.deps.clock.now()
+    else this.addBackgroundSpend(usage.costUsd)
     this.settlePhaseAfterTurn()
     void this.releaseHeldInput()
   }
@@ -599,6 +707,7 @@ export class ActiveSession {
     if (this.finishedSinceLastTurn.size === 0 || this.handoffs >= policy.limits.maxSettleHandoffs || !this.driver) return
     // A user correction runs first; the next settle point collects the sub-agents.
     if (this.pendingInterrupt) return
+    if (this.autonomyCapped() || this.retiring) return
     this.handoffs += 1
     const inputId = this.deps.ids.input()
     this.systemInputIds.add(inputId)
@@ -608,10 +717,12 @@ export class ActiveSession {
 
   /** Give the agent the results of delegated sub-agents it has not seen. */
   private maybeDeliverDelegatedResults(): boolean {
-    if (this.delegatedResults.size === 0 || this.state.openTurn || this.state.status === 'closed' || this.closing) return false
+    if (this.delegatedResults.size === 0 || this.state.openTurn || this.state.status === 'closed' || this.closing || this.retiring) return false
     // A user correction runs first; the results follow at the next settle point.
     if (this.pendingInterrupt) return false
     if (this.handoffs >= this.config.policy.limits.maxSettleHandoffs) return false
+    // Past a background cap the results wait for the user's next turn.
+    if (this.autonomyCapped()) return false
     const results = [...this.delegatedResults.values()]
     this.delegatedResults.clear()
     this.handoffs += 1
@@ -661,7 +772,10 @@ export class ActiveSession {
     if (!outcome.collected && (result || phase !== 'idle')) {
       this.delegatedResults.set(subagentId, { description: node.description, status: phase === 'idle' ? 'completed' : phase, result: result || `It ended without a result (${outcome.reason ?? phase}).` })
     }
+    // Separately billed spend outside the user's own turn is autonomous work.
+    if (this.state.openTurn?.origin !== 'user') this.addBackgroundSpend(outcome.usage?.costUsd ?? null)
     this.afterSubagentChange()
+    this.maybeRetireForLimit()
   }
 
   /** A host received these results through a wait; never inject them again. */
@@ -673,10 +787,13 @@ export class ActiveSession {
 
   private enterIdle(): void {
     this.timers.cancel('stall', 'backgroundMax')
-    if (this.pendingDeferred) {
-      const changes = this.pendingDeferred
-      this.pendingDeferred = null
-      void this.applyChanges(changes)
+    // Idle means nothing runs: autonomous work ended on its own, so a cap
+    // reached on the way has nothing left to stop.
+    this.clearSoftLimit()
+    this.toolsInFlight.clear()
+    const applying = this.applyPending()
+    if (applying) {
+      void applying.catch(() => undefined)
       return
     }
     if (this.processAlive) this.timers.arm('idle', this.config.policy.limits.idleMs, () => void this.retire('idle', this.idleTeardown('idle')))
@@ -684,11 +801,145 @@ export class ActiveSession {
   }
 
   private enterBackground(): void {
+    this.timers.arm('stall', this.config.policy.limits.stallMs, () => void this.retire('stalled', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'stalled' }))
+    this.armBackgroundCap()
+  }
+
+  // ── Background caps ───────────────────────────────────────────────────────
+  //
+  // `backgroundMaxMs` and `backgroundBudgetUsd` bound autonomous work since the
+  // last user input. Reaching one never cuts work outright: with no turn and no
+  // tool call running the process retires at once; otherwise the cap is soft
+  // and the process retires when the turn ends. After `limitGraceMs` Core stops
+  // waiting for the turn and retires at the first point no tool call is in
+  // flight; a tool call still running `toolInactivityMs` later is cut.
+
+  /**
+   * The user sent input or started a turn: autonomous work counts from now.
+   * The cap is re-armed only for a session already in the background; a user
+   * turn is never capped (it re-arms when it ends).
+   */
+  private noteUserActivity(rearm: boolean): void {
+    const now = this.deps.clock.now()
+    this.lastUserTurnAt = now
+    this.autonomousSince = now
+    this.backgroundSpentUsd = null
+    this.limitRetired = false
+    this.clearSoftLimit()
+    this.timers.cancel('backgroundMax')
+    if (rearm && this.state.phase === 'background' && !this.state.openTurn) this.armBackgroundCap()
+  }
+
+  /** Deadline from the start of autonomous work; it does not slide with activity. */
+  private armBackgroundCap(): void {
+    const now = this.deps.clock.now()
+    const since = this.autonomousSince ?? (this.autonomousSince = now)
+    const remaining = Math.max(0, this.config.policy.limits.backgroundMaxMs - (now - since))
+    this.timers.ensure('backgroundMax', remaining, () => {
+      this.reachLimit('time')
+      this.maybeRetireForLimit()
+    })
+  }
+
+  private addBackgroundSpend(costUsd: number | null): void {
+    if (costUsd === null) return
+    this.backgroundSpentUsd = (this.backgroundSpentUsd ?? 0) + costUsd
+    if (this.overBudget()) this.reachLimit('budget')
+  }
+
+  private overBudget(): boolean {
+    const budget = this.config.policy.limits.backgroundBudgetUsd
+    return budget !== undefined && this.backgroundSpentUsd !== null && this.backgroundSpentUsd >= budget
+  }
+
+  /** Past a cap, Core starts no autonomous turn of its own until the user is back. */
+  private autonomyCapped(): boolean {
+    return this.limitRetired || this.overBudget()
+  }
+
+  /** Mark a cap as reached. The caller's check point retires the process when it is safe. */
+  private reachLimit(kind: LimitKind): void {
+    if (this.softLimit || this.state.status === 'closed' || !this.processAlive || this.retiring) return
+    // A user input on its way restarts the caps when its turn starts: never cut it.
+    if (this.userInputWaiting()) return
+    this.softLimit = { kind, graceExpired: false }
+    if (this.atLimitSafePoint()) return
     const limits = this.config.policy.limits
-    this.timers.arm('stall', limits.stallMs, () => void this.retire('stalled', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'stalled' }))
-    const since = this.lastUserTurnAt ?? this.deps.clock.now()
-    const remaining = Math.max(0, limits.backgroundMaxMs - (this.deps.clock.now() - since))
-    this.timers.ensure('backgroundMax', remaining, () => void this.retire('limit', { turnStatus: 'stopped', subagentPhase: 'stopped', reason: 'limit' }))
+    const cap = kind === 'time' ? `time limit (${formatMinutes(limits.backgroundMaxMs)})` : `budget (${limits.backgroundBudgetUsd} USD)`
+    this.commit([{
+      type: 'provider.diagnostic',
+      level: 'info',
+      code: 'session.limit_reached',
+      message: `The background ${cap} was reached while work is running. The process retires when the turn ends, or between tool calls after ${formatMinutes(limits.limitGraceMs)}.`,
+    }])
+    this.timers.arm('limitGrace', limits.limitGraceMs, () => this.onLimitGrace())
+  }
+
+  /** No tool call is in flight, and no turn either unless the grace ran out. */
+  private atLimitSafePoint(): boolean {
+    if (this.toolsInFlight.size > 0) return false
+    return this.state.openTurn === null || this.softLimit?.graceExpired === true
+  }
+
+  private onLimitGrace(): void {
+    const limit = this.softLimit
+    if (!limit || this.state.status === 'closed') return
+    if (limit.graceExpired) {
+      // Tool calls outlived the grace plus the bound a silent tool call gets.
+      void this.retireForLimit()
+      return
+    }
+    limit.graceExpired = true
+    if (this.atLimitSafePoint()) {
+      void this.retireForLimit()
+      return
+    }
+    this.timers.arm('limitGrace', this.config.policy.limits.toolInactivityMs, () => this.onLimitGrace())
+  }
+
+  private maybeRetireForLimit(): void {
+    if (this.softLimit && !this.retiring && this.atLimitSafePoint()) void this.retireForLimit()
+  }
+
+  private async retireForLimit(): Promise<void> {
+    const limit = this.softLimit
+    if (!limit || this.retiring || this.state.status === 'closed') return
+    if (this.userInputWaiting()) {
+      this.clearSoftLimit()
+      return
+    }
+    const limits = this.config.policy.limits
+    const turnCut = this.state.openTurn !== null
+    const detail: LimitRetirement = {
+      kind: limit.kind,
+      sinceLastUserTurnMs: this.lastUserTurnAt === null ? null : this.deps.clock.now() - this.lastUserTurnAt,
+      spentUsd: this.backgroundSpentUsd,
+      ...(limit.kind === 'time' ? { limitMs: limits.backgroundMaxMs } : limits.backgroundBudgetUsd !== undefined ? { budgetUsd: limits.backgroundBudgetUsd } : {}),
+      turnCut,
+      toolCut: this.toolsInFlight.size > 0,
+    }
+    this.limitRetired = true
+    await this.retire('limit', {
+      turnStatus: 'stopped',
+      subagentPhase: 'stopped',
+      reason: 'limit',
+      limit: detail,
+      ...(turnCut ? { error: `Stopped at the background ${limit.kind === 'time' ? 'time limit' : 'budget'} after the grace period` } : {}),
+    })
+  }
+
+  private clearSoftLimit(): void {
+    this.softLimit = null
+    this.timers.cancel('limitGrace')
+  }
+
+  /** A user input accepted and not started yet (system inputs excluded). */
+  private userInputWaiting(): boolean {
+    return Object.values(this.state.inputs).some((input) => (input.state === 'accepted' || input.state === 'queued') && !this.systemInputIds.has(input.inputId))
+  }
+
+  private forgetTools(match: (owner: string | null) => boolean): void {
+    for (const [toolUseId, owner] of this.toolsInFlight) if (match(owner)) this.toolsInFlight.delete(toolUseId)
   }
 
   private idleTeardown(reason: string): Teardown {
@@ -704,7 +955,7 @@ export class ActiveSession {
   private trackToolInFlight(event: DriverEvent): void {
     const tool = event.kind === 'turn.tool' ? event : event.kind === 'subagent.output' ? event.tool : undefined
     if (!tool?.toolUseId) return
-    if (tool.phase === 'started') this.toolsInFlight.add(tool.toolUseId)
+    if (tool.phase === 'started') this.toolsInFlight.set(tool.toolUseId, event.kind === 'subagent.output' ? event.subagentId : null)
     else this.toolsInFlight.delete(tool.toolUseId)
   }
 
@@ -724,6 +975,29 @@ export class ActiveSession {
     if (this.state.phase === 'background') this.timers.arm('stall', this.config.policy.limits.stallMs, () => void this.retire('stalled', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'stalled' }))
   }
 
+  /** The entries of `changes` that differ from the current configuration. */
+  private differences(changes: Record<string, unknown>): Record<string, unknown> {
+    const current = this.config as unknown as Record<string, unknown>
+    return Object.fromEntries(Object.entries(changes).filter(([key, value]) => !sameValue(current[key], value)))
+  }
+
+  /**
+   * Settle the pending change when nothing would be cut: apply what still
+   * differs, or record it superseded when nothing does. Returns the apply
+   * (which retires a live process), or undefined when nothing was applied.
+   */
+  private applyPending(): Promise<void> | undefined {
+    if (!this.pendingDeferred || this.state.status === 'closed' || this.configBlocked) return undefined
+    const pending = this.pendingDeferred
+    this.pendingDeferred = null
+    const changes = this.differences(pending)
+    if (Object.keys(changes).length === 0) {
+      this.commit([{ type: 'session.updated', changes: pending, outcome: 'superseded', reason: 'unchanged' }])
+      return undefined
+    }
+    return this.applyChanges(changes)
+  }
+
   private async applyChanges(changes: Record<string, unknown>): Promise<void> {
     const next = changes as { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicy }
     this.config = {
@@ -735,7 +1009,11 @@ export class ActiveSession {
     }
     this.commit([{ type: 'session.updated', changes, outcome: 'applied' }])
     // Provider flags are fixed at spawn: the next turn starts a new process with the new config.
-    if (this.processAlive) await this.retire('config_change', this.idleTeardown('config_change'))
+    if (this.processAlive && !this.retiring) {
+      await this.retire('config_change', this.idleTeardown('config_change'))
+      // Results owed to the agent go to the new process.
+      this.maybeDeliverDelegatedResults()
+    }
   }
 
   private async releaseHeldInput(): Promise<void> {
@@ -783,6 +1061,7 @@ export class ActiveSession {
     }
     this.heldInputs.length = 0
     this.interruptQueue.length = 0
+    this.inFlightInputs.clear()
     this.pendingInterrupt = null
     // With delegated work still running the session stays in the background.
     const nextPhase = this.delegatedLive().length > 0 ? 'background' : 'idle'
@@ -858,6 +1137,11 @@ export class ActiveSession {
     this.lastUsedAt = this.deps.clock.now()
     this.deps.touched(this)
   }
+}
+
+function formatMinutes(ms: number): string {
+  const minutes = ms / 60_000
+  return minutes >= 120 && minutes % 60 === 0 ? `${minutes / 60} h` : `${Math.round(minutes * 10) / 10} min`
 }
 
 /** Structural equality for configuration values (key order does not matter). */

@@ -80,8 +80,23 @@ export interface SessionLimits {
   idleMs: number
   /** In `background`, retire when no provider frame arrives for this long. */
   stallMs: number
-  /** In `background`, retire this long after the last user turn. */
+  /**
+   * Cap on autonomous work (continuation and system turns, background
+   * sub-agents) since the last user input. Reaching it never cuts a turn or a
+   * tool call outright: see `limitGraceMs`.
+   */
   backgroundMaxMs: number
+  /**
+   * When a background cap is reached while a turn or a tool call runs, how long
+   * the turn may still finish before Core stops waiting for it. After it, the
+   * process retires at the first point where no tool call is in flight.
+   */
+  limitGraceMs: number
+  /**
+   * Optional cap on the USD spent by autonomous work since the last user input
+   * (billed or rate-card estimated). Absent: no budget cap.
+   */
+  backgroundBudgetUsd?: number
   /** Fail a running turn when no provider frame (including sub-agent frames) arrives for this long. */
   turnInactivityMs: number
   /**
@@ -94,6 +109,28 @@ export interface SessionLimits {
   maxSettleHandoffs: number
   /** Debounce before an empty sub-agent roster counts as settled. */
   settleDebounceMs: number
+}
+
+/** Which background cap retired a process. */
+export type LimitKind = 'time' | 'budget'
+
+/**
+ * Why a process was retired at a background cap (`session.process` retired,
+ * reason `limit`): what a host needs to decide on and word an automatic resume.
+ */
+export interface LimitRetirement {
+  kind: LimitKind
+  /** Time from the last user input to the retirement; null when Core never saw one. */
+  sinceLastUserTurnMs: number | null
+  /** USD spent by autonomous work since the last user input; null when no cost was reported. */
+  spentUsd: number | null
+  /** The cap that was reached: `backgroundMaxMs` for `time`, `backgroundBudgetUsd` for `budget`. */
+  limitMs?: number
+  budgetUsd?: number
+  /** A running turn was ended (the grace ran out); false when the process retired between turns. */
+  turnCut: boolean
+  /** A tool call was still in flight (it outlived the grace plus `toolInactivityMs`). */
+  toolCut: boolean
 }
 
 /**

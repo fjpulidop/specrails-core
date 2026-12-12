@@ -6,20 +6,24 @@ export const DEFAULT_LIMITS: SessionLimits = Object.freeze({
   idleMs: 10 * 60_000,
   stallMs: 15 * 60_000,
   backgroundMaxMs: 2 * 60 * 60_000,
+  limitGraceMs: 10 * 60_000,
   turnInactivityMs: 5 * 60_000,
   toolInactivityMs: 60 * 60_000,
   maxSettleHandoffs: 3,
   settleDebounceMs: 1_500,
 })
 
-const LIMIT_BOUNDS: Readonly<Record<keyof SessionLimits, readonly [number, number]>> = Object.freeze({
-  idleMs: [1_000, 24 * 60 * 60_000],
-  stallMs: [1_000, 24 * 60 * 60_000],
-  backgroundMaxMs: [1_000, 7 * 24 * 60 * 60_000],
-  turnInactivityMs: [1_000, 24 * 60 * 60_000],
-  toolInactivityMs: [1_000, 24 * 60 * 60_000],
-  maxSettleHandoffs: [0, 20],
-  settleDebounceMs: [0, 60_000],
+/** `[min, max, kind]`: integers for durations and counts, any finite number for money. */
+const LIMIT_BOUNDS: Readonly<Record<keyof SessionLimits, readonly [number, number, 'integer' | 'number']>> = Object.freeze({
+  idleMs: [1_000, 24 * 60 * 60_000, 'integer'],
+  stallMs: [1_000, 24 * 60 * 60_000, 'integer'],
+  backgroundMaxMs: [1_000, 7 * 24 * 60 * 60_000, 'integer'],
+  limitGraceMs: [0, 24 * 60 * 60_000, 'integer'],
+  backgroundBudgetUsd: [0.01, 100_000, 'number'],
+  turnInactivityMs: [1_000, 24 * 60 * 60_000, 'integer'],
+  toolInactivityMs: [1_000, 24 * 60 * 60_000, 'integer'],
+  maxSettleHandoffs: [0, 20, 'integer'],
+  settleDebounceMs: [0, 60_000, 'integer'],
 })
 
 /** What a host may send in `session.open` / `session.update`. Only `subagents` is mandatory. */
@@ -64,17 +68,27 @@ function unenforceable(message: string, detail: Record<string, unknown>): Sessio
 }
 
 function resolveLimits(input: Partial<SessionLimits> | undefined): SessionLimits {
-  const limits = { ...DEFAULT_LIMITS }
+  const limits: SessionLimits = { ...DEFAULT_LIMITS }
   for (const [key, value] of Object.entries(input ?? {}) as Array<[keyof SessionLimits, number | undefined]>) {
     if (value === undefined) continue
     const bounds = LIMIT_BOUNDS[key]
     if (!bounds) throw new SessionError('invalid_params', `Unknown limit "${key}"`, { path: `policy.limits.${key}` })
-    if (!Number.isInteger(value) || value < bounds[0] || value > bounds[1]) {
-      throw new SessionError('invalid_params', `policy.limits.${key} must be an integer in [${bounds[0]}, ${bounds[1]}]`, { path: `policy.limits.${key}` })
+    const [min, max, kind] = bounds
+    const valid = kind === 'integer' ? Number.isInteger(value) : Number.isFinite(value)
+    if (!valid || value < min || value > max) {
+      throw new SessionError('invalid_params', `policy.limits.${key} must be ${kind === 'integer' ? 'an integer' : 'a number'} in [${min}, ${max}]`, { path: `policy.limits.${key}` })
     }
     limits[key] = value
   }
   return limits
+}
+
+/**
+ * Policies journaled by an older Core lack limits added since; replay reads
+ * them with today's defaults so an unchanged host policy still compares equal.
+ */
+export function withDefaultLimits(limits: Partial<SessionLimits> | undefined): SessionLimits {
+  return { ...DEFAULT_LIMITS, ...(limits ?? {}) }
 }
 
 /**

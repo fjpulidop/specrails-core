@@ -162,6 +162,31 @@ describe('session snapshot', () => {
     expect(fold([...base, { type: 'session.updated', changes: { model: 'sonnet' }, outcome: 'deferred' }]).model).toBe('haiku')
     expect(fold([...base, { type: 'session.updated', changes: { model: 'sonnet', effort: 'high' }, outcome: 'applied' }])).toMatchObject({ model: 'sonnet', effort: 'high' })
   })
+
+  it('keeps deferred changes pending until an applied, superseded or dropped outcome settles them', () => {
+    const base = backgroundRun.slice(0, 1)
+    const deferred: SessionEventBody[] = [
+      ...base,
+      { type: 'session.updated', changes: { model: 'sonnet' }, outcome: 'deferred' },
+      { type: 'session.updated', changes: { systemPrompt: 'v2' }, outcome: 'deferred' },
+    ]
+    expect(fold(deferred).pendingUpdate).toEqual({ model: 'sonnet', systemPrompt: 'v2' })
+    expect(fold(base)).not.toHaveProperty('pendingUpdate')
+    const applied = fold([...deferred, { type: 'session.updated', changes: { model: 'sonnet', systemPrompt: 'v2' }, outcome: 'applied' }])
+    expect(applied).toMatchObject({ model: 'sonnet', systemPrompt: 'v2' })
+    expect(applied).not.toHaveProperty('pendingUpdate')
+    for (const outcome of ['superseded', 'dropped'] as const) {
+      const settled = fold([...deferred, { type: 'session.updated', changes: { model: 'haiku' }, outcome, reason: 'x' }])
+      expect(settled).toMatchObject({ model: 'haiku', systemPrompt: null })
+      expect(settled).not.toHaveProperty('pendingUpdate')
+    }
+  })
+
+  it('reads limits added after a policy was journaled at their defaults', () => {
+    const { limitGraceMs: _added, ...older } = DEFAULT_LIMITS
+    const state = fold([{ type: 'session.opened', driver: 'claude', model: 'm', policy: { ...policy, limits: older as never }, resumed: false, providerSessionRef: null }])
+    expect(state.policy?.limits).toEqual(DEFAULT_LIMITS)
+  })
 })
 
 describe('interruption notice', () => {

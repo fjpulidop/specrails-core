@@ -557,11 +557,14 @@ describe('SessionService — idempotent updates', () => {
     )
     expect(await ctx.service.update(sessionId, { model: 'bigger' })).toEqual({ outcome: 'deferred' })
     expect(await ctx.service.update(sessionId, { model: 'bigger' })).toEqual({ outcome: 'deferred' })
-    expect(await ctx.service.update(sessionId, { model: 'm' })).toEqual({ outcome: 'deferred' })
+    // Reverting the deferred change leaves nothing to apply: the effective configuration is already the requested one.
+    expect(await ctx.service.update(sessionId, { model: 'm' })).toEqual({ outcome: 'applied' })
+    expect(of(ctx.events(sessionId), 'session.updated').map((event) => event.outcome)).toEqual(['deferred', 'superseded'])
     driver.emit({ kind: 'subagent.phase', subagentId: 'a1', phase: 'idle' })
     ctx.clock.advance(DEFAULT_LIMITS.settleDebounceMs)
     await tick()
     expect(ctx.service.snapshot(sessionId).model).toBe('m')
+    expect(driver.closed).toBeNull()
   })
 })
 

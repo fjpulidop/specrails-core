@@ -20,7 +20,8 @@ import { WRITE_CONTINUE_CODES } from './engine/write-turn.js'
 import { workflowDefinitionSchema } from './engine/definition-schema.js'
 import { PAUSE_OUTCOMES } from './engine/runs.js'
 import { PAUSE_REASON } from './engine/steering/inbox.js'
-import { SESSION_EVENT_TYPES } from './session/domain/events.js'
+import { SESSION_EVENT_TYPES, SESSION_UPDATE_OUTCOMES } from './session/domain/events.js'
+import { DEFAULT_LIMITS } from './session/domain/policy.js'
 import { SESSION_DELIVERIES, SESSION_HOST_CAPABILITIES, SESSION_PROTOCOL_VERSIONS, validatorFor } from './session/host/protocol.js'
 
 const ENGINE_V2_CAPABILITIES = ['workflowAgentSteps', 'implementationSteps', 'engineV2', 'workflowDefinitions', 'openRoles', 'fanOut', 'fork', 'steeringInbox', 'sessions', 'flowSessions', 'deriveChange', 'pauseRuns'] as const
@@ -29,7 +30,7 @@ const contract = JSON.parse(readFileSync(new URL('../../integration-contract.jso
 
 describe('Desktop integration contract', () => {
   it('matches the runtime identity and ordered implementation phases', () => {
-    expect(contract.schemaVersion).toBe('5.22')
+    expect(contract.schemaVersion).toBe('5.23')
     expect(contract.agentRuntime.apiVersion).toBe(RUNTIME_API_VERSION)
     expect(contract.agentRuntime.workflowVersion).toBe(CORE_WORKFLOW_VERSION)
     expect(contract.agentRuntime.instructionsVersion).toBe(String(ROLE_INSTRUCTIONS_VERSION))
@@ -73,7 +74,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents structured question options as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.22')
+    expect(contract.schemaVersion).toBe('5.23')
     expect(contract.agentRuntime.questionOptions).toMatchObject({ version: 1, capability: 'questionOptions' })
     expect(contract.agentRuntime.questionOptions.answer).toContain('--option')
     expect(contract.agentRuntime.questionOptions.reject).toContain('--reject')
@@ -93,7 +94,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents fork route overrides as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.22')
+    expect(contract.schemaVersion).toBe('5.23')
     expect(contract.agentRuntime.forkRouteOverrides).toMatchObject({ version: 1, capability: 'forkRouteOverrides' })
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('runtime fork')
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('--route-overrides')
@@ -105,7 +106,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents effort mode as an additive capability the runtime advertises (contract 5.20)', async () => {
-    expect(contract.schemaVersion).toBe('5.22')
+    expect(contract.schemaVersion).toBe('5.23')
     expect(contract.agentRuntime.effortPreference).toMatchObject({ version: 1, capability: 'effortPreference' })
     expect(contract.agentRuntime.effortPreference.field).toContain("'preference' | 'required'")
     expect(contract.agentRuntime.effortPreference.evidence).toContain('appliedEffort')
@@ -162,6 +163,14 @@ describe('Desktop integration contract', () => {
     expect(sessions.deferredMcpTools).toMatch(/drivers\[\]\.capabilities\.deferredMcpTools/)
     expect(sessions.rateLimits).toMatch(/provider\.rate-limit/)
     expect(sessions.rateLimits).toMatch(/capabilities\.reportsRateLimits/)
+    for (const outcome of SESSION_UPDATE_OUTCOMES) expect(sessions.updateOutcomes).toContain(outcome)
+    expect(sessions.backgroundLimits).toContain(`limitGraceMs (default ${DEFAULT_LIMITS.limitGraceMs})`)
+    expect(sessions.backgroundLimits).toMatch(/initialize advertises sessionBackgroundLimits/)
+    const open = validatorFor('session.open')!
+    const policyWith = (limits: Record<string, unknown>) => ({ driver: 'claude', model: 'm', cwd: '/r', policy: { subagents: 'enabled', limits } })
+    expect(open(policyWith({ limitGraceMs: 0, backgroundBudgetUsd: 2.5 }))).toBe(true)
+    expect(open(policyWith({ limitGraceMs: 1.5 }))).toBe(false)
+    expect(open(policyWith({ backgroundBudgetUsd: 0 }))).toBe(false)
     expect(contract.agentRuntime.failureClassification.record).toContain('resetsAt?')
     const send = validatorFor('session.send')!
     for (const delivery of sessions.deliveries) expect(send({ sessionId: 's', input: { inputId: 'i', text: 't', delivery } })).toBe(true)

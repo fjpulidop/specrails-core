@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "5.22",
+  "schemaVersion": "5.23",
   "providers": {
     "claude": {
       "cli": {
@@ -958,7 +958,8 @@
       "capabilities": [
         "sessions",
         "delegation",
-        "flowSessions"
+        "flowSessions",
+        "sessionBackgroundLimits"
       ],
       "deliveries": [
         "queue",
@@ -967,6 +968,8 @@
       ],
       "interruptDelivery": "session.send delivery 'interrupt' cuts the running turn (turn.completed status 'interrupted', partial text kept) and runs the input as the next turn, ahead of inputs queued before it; on an idle session it behaves like 'queue'. Drivers declare capabilities.interrupt 'native' (provider primitive) or 'emulated'; runtime api advertises flowSessions",
       "deferredMcpTools": "initialize drivers[].capabilities.deferredMcpTools (boolean, absent on older Cores): true when the driver defers MCP tool schemas until the model searches for them (Claude: ToolSearch kept in every --tools list), so attached MCP connectors cost almost no context until used",
+      "backgroundLimits": "policy.limits.backgroundMaxMs caps autonomous work (continuation and system turns, background sub-agents) counted from the later of the last user input and the end of the last user turn; optional policy.limits.backgroundBudgetUsd caps the USD (billed or estimated) of autonomous turns and separately billed delegated sub-agents since the last user input. A cap reached with no turn and no tool call in flight retires the process at once; otherwise it is soft (provider.diagnostic code session.limit_reached) and the process retires when the turn ends; after policy.limits.limitGraceMs (default 600000) it retires at the first point no tool call is in flight, and a tool call still running toolInactivityMs later is cut. A user input clears a soft cap and restarts both caps. The retirement is session.process {state: retired, reason: limit, limit: {kind: time | budget, sinceLastUserTurnMs, spentUsd, limitMs? | budgetUsd?, turnCut, toolCut}}; after it Core starts no autonomous turn of its own until the next user input. stallMs still retires a background phase with no provider frame. Hosts send limitGraceMs and backgroundBudgetUsd only when initialize advertises sessionBackgroundLimits (older Cores reject them)",
+      "updateOutcomes": "session.updated outcome: applied | deferred | superseded | dropped (reason?). A deferred change is followed, for the pending change as a whole, by exactly one of applied, superseded (a later update reverted it; reason reverted | unchanged) or dropped (reason session_closed); it applies as soon as no turn, native sub-agent or input on its way to the provider would be cut, including after any process retirement, crash or host restart (snapshot.pendingUpdate carries it across restarts). session.update returns applied whenever the effective configuration is the requested one",
       "rateLimits": "event provider.rate-limit {rateLimit: {status: allowed | allowed_warning | rejected, rateLimitType, resetsAt (ISO), utilization (0..1), windows: {<provider window id>: {utilization, resetsAt, windowMinutes?}}, overage: {status, inUse, disabledReason, resetsAt} | null}} carries the provider account's usage-limit state as last reported (a snapshot that replaces the previous one, journaled only on change, kept as snapshot.rateLimit); drivers declare initialize drivers[].capabilities.reportsRateLimits (claude: rate_limit_event, codex: account/rateLimits/updated; absent on older Cores)"
     }
   },

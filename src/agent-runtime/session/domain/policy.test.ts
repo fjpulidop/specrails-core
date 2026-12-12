@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { SessionError } from './errors.js'
-import { DEFAULT_LIMITS, DEFAULT_MAX_DELEGATED, delegatedSubagents, nativeSubagentsAllowed, resolvePolicy, subagentsActive } from './policy.js'
+import { DEFAULT_LIMITS, DEFAULT_MAX_DELEGATED, delegatedSubagents, nativeSubagentsAllowed, resolvePolicy, subagentsActive, withDefaultLimits } from './policy.js'
 import type { DriverCapabilities, DriverDescriptor } from './types.js'
 
 function driver(id: string, caps: Partial<DriverCapabilities> = {}): DriverDescriptor {
@@ -80,6 +80,21 @@ describe('session policy', () => {
     expect(code(() => resolvePolicy({ subagents: 'enabled', limits: { idleMs: 5 } }, native))).toBe('invalid_params')
     expect(code(() => resolvePolicy({ subagents: 'enabled', limits: { maxSettleHandoffs: 1.5 } }, native))).toBe('invalid_params')
     expect(code(() => resolvePolicy({ subagents: 'enabled', limits: { bogus: 1 } as never }, native))).toBe('invalid_params')
+  })
+
+  it('bounds the background grace and the optional background budget', () => {
+    expect(DEFAULT_LIMITS.limitGraceMs).toBe(10 * 60_000)
+    expect(DEFAULT_LIMITS).not.toHaveProperty('backgroundBudgetUsd')
+    expect(resolvePolicy({ subagents: 'enabled', limits: { limitGraceMs: 0, backgroundBudgetUsd: 2.5 } }, native).limits).toEqual({ ...DEFAULT_LIMITS, limitGraceMs: 0, backgroundBudgetUsd: 2.5 })
+    expect(code(() => resolvePolicy({ subagents: 'enabled', limits: { limitGraceMs: 1.5 } }, native))).toBe('invalid_params')
+    expect(code(() => resolvePolicy({ subagents: 'enabled', limits: { backgroundBudgetUsd: 0 } }, native))).toBe('invalid_params')
+    expect(code(() => resolvePolicy({ subagents: 'enabled', limits: { backgroundBudgetUsd: Number.NaN } }, native))).toBe('invalid_params')
+  })
+
+  it('reads a policy journaled before a limit existed with that limit at its default', () => {
+    const { limitGraceMs: _added, ...older } = DEFAULT_LIMITS
+    expect(withDefaultLimits(older as never)).toEqual(DEFAULT_LIMITS)
+    expect(withDefaultLimits({ ...DEFAULT_LIMITS, idleMs: 1_000 })).toEqual({ ...DEFAULT_LIMITS, idleMs: 1_000 })
   })
 
   it('copies host-provided collections instead of aliasing them', () => {
