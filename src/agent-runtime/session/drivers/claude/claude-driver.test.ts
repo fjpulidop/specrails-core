@@ -149,6 +149,36 @@ describe('Claude driver against recorded transcripts', () => {
   })
 })
 
+describe('Claude fresh provider session', () => {
+  it('resumes a retired process with --resume, and starts a fresh provider session without it', async () => {
+    const replayers = [0, 1, 2].map(() => FixtureReplayer.fromFile(fixture('claude-disallowed')))
+    const ctx = setup(...replayers)
+    const { sessionId } = await ctx.service.open({ driver: 'claude', model: 'haiku', cwd: '/repo', policy: { subagents: 'disabled' } })
+    const ask = async (inputId: string, replayer: FixtureReplayer) => {
+      await ctx.service.send(sessionId, { inputId, text: 'Try to use the Agent tool', delivery: 'queue' })
+      await drain(replayer)
+    }
+    await ask('in-1', replayers[0]!)
+    const ref = ctx.service.snapshot(sessionId).providerSessionRef!
+    expect(ref).toBeTruthy()
+    ctx.clock.advance(DEFAULT_LIMITS.idleMs)
+    await drain(replayers[0]!)
+    await ask('in-2', replayers[1]!)
+    const resumed = replayers[1]!.last.spec.args
+    expect(resumed.slice(resumed.indexOf('--resume'), resumed.indexOf('--resume') + 2)).toEqual(['--resume', ref])
+
+    expect(await ctx.service.update(sessionId, { providerSession: 'fresh' })).toEqual({ outcome: 'applied' })
+    expect(replayers[1]!.last.terminated).toBe(true)
+    await ask('in-3', replayers[2]!)
+    expect(replayers[2]!.last.spec.args).not.toContain('--resume')
+    const events = ctx.events(sessionId)
+    expect(of(events, 'session.process').filter((event) => event.state === 'retired').map((event) => event.reason)).toEqual(['idle', 'fresh_session'])
+    // The provider reported the session it runs; the replay reuses the recorded id.
+    expect(of(events, 'session.provider-ref')).toHaveLength(2)
+    expect(ctx.service.snapshot(sessionId).inputs['in-3']?.state).toBe('completed')
+  })
+})
+
 describe('Claude interrupt delivery (recorded on 2.1.299)', () => {
   it('stops the turn with control_request interrupt, runs the correction alone next with priority now, then the queued input', async () => {
     const replayer = FixtureReplayer.fromFile(fixture('claude-interrupt-now'))

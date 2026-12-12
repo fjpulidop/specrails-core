@@ -218,7 +218,9 @@ export async function runRuntimeCommand(flags: Record<string, string | boolean>,
         // Params added after their piece's flag: each has its own, so a host never sends one to a Core that only has the earlier flag.
         verificationReverify: 1, requirementTraceUntestable: 1, writeTurnRecovery: 1,
         // Contract 5.23: `specrails-core slot` and the execution-slot store (see agentRuntime.slots).
-        slots: 1 }, guardrails: GUARDRAIL_CATALOG })
+        slots: 1,
+        // Contract 5.24: session.update `providerSession: 'fresh'` (see agentRuntime.sessions.freshProviderSession).
+        sessionFreshProvider: 1 }, guardrails: GUARDRAIL_CATALOG })
     return 0
   }
   if (command === 'host') return runSessionHost(flags)

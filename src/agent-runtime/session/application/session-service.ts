@@ -2,7 +2,7 @@ import { SessionError } from '../domain/errors.js'
 import type { SessionEventEnvelope } from '../domain/events.js'
 import { resolvePolicy, type SessionPolicyInput } from '../domain/policy.js'
 import { liveSubagents, type SessionSnapshot } from '../domain/snapshot.js'
-import type { Attachment, DriverDescriptor, InputDelivery } from '../domain/types.js'
+import type { Attachment, DriverDescriptor, InputDelivery, ProviderSessionRequest } from '../domain/types.js'
 import type { RateCard } from '../domain/usage.js'
 import type { Clock, DriverCatalog, Ids, SessionJournal, SessionSummary } from '../ports.js'
 import { ActiveSession, type SessionConfig } from './active-session.js'
@@ -159,7 +159,12 @@ export class SessionService {
     return this.delegation.wait(sessionId, subagentIds, timeoutMs)
   }
 
-  async update(sessionId: string, changes: { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicyInput }): Promise<{ outcome: 'applied' | 'deferred' }> {
+  /**
+   * Change the configuration, or ask for a fresh provider session
+   * (`providerSession: 'fresh'`, optionally seeding its first turn with
+   * `freshSeed`), at the first point nothing would be cut.
+   */
+  async update(sessionId: string, changes: { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicyInput; providerSession?: ProviderSessionRequest; freshSeed?: string }): Promise<{ outcome: 'applied' | 'deferred' }> {
     return this.exclusive(sessionId, async () => {
       const session = this.session(sessionId)
       const factory = this.requireFactory(session.state.driver)

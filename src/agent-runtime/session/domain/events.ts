@@ -44,6 +44,9 @@ export type SessionEventBody =
    * A configuration change. `deferred` is always followed, for the pending change
    * as a whole, by exactly one `applied`, `superseded` (a later update made it a
    * no-op) or `dropped` (`reason`, e.g. the session closed first).
+   * `changes.providerSession: 'fresh'` applied = the provider session to resume
+   * is forgotten; the next turn starts a new one, prefixed with `changes.freshSeed`
+   * when there is one (`notice.seed` records the input that carried it).
    */
   | { type: 'session.updated'; changes: Record<string, unknown>; outcome: UpdateOutcome; reason?: string }
   | { type: 'session.closed'; reason: string }
@@ -63,6 +66,8 @@ export type SessionEventBody =
   | { type: 'subagents.settled'; settled: boolean; live: number }
   | { type: 'output.truncated'; scope: { turnId: string } | { subagentId: string }; droppedEvents: number; droppedBytes: number }
   | { type: 'notice.interruption'; subagentIds: string[]; inputIds: string[] }
+  /** The fresh provider session's seed (`session.update.freshSeed`, `chars` long) was prefixed to this input, the one that starts its first turn. */
+  | { type: 'notice.seed'; inputId: string; chars: number }
   | { type: 'provider.diagnostic'; level: 'info' | 'warning'; code: string; message: string }
   /** The provider account's usage-limit state, as last reported (replaces the previous one). */
   | { type: 'provider.rate-limit'; rateLimit: RateLimitInfo }
@@ -101,6 +106,7 @@ export const SESSION_EVENT_TYPES = Object.freeze([
   'subagents.settled',
   'output.truncated',
   'notice.interruption',
+  'notice.seed',
   'provider.diagnostic',
   'provider.rate-limit',
 ] as const satisfies readonly SessionEventType[])

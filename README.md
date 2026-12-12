@@ -46,7 +46,7 @@ specrails-core slot                Run a command within machine-wide execution s
 For runs and sessions, Desktop launches `dist/agent-runtime/cli.js` directly.
 
 **The contract between the two:**
-- **[`integration-contract.json`](integration-contract.json)** is machine-readable (schema version 5.23). Hosts gate features on the capabilities `runtime api` reports, not on the package version.
+- **[`integration-contract.json`](integration-contract.json)** is machine-readable (schema version 5.24). Hosts gate features on the capabilities `runtime api` reports, not on the package version.
 - **Paired changes:** any change to what Desktop reads (that file, CLI flags, `.specrails/runtime/*`, the runtime status JSON) needs a paired Desktop change.
 - **Configuration schema:** [`schemas/agent-runtime.schema.json`](schemas/agent-runtime.schema.json).
 - **Integration guide:** [`docs/engine-v2/desktop-integration.md`](docs/engine-v2/desktop-integration.md).

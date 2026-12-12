@@ -2,7 +2,7 @@ import { SessionService } from '../application/session-service.js'
 import { validateDescriptor } from '../domain/descriptor.js'
 import type { SessionEventBody } from '../domain/events.js'
 import { resolvePolicy } from '../domain/policy.js'
-import type { DriverFactory } from '../ports.js'
+import type { DriverFactory, DriverOpenSpec } from '../ports.js'
 import { FakeClock, SequentialIds } from './fake-clock.js'
 import { MemoryJournal } from './memory-journal.js'
 import { catalogOf } from './scripted-driver.js'
@@ -32,10 +32,12 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Driver conformance: ${message}`)
 }
 
-async function oneTurn(harness: ConformanceHarness, delivery: 'queue' | 'interrupt' = 'queue') {
+async function oneTurn(harness: ConformanceHarness, delivery: 'queue' | 'interrupt' = 'queue', opened: DriverOpenSpec[] = []) {
   const factory = harness.factory()
   const journal = new MemoryJournal()
-  const service = new SessionService({ journal, drivers: catalogOf(factory), clock: new FakeClock(), ids: new SequentialIds() })
+  // Records what each provider process was opened with (e.g. the session to resume).
+  const recording: DriverFactory = { descriptor: factory.descriptor, open: (spec, sink) => { opened.push(spec); return factory.open(spec, sink) } }
+  const service = new SessionService({ journal, drivers: catalogOf(recording), clock: new FakeClock(), ids: new SequentialIds() })
   const { sessionId } = await service.open({ driver: factory.descriptor.id, model: harness.model, cwd: process.cwd(), policy: { subagents: harness.subagents } })
   await service.send(sessionId, { inputId: 'conformance-1', text: 'Reply briefly.', delivery })
   await harness.settle(factory)
@@ -109,6 +111,22 @@ export const DRIVER_CONFORMANCE: readonly ConformanceCheck[] = Object.freeze([
       if (usage.costUsd === 'none') assert(done.usage.costUsd === null || done.usage.costEstimated, 'a driver without billed cost never reports billed USD')
       if (usage.tokens === 'none') assert(done.usage.inputTokens === null && done.usage.outputTokens === null, 'a driver without tokens reports none')
       for (const value of [done.usage.inputTokens, done.usage.outputTokens, done.usage.costUsd]) assert(value === null || (Number.isFinite(value) && value >= 0), 'usage values are null or non-negative')
+    },
+  },
+  {
+    name: 'starts a fresh provider session on request: no resume, a new provider reference',
+    async run(harness) {
+      const opened: DriverOpenSpec[] = []
+      const { service, sessionId, factory, events } = await oneTurn(harness, 'queue', opened)
+      assert(service.snapshot(sessionId).providerSessionRef !== null, 'the first turn reports the provider session to resume')
+      assert((await service.update(sessionId, { providerSession: 'fresh' })).outcome === 'applied', 'an idle session applies the request at once')
+      assert(service.snapshot(sessionId).providerSessionRef === null, 'the resume reference is forgotten')
+      const requested = events().length
+      await service.send(sessionId, { inputId: 'conformance-2', text: 'Reply briefly.', delivery: 'queue' })
+      await harness.settle(factory)
+      assert(opened.length === 2 && opened[0]!.providerSessionRef === null && opened[1]!.providerSessionRef === null, 'the next process opens without a provider session to resume')
+      assert(events().slice(requested).some((event) => event.type === 'session.provider-ref'), 'the new provider session reports its reference')
+      assert(service.snapshot(sessionId).inputs['conformance-2']?.state === 'completed', 'the next turn completes in the new provider session')
     },
   },
   {

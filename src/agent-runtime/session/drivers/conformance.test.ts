@@ -141,6 +141,26 @@ describe('executor-backed driver', () => {
     expect(events).toContainEqual({ kind: 'turn.tool', toolUseId: 'tool-1', name: 'read_file', phase: 'started', input: 'README.md' })
   })
 
+  it('starts a fresh provider session without resuming, and sends the system prompt again', async () => {
+    const executor = new EchoExecutor()
+    const service = new SessionService({ journal: new MemoryJournal(), drivers: catalogOf(new ExecutorDriverFactory(executorDescriptor('kimi', 'Kimi'), executor)), clock: new FakeClock(), ids: new SequentialIds() })
+    const { sessionId } = await service.open({ driver: 'kimi', model: 'k2', cwd: '/repo', systemPrompt: 'SYSTEM', policy: { subagents: 'disabled' } })
+    const ask = async (inputId: string, text: string) => {
+      await service.send(sessionId, { inputId, text, delivery: 'queue' })
+      for (let index = 0; index < 5; index++) await tick()
+    }
+    await ask('a', 'first')
+    await ask('b', 'second')
+    expect(await service.update(sessionId, { providerSession: 'fresh' })).toEqual({ outcome: 'applied' })
+    await ask('c', 'third')
+    expect(executor.requests.map((request) => [request.prompt, request.resumeSessionId ?? null])).toEqual([
+      ['SYSTEM\n\nfirst', null],
+      ['second', 'echo-session'],
+      ['SYSTEM\n\nthird', null],
+    ])
+    expect(service.snapshot(sessionId)).toMatchObject({ providerSessionRef: 'echo-session', inputs: { c: { state: 'completed' } } })
+  })
+
   it('maps an aborted invocation to a stopped turn and failures to failed turns', async () => {
     const events: Array<{ kind: string; status?: string; error?: string }> = []
     const executor: AgentExecutor = {
