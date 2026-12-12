@@ -82,8 +82,9 @@ export class SessionService {
   }
 
   /**
-   * Mark work a previous host left running as interrupted. Called once at
-   * startup before serving requests; never starts a provider process.
+   * Mark work a previous host left running as interrupted and apply changes it
+   * left deferred. Called once at startup before serving requests; never starts
+   * a provider process.
    */
   recover(reason: 'restart' | 'host_lost' = 'restart'): string[] {
     const recovered: string[] = []
@@ -297,6 +298,8 @@ export class SessionService {
 
 function needsRecovery(snapshot: SessionSnapshot): boolean {
   return snapshot.openTurn !== null
+    // A change deferred before the restart is still owed an outcome.
+    || snapshot.pendingUpdate !== undefined
     || snapshot.process.alive
     || snapshot.phase !== 'idle'
     || liveSubagents(snapshot).length > 0

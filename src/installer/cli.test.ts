@@ -105,4 +105,24 @@ describe('cli.main', () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  it('routes slot to the execution slots CLI with its arguments untouched', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'cli slots '))
+    const previous = process.env.SPECRAILS_SLOTS_ROOT
+    process.env.SPECRAILS_SLOTS_ROOT = root
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    try {
+      expect(await main(['slot', 'status', '--json'])).toBe(0)
+      expect(JSON.parse(String(stdout.mock.calls.at(-1)?.[0]))).toEqual({ type: 'slot-status', root, classes: [] })
+      expect(await main(['slot', 'run', 'alpha'])).toBe(64)
+      expect(await main(['help'])).toBe(0)
+      expect(stdout.mock.calls.map(call => String(call[0])).join('')).toContain('slot                Run a command within machine-wide execution slots')
+    } finally {
+      stdout.mockRestore(); stderr.mockRestore()
+      if (previous === undefined) delete process.env.SPECRAILS_SLOTS_ROOT
+      else process.env.SPECRAILS_SLOTS_ROOT = previous
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

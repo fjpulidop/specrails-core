@@ -20,8 +20,12 @@ import { WRITE_CONTINUE_CODES } from './engine/write-turn.js'
 import { workflowDefinitionSchema } from './engine/definition-schema.js'
 import { PAUSE_OUTCOMES } from './engine/runs.js'
 import { PAUSE_REASON } from './engine/steering/inbox.js'
-import { SESSION_EVENT_TYPES } from './session/domain/events.js'
+import { SESSION_EVENT_TYPES, SESSION_UPDATE_OUTCOMES } from './session/domain/events.js'
+import { SUBAGENT_DESCRIPTION_CAP, TOOL_INPUT_CAP } from './session/domain/payload-caps.js'
+import { DEFAULT_LIMITS } from './session/domain/policy.js'
 import { SESSION_DELIVERIES, SESSION_HOST_CAPABILITIES, SESSION_PROTOCOL_VERSIONS, validatorFor } from './session/host/protocol.js'
+import { MACHINE_SLOT_SCOPE, MAX_SLOT_CAPACITY, SLOTS_ROOT_ENV, SLOT_CLASS_FILE, SLOT_HELD_ENV, SLOT_LABEL_ENV, SLOT_SCOPE_ENV } from './execution-slots.js'
+import { SLOT_EXIT_CODES } from './slot-cli.js'
 
 const ENGINE_V2_CAPABILITIES = ['workflowAgentSteps', 'implementationSteps', 'engineV2', 'workflowDefinitions', 'openRoles', 'fanOut', 'fork', 'steeringInbox', 'sessions', 'flowSessions', 'deriveChange', 'pauseRuns'] as const
 
@@ -29,7 +33,7 @@ const contract = JSON.parse(readFileSync(new URL('../../integration-contract.jso
 
 describe('Desktop integration contract', () => {
   it('matches the runtime identity and ordered implementation phases', () => {
-    expect(contract.schemaVersion).toBe('5.22')
+    expect(contract.schemaVersion).toBe('5.23')
     expect(contract.agentRuntime.apiVersion).toBe(RUNTIME_API_VERSION)
     expect(contract.agentRuntime.workflowVersion).toBe(CORE_WORKFLOW_VERSION)
     expect(contract.agentRuntime.instructionsVersion).toBe(String(ROLE_INSTRUCTIONS_VERSION))
@@ -73,7 +77,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents structured question options as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.22')
+    expect(contract.schemaVersion).toBe('5.23')
     expect(contract.agentRuntime.questionOptions).toMatchObject({ version: 1, capability: 'questionOptions' })
     expect(contract.agentRuntime.questionOptions.answer).toContain('--option')
     expect(contract.agentRuntime.questionOptions.reject).toContain('--reject')
@@ -93,7 +97,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents fork route overrides as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.22')
+    expect(contract.schemaVersion).toBe('5.23')
     expect(contract.agentRuntime.forkRouteOverrides).toMatchObject({ version: 1, capability: 'forkRouteOverrides' })
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('runtime fork')
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('--route-overrides')
@@ -105,7 +109,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents effort mode as an additive capability the runtime advertises (contract 5.20)', async () => {
-    expect(contract.schemaVersion).toBe('5.22')
+    expect(contract.schemaVersion).toBe('5.23')
     expect(contract.agentRuntime.effortPreference).toMatchObject({ version: 1, capability: 'effortPreference' })
     expect(contract.agentRuntime.effortPreference.field).toContain("'preference' | 'required'")
     expect(contract.agentRuntime.effortPreference.evidence).toContain('appliedEffort')
@@ -113,6 +117,21 @@ describe('Desktop integration contract', () => {
     const messages: unknown[] = []
     expect(await runRuntimeCommand({}, ['api'], value => messages.push(value))).toBe(0)
     expect((messages[0] as { capabilities: Record<string, unknown> }).capabilities.effortPreference).toBe(1)
+  })
+
+  it('documents execution slots as an additive capability the runtime advertises (contract 5.23)', async () => {
+    const slots = contract.agentRuntime.slots
+    expect(slots).toMatchObject({ version: 1, capability: 'slots', documentation: 'docs/execution-slots.md' })
+    expect(slots.classDeclaration).toContain(`capacity: integer 1..${MAX_SLOT_CAPACITY}`)
+    expect(slots.layout).toContain(`<root>/<scope>/<class>/{${SLOT_CLASS_FILE}`)
+    expect(slots.layout).toContain(`'${MACHINE_SLOT_SCOPE}'`)
+    expect(slots.exitCodes).toMatchObject({ maxWait: SLOT_EXIT_CODES.maxWait, usage: SLOT_EXIT_CODES.usage, internal: SLOT_EXIT_CODES.internal, notExecutable: SLOT_EXIT_CODES.notExecutable, notFound: SLOT_EXIT_CODES.notFound })
+    expect(Object.keys(slots.env).sort()).toEqual([SLOTS_ROOT_ENV, SLOT_HELD_ENV, SLOT_LABEL_ENV, SLOT_SCOPE_ENV].sort())
+    expect(slots.cli[0]).toContain('slot run <class[,class...]>')
+    expect(existsSync(new URL(`../../${slots.documentation}`, import.meta.url))).toBe(true)
+    const messages: unknown[] = []
+    expect(await runRuntimeCommand({}, ['api'], value => messages.push(value))).toBe(0)
+    expect((messages[0] as { capabilities: Record<string, unknown> }).capabilities.slots).toBe(1)
   })
 
   it('covers every machine operation exactly once and classifies presentation separately', () => {
@@ -162,6 +181,17 @@ describe('Desktop integration contract', () => {
     expect(sessions.deferredMcpTools).toMatch(/drivers\[\]\.capabilities\.deferredMcpTools/)
     expect(sessions.rateLimits).toMatch(/provider\.rate-limit/)
     expect(sessions.rateLimits).toMatch(/capabilities\.reportsRateLimits/)
+    for (const outcome of SESSION_UPDATE_OUTCOMES) expect(sessions.updateOutcomes).toContain(outcome)
+    expect(sessions.backgroundLimits).toContain(`limitGraceMs (default ${DEFAULT_LIMITS.limitGraceMs})`)
+    expect(sessions.backgroundLimits).toMatch(/initialize advertises sessionBackgroundLimits/)
+    expect(sessions.sizeBounds).toContain(`subagentHistory (default ${DEFAULT_LIMITS.subagentHistory}`)
+    expect(sessions.sizeBounds).toContain(`at ${TOOL_INPUT_CAP} JSON characters`)
+    expect(sessions.sizeBounds).toContain(`at ${SUBAGENT_DESCRIPTION_CAP} characters`)
+    const open = validatorFor('session.open')!
+    const policyWith = (limits: Record<string, unknown>) => ({ driver: 'claude', model: 'm', cwd: '/r', policy: { subagents: 'enabled', limits } })
+    expect(open(policyWith({ limitGraceMs: 0, backgroundBudgetUsd: 2.5, subagentHistory: 50 }))).toBe(true)
+    expect(open(policyWith({ limitGraceMs: 1.5 }))).toBe(false)
+    expect(open(policyWith({ backgroundBudgetUsd: 0 }))).toBe(false)
     expect(contract.agentRuntime.failureClassification.record).toContain('resetsAt?')
     const send = validatorFor('session.send')!
     for (const delivery of sessions.deliveries) expect(send({ sessionId: 's', input: { inputId: 'i', text: 't', delivery } })).toBe(true)
