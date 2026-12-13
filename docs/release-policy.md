@@ -118,6 +118,37 @@ node scripts/check-contract-bump.mjs --base origin/main --head HEAD
   [CONTRIBUTING.md](../CONTRIBUTING.md)). Desktop validates the contract in the PR that
   advances its Core pin.
 
+## Desktop level
+
+Desktop keeps Core up to date on its own. It installs the newest published Core that
+the installed Desktop can run, so a Core release reaches users without a Desktop
+release. A Core states the lowest Desktop it works with in `package.json`:
+
+```json
+"engines": {
+  "node": ">=22.22.3",
+  "specrails-desktop-level": ">=1"
+}
+```
+
+The level is a whole number that Desktop raises when it adds something a later Core
+may rely on (Desktop's `DESKTOP_LEVEL` in `server/core-package.ts`). It is not the
+Desktop version, so a Core can require a Desktop that is not released yet. npm reads
+only the `node` and `npm` engines, so the key changes nothing for npm itself.
+
+- **Keep the level** when the release works with every Desktop that runs the current
+  level. Capability gating covers most changes: a new capability is additive, and an
+  older Desktop ignores it.
+- **Raise the level** when the release stops working without something new in Desktop.
+  Ship the Desktop change first, with `DESKTOP_LEVEL` raised to the same number. A
+  Desktop below the new level keeps its current Core. When that Desktop updates, it
+  installs the newer Core by itself.
+- A version with a bad defect is withdrawn with `npm deprecate specrails-core@<version>
+  "<reason>"`. Desktop never installs a deprecated version on its own.
+
+`validateRelease` checks that the value is `>=N` and that `package-lock.json` carries the
+same value. The `release-utils` tests check the same thing on every pull request.
+
 ## Deprecations
 
 A capability, CLI flag, contract entry or runtime output that Desktop or users depend on is

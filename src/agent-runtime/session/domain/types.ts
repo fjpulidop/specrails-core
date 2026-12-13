@@ -55,6 +55,18 @@ export const EMPTY_USAGE: Usage = Object.freeze({
  * How full the main agent's context window was at the end of a turn: a
  * snapshot, not a delta. `null` means "not reported", never zero.
  */
+/**
+ * Why a failed turn failed, when Core can tell from the provider CLI's own failure
+ * sentence (contract 5.25). `provider_unavailable`: the provider's service, or the
+ * network to it, failed for a moment and the CLI's own retries are spent; nothing
+ * about the work is wrong. `network` is true when the API could not be reached or
+ * the connection dropped, false when the service answered with an error (5xx, overloaded).
+ */
+export interface TurnFailure {
+  kind: 'provider_unavailable'
+  network: boolean
+}
+
 export interface ContextUsage {
   /** Tokens of the last main-agent request (prompt incl. cache, never output summed across requests). */
   usedTokens: number | null

@@ -130,6 +130,18 @@ export class ClaudeTranslator {
         this.contextTokens = null
         this.compacted = true
         return []
+      case 'api_retry': {
+        // The CLI retries a failed API request on its own: `attempt` of `max_retries`, after
+        // `retry_delay_ms`. No HTTP status means no response at all (DNS, refused, timed out).
+        const status = num(frame.error_status)
+        const category = str(frame.error)
+        const cause = status !== undefined && status !== null ? `HTTP ${status}${category && category !== 'unknown' ? ` ${category}` : ''}` : 'no HTTP response'
+        const attempt = num(frame.attempt)
+        const max = num(frame.max_retries)
+        const delay = num(frame.retry_delay_ms)
+        const retry = attempt !== undefined ? `; retry ${attempt}${max !== undefined ? ` of ${max}` : ''}${delay !== undefined ? ` in ${Math.max(1, Math.round(delay / 1000))} s` : ''}` : ''
+        return [{ kind: 'diagnostic', level: 'warning', code: 'provider.retrying', message: `Provider API request failed (${cause})${retry}` }]
+      }
       case 'task_started': return this.taskStarted(frame)
       case 'task_progress': {
         const taskId = str(frame.task_id)

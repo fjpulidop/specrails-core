@@ -2,6 +2,7 @@ import { SessionError, isSessionError } from '../domain/errors.js'
 import type { SessionEvent, SessionEventBody, SessionEventEnvelope, ToolActivity } from '../domain/events.js'
 import { fingerprint } from '../domain/fingerprint.js'
 import { buildInterruptionNotice } from '../domain/interruption.js'
+import { turnFailure } from '../domain/turn-failure.js'
 import { capSessionEvent } from '../domain/payload-caps.js'
 import { nativeSubagentsAllowed, subagentsActive } from '../domain/policy.js'
 import { applyEvent, liveSubagents, type SessionSnapshot } from '../domain/snapshot.js'
@@ -788,7 +789,7 @@ export class ActiveSession {
     this.commit(
       [
         ...this.output.drainTurn(turn.turnId),
-        { type: 'turn.completed', turnId: turn.turnId, status, text, usage, ...(error ? { error } : {}), ...(context ? { context: { ...context } } : {}) },
+        { type: 'turn.completed', turnId: turn.turnId, status, text, usage, ...(error ? { error } : {}), ...turnFailure(status, error ?? text), ...(context ? { context: { ...context } } : {}) },
         ...this.completeTurnInputs(turn.inputIds, turn.turnId),
       ],
       baselineOption,
