@@ -3,7 +3,7 @@ import { lstatSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { changeDirectory, NON_TEST_EXTENSION, scanTags, TEST_FILE, touchedRequirements, traceSpecs, type SpecTraceReport, type TraceTest } from '../../../pipeline/spec-trace.js'
 import { pipelineStateDirectory, type PipelineContext, type VerificationReceipt } from '../../../pipeline/pipeline-state.js'
-import { repositoryChanges, repositoryHead, type RepositoryChangeSet } from '../../change-scope.js'
+import { changeManifest, repositoryChanges, repositoryHead, type RepositoryChangeSet } from '../../change-scope.js'
 import { commandReachesTest, TEST_FILE_PATTERN } from '../../compact/test-reachability.js'
 import { artifactPath, DEFAULT_PROJECT_CONFIG } from '../../openspec.js'
 import { EngineError, type JsonObject, type JsonValue, type Piece, type PieceExecutionContext, type PieceResult } from '../contracts.js'
@@ -347,7 +347,8 @@ export function requirementTracePiece(bindings: PieceDependencyProvider): Piece 
       let design: string | undefined
       try { design = readFileSync(path.join(changeDirectory(root, change) ?? root, 'design.md'), 'utf8') } catch { /* no design: no declared scope */ }
       const declared = design !== undefined && blastRadiusSection(design) !== undefined
-      const outside = declared && sets ? blastRadiusCoverage(design!, sets.flatMap(set => set.files.filter(file => !file.path.endsWith('/')).map(file => ({ repositoryId: set.repositoryId, path: file.path }))), multiple).unexplained.map(label) : []
+      // The same manifest the deriver was given: a directory it folded may stand for its files in the design.
+      const outside = declared && sets ? blastRadiusCoverage(design!, sets.flatMap(set => set.files.filter(file => !file.path.endsWith('/')).map(file => ({ repositoryId: set.repositoryId, path: file.path }))), multiple, changeManifest(sets).directories).unexplained.map(label) : []
 
       // 4. One typed status. A truncated scan cannot prove a gap, so it wins over `gaps`.
       const gaps = untested.length + hollow.length + unknownChanged + undemonstrated.length

@@ -9,6 +9,7 @@
 // never converged. A repository scope makes the boundary explicit: commands
 // default to the package, reviews see the exact change set, and edits outside
 // the scope are undone by the host before anyone verifies or reviews them.
+import { NON_TEST_EXTENSION } from '../pipeline/spec-trace.js'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -295,6 +296,76 @@ export function renderChangeSet(sets: readonly RepositoryChangeSet[], limit = 15
   }
   if (hidden) lines.push(`- … ${hidden}${sets.some(set => set.truncated) ? '+' : ''} more not listed; compare against the base with git to see them.`)
   return lines
+}
+/** Images, audio, video, fonts, archives, binaries and the sidecar files tools write next to them. */
+const MEDIA_FILE = /\.(?:svg|png|jpe?g|gif|webp|avif|bmp|ico|icns|pdf|mp[34]|m4a|wav|ogg|flac|mov|webm|ttf|otf|woff2?|eot|zip|gz|tgz|bz2|xz|7z|tar|jar|war|bin|dat|db|sqlite3?|so|dylib|dll|exe|o|a|class|pyc|wasm|import|uid|meta|psd|kra|xcf|blend|aseprite|fbx|glb|gltf|obj)$/i
+/** Lines the deriver's change manifest may take. */
+export const CHANGE_MANIFEST_LIMIT = 400
+export interface ChangeManifest { lines: string[]; /** Directories (with trailing slash) that stand for the changed files under them. */ directories: Array<{ repositoryId: string; path: string }> }
+/**
+ * The change set as a manifest that fits in `limit` lines without leaving a file out.
+ *
+ * A role that cannot run git (the deriver is read-only and has no shell) cannot recover files a
+ * truncated list hides: it then counts directories by hand to name every changed file. So when the
+ * change is larger than the limit, the directory that directly holds the most listed entries becomes
+ * one line (`dir/`: how many files, by status), again and again until the list fits. Folding starts
+ * at the leaves, so a line stays as specific as the limit allows, and takes directories of media and
+ * binaries first, then data and documents: source files are folded only when nothing else is left. Every changed file is then either
+ * listed or under exactly one listed directory, and `directories` names those: the only directories
+ * a design may name instead of their files.
+ */
+export function changeManifest(sets: readonly RepositoryChangeSet[], limit = CHANGE_MANIFEST_LIMIT): ChangeManifest {
+  const multiple = sets.length > 1
+  const total = sets.reduce((sum, set) => sum + set.files.length, 0)
+  if (total <= limit) return { lines: renderChangeSet(sets, limit), directories: [] }
+  /** How much a reader loses when the file is not listed by name: 0 media and binaries, 1 data and documents, 2 source. */
+  const weight = (file: string): number => MEDIA_FILE.test(file) ? 0 : NON_TEST_EXTENSION.test(file) ? 1 : 2
+  interface Entry { repositoryId: string; path: string; statuses: Map<string, number>; folded: boolean; weight: number }
+  let entries: Entry[] = sets.flatMap(set => set.files.map(file => ({ repositoryId: set.repositoryId, path: file.path, statuses: new Map([[file.status as string, 1]]), folded: false, weight: weight(file.path) })))
+  const parent = (entry: Entry): string | undefined => {
+    const at = entry.path.replace(/\/$/, '').lastIndexOf('/')
+    return at < 0 ? undefined : entry.repositoryId + '\0' + entry.path.slice(0, at + 1)
+  }
+  while (entries.length > limit) {
+    const held = new Map<string, { count: number; weight: number }>()
+    for (const entry of entries) {
+      const id = parent(entry)
+      if (!id) continue
+      const group = held.get(id) ?? { count: 0, weight: 0 }
+      held.set(id, { count: group.count + 1, weight: Math.max(group.weight, entry.weight) })
+    }
+    // The directory whose files a reader misses least (media, then data and documents, source last). Then the
+    // most entries directly in it; among equals the deepest, then by name.
+    let best: string | undefined, bestGroup = { count: 1, weight: 3 }
+    for (const [id, group] of held) {
+      if (group.count < 2) continue
+      const better = best === undefined || (group.weight !== bestGroup.weight ? group.weight < bestGroup.weight : group.count > bestGroup.count
+        || (group.count === bestGroup.count && (id.length > best.length || (id.length === best.length && id < best))))
+      if (better) { best = id; bestGroup = group }
+    }
+    if (best === undefined) break
+    const [repositoryId, directory] = best.split('\0') as [string, string]
+    const merged: Entry = { repositoryId, path: directory, statuses: new Map(), folded: true, weight: bestGroup.weight }
+    const rest: Entry[] = []
+    for (const entry of entries) {
+      // Everything under it, deeper entries included: a listed directory stands for all the changed files below it.
+      if (entry.repositoryId !== repositoryId || !entry.path.startsWith(directory)) { rest.push(entry); continue }
+      merged.weight = Math.max(merged.weight, entry.weight)
+      for (const [status, count] of entry.statuses) merged.statuses.set(status, (merged.statuses.get(status) ?? 0) + count)
+    }
+    entries = [...rest, merged]
+  }
+  entries.sort((left, right) => left.repositoryId.localeCompare(right.repositoryId, 'en') || left.path.localeCompare(right.path, 'en'))
+  const shown = entries.slice(0, limit)
+  const lines = shown.map(entry => {
+    const label = `- ${multiple ? '`' + entry.repositoryId + '` ' : ''}\`${entry.path}\``
+    if (!entry.folded) return `${label} (${[...entry.statuses.keys()][0]})`
+    const count = [...entry.statuses.values()].reduce((sum, value) => sum + value, 0)
+    return `${label} — ${count} changed files under this directory (${[...entry.statuses].sort(([left], [right]) => left.localeCompare(right, 'en')).map(([status, value]) => `${value} ${status}`).join(', ')})`
+  })
+  const hidden = entries.length - shown.length, truncated = sets.some(set => set.truncated)
+  if (hidden > 0 || truncated) lines.push(`- … ${hidden > 0 ? hidden : ''}${truncated ? '+' : ''} more not listed.`)
+  return { lines, directories: shown.filter(entry => entry.folded).map(entry => ({ repositoryId: entry.repositoryId, path: entry.path })) }
 }
 /** One human line naming discarded edits, bounded. */
 export function describeDiscarded(edits: readonly DiscardedEdit[], multiple: boolean, limit = 12): string {

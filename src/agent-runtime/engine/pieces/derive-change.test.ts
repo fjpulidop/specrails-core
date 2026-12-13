@@ -60,7 +60,7 @@ const role = { provider: 'fixture' }
 const config: RuntimeConfig = { schemaVersion: 1, enabled: true, providers: [], agents: { architect: role, developer: role, reviewer: role }, verification: [] }
 const proposal = { repositoryId: 'repo', command: process.execPath, args: ['src/value.test.cjs'] }
 
-interface DeriverScript { radius?: string[]; spec?: string; tasks?: string; confidence?: string }
+interface DeriverScript { radius?: string[]; spec?: string; tasks?: string; confidence?: string; /** Bullets of design.md's `## Decisions` section. */ decisions?: string }
 interface Review { approved: boolean; issues: string[]; unrequested?: string[] }
 interface FixtureOptions {
   /** The reviewer's verdict on its nth turn (0-based); by default it rejects exactly while a changed file is unexplained. */
@@ -104,7 +104,7 @@ function fixture(scripts: DeriverScript[], options: FixtureOptions = {}) {
     await tools.execute({ action: 'new' })
     const artifacts: Array<[string, string, string]> = [
       ['proposal', 'proposal.md', '## Why\nFlow produced this code.\n## What Changes\nThe module exports two.\n## Capabilities\n### New Capabilities\n- value: Return two.\n## Impact\nOne module.\n'],
-      ['design', 'design.md', '## Context\nDerived from the diff.\n## Blast radius\n' + (script.radius ?? CHANGED).map(file => `- \`${file}\`: changed by Flow`).join('\n') + '\n## Rejected alternatives\nNone recorded.\n## Non-Goals\n- None.\n## Assumptions\n- None.\n'],
+      ['design', 'design.md', '## Context\nDerived from the diff.\n## Blast radius\n' + (script.radius ?? CHANGED).map(file => `- \`${file}\`: changed by Flow`).join('\n') + '\n## Rejected alternatives\nNone recorded.\n## Non-Goals\n- None.\n## Assumptions\n- None.\n' + (script.decisions ? '## Decisions\n' + script.decisions : '')],
       ['specs', 'specs/value/spec.md', script.spec ?? VALID_SPEC],
       ['tasks', 'tasks.md', script.tasks ?? '- [x] 1. Export two\n  - Evidence: src/value.cjs, src/value.test.cjs\n- [x] 2. Document the flow\n  - Evidence: docs/flow guide.md, README.md (no test)\n'],
     ]
@@ -384,6 +384,55 @@ describe('derive-change through the flow-spec reference definition', () => {
     expect(result.state.status).toBe('failed')
     expect(JSON.stringify(result)).toContain('empty_change_set')
     expect(requests).toHaveLength(0)
+  }, integrationTimeout)
+
+  const DECIDED = '---\ntranscriptTurns: 3\n---\n# Intent conversation summary\n\n## Decisions\n\n- [2026-01-01 10:00 UTC] the module exports two\n- the guide says so\n'
+
+  it('numbers the session\'s decisions for the deriver and asks it once, in the same visit, for the ones its design left out', async () => {
+    const { context } = workspace({ summary: DECIDED })
+    const { registry, requests } = fixture([{ decisions: '- D-001: `value/return-two`\n' }, { decisions: '- D-001: `value/return-two`\n- D-002: design, documentation only\n' }])
+    const result = await createRun({ context, config, definition: definition(), registry, change })
+    expect(result, JSON.stringify(result)).toMatchObject({ state: { status: 'succeeded' }, completion: { ok: true, verified: true } })
+    expect(requests.map(request => request.role)).toEqual(['deriver', 'deriver', 'reviewer'])
+    expect(requests[0]!.prompt).toContain('## Decisions to account for')
+    expect(requests[0]!.prompt).toContain('D-001 [2026-01-01 10:00 UTC] the module exports two')
+    expect(requests[0]!.prompt).toContain('D-002 the guide says so')
+    // The follow-up names only what is missing, and is no repair: the node was visited once and passed.
+    expect(requests[1]!.prompt).toContain('1 decision of the session is not accounted for')
+    expect(requests[1]!.prompt).toContain('D-002 the guide says so')
+    expect(requests[1]!.prompt).not.toContain('D-001 ')
+    expect(requests[1]!.prompt).not.toContain('## Previous derivation was rejected')
+    const rows = (await attempts(context)).filter(row => row.node === 'derive')
+    expect(rows).toHaveLength(1)
+    expect(derivationOf(rows[0]!.output).derivation).toMatchObject({ decisions: 2, decisionsAccounted: 2, unaccountedDecisions: [] })
+    expect(requests[2]!.prompt).toContain("design.md's `## Decisions` accounts for 2 of them by id")
+    expect(requests[2]!.prompt).not.toContain('every decision below is an issue')
+  }, integrationTimeout)
+
+  it('asks no follow-up when every decision is accounted for, and none when the session recorded no decision', async () => {
+    const decided = workspace({ summary: DECIDED })
+    const first = fixture([{ decisions: '- D-001: `value/return-two`\n- D-002: design\n' }])
+    expect((await createRun({ context: decided.context, config, definition: definition(), registry: first.registry, change })).state.status).toBe('succeeded')
+    expect(first.requests.map(request => request.role)).toEqual(['deriver', 'reviewer'])
+    const plain = workspace({ summary: '# Intent conversation summary\n\nNo decisions were recorded.\n' })
+    const second = fixture([{}])
+    expect((await createRun({ context: plain.context, config, definition: definition(), registry: second.registry, change })).state.status).toBe('succeeded')
+    expect(second.requests.map(request => request.role)).toEqual(['deriver', 'reviewer'])
+    expect(second.requests[0]!.prompt).not.toContain('## Decisions to account for')
+    expect(second.requests[1]!.prompt).not.toContain('The session recorded')
+  }, integrationTimeout * 2)
+
+  it('never fails the derivation over a decision still left out: the reviewer is told which one', async () => {
+    const { context } = workspace({ summary: DECIDED })
+    const { registry, requests } = fixture([{ decisions: '- D-001: `value/return-two`\n' }])
+    const result = await createRun({ context, config, definition: definition(), registry, change })
+    expect(result.state.status).toBe('succeeded')
+    expect(requests.map(request => request.role)).toEqual(['deriver', 'deriver', 'reviewer'])
+    const rows = (await attempts(context)).filter(row => row.node === 'derive')
+    expect(rows).toHaveLength(1)
+    expect(derivationOf(rows[0]!.output).derivation).toMatchObject({ decisions: 2, decisionsAccounted: 1, unaccountedDecisions: [{ id: 'D-002', text: 'the guide says so' }] })
+    expect(requests[2]!.prompt).toContain('Rule: every decision below is an issue for the deriver')
+    expect(requests[2]!.prompt).toContain('- D-002: the guide says so')
   }, integrationTimeout)
 
   it('returns fail with a repair note, then accepts the repaired derivation in the same session', async () => {

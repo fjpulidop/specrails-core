@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { initializePipeline, repositoryWorkingDirectory, validatePipelineContext, verifyPipeline, withinRepositoryScope, type PipelineContext } from '../pipeline/pipeline-state.js'
-import { captureOutOfScope, changeBases, changeSet, discardOutOfScopeEdits, outOfScope, renderChangeSet, repositoryChanges } from './change-scope.js'
+import { captureOutOfScope, changeBases, changeSet, discardOutOfScopeEdits, outOfScope, changeManifest, renderChangeSet, repositoryChanges, type RepositoryChangeSet } from './change-scope.js'
 import { addDeveloperChecks, expandedPlanCommands, initializeVerificationPlan, validateProposedChecks } from './verification-plan.js'
 import { proposedVerification } from './graph/artifacts.js'
 import { repositoryContext } from './repository-context.js'
@@ -203,5 +203,59 @@ describe('change set and out-of-scope edits', () => {
     expect(text).toContain('Repository scope: apps/app/')
     expect(text).toContain('Use yarn test:app for focused tests.')
     expect(text.indexOf('apps/app/package.json scripts: {"test":"jest"}')).toBeLessThan(text.indexOf('package.json scripts: {"test":"turbo run test"}'))
+  })
+})
+
+describe('change manifest for a role that cannot run git', () => {
+  const set = (files: Array<[string, 'added' | 'modified' | 'deleted']>, repositoryId = 'app'): RepositoryChangeSet => ({ repositoryId, files: files.map(([path, status]) => ({ path, status })) as RepositoryChangeSet['files'], truncated: false })
+  it('lists every file while the change fits, and folds nothing', () => {
+    expect(changeManifest([set([['src/a.ts', 'modified'], ['src/b.ts', 'added']])], 5)).toEqual({ lines: ['- `src/a.ts` (modified)', '- `src/b.ts` (added)'], directories: [] })
+  })
+  const files: Array<[string, 'added' | 'modified' | 'deleted']> = [
+    ...Array.from({ length: 40 }, (_, index) => [`assets/audio/s${index}.ogg`, 'added'] as [string, 'added']),
+    ...Array.from({ length: 12 }, (_, index) => [`assets/img/i${index}.png`, index < 2 ? 'modified' : 'added'] as [string, 'added' | 'modified']),
+    ['src/game.ts', 'modified'], ['src/level/desert.ts', 'added'], ['README.md', 'modified'], ['old.txt', 'deleted'],
+  ]
+  it('folds the directory that holds the most files, only as far as the limit needs, and leaves no file out', () => {
+    const { lines, directories } = changeManifest([set(files)], 20)
+    expect(lines).toHaveLength(17)
+    expect(lines).toContain('- `assets/audio/` — 40 changed files under this directory (40 added)')
+    expect(lines).toContain('- `assets/img/i0.png` (modified)')
+    expect(lines).toContain('- `old.txt` (deleted)')
+    expect(directories).toEqual([{ repositoryId: 'app', path: 'assets/audio/' }])
+    // Every file is listed or under exactly one listed directory.
+    const listed = lines.map(line => /`([^`]+)`/.exec(line)![1]!)
+    for (const [file] of files) expect(listed.filter(entry => entry === file || (entry.endsWith('/') && file.startsWith(entry))), file).toHaveLength(1)
+  })
+  it('keeps folding from the leaves, then their parents, when the limit is tighter', () => {
+    expect(changeManifest([set(files)], 6).lines).toEqual([
+      '- `assets/audio/` — 40 changed files under this directory (40 added)', '- `assets/img/` — 12 changed files under this directory (10 added, 2 modified)',
+      '- `old.txt` (deleted)', '- `README.md` (modified)', '- `src/game.ts` (modified)', '- `src/level/desert.ts` (added)',
+    ])
+    expect(changeManifest([set(files)], 5)).toEqual({
+      lines: ['- `assets/` — 52 changed files under this directory (50 added, 2 modified)', '- `old.txt` (deleted)', '- `README.md` (modified)', '- `src/game.ts` (modified)', '- `src/level/desert.ts` (added)'],
+      directories: [{ repositoryId: 'app', path: 'assets/' }],
+    })
+  })
+  it('folds assets and data before source, however many source files a directory holds', () => {
+    const mixed: Array<[string, 'added' | 'modified' | 'deleted']> = [
+      ...Array.from({ length: 30 }, (_, index) => [`src/props/p${index}.gd`, 'added'] as [string, 'added']),
+      ...Array.from({ length: 10 }, (_, index) => [`assets/sfx/s${index}.wav`, 'added'] as [string, 'added']),
+      ...Array.from({ length: 8 }, (_, index) => [`assets/art/a${index}.png`, 'added'] as [string, 'added']),
+    ]
+    mixed.push(...Array.from({ length: 12 }, (_, index) => [`docs/d${index}.md`, 'modified'] as [string, 'modified']))
+    const { lines, directories } = changeManifest([set(mixed)], 52)
+    expect(directories.map(directory => directory.path)).toEqual(['assets/sfx/'])
+    expect(lines).toContain('- `src/props/p0.gd` (added)')
+    expect(lines).toContain('- `docs/d0.md` (modified)')
+    // Media first, then documents, and a source directory only once nothing else is left.
+    expect(changeManifest([set(mixed)], 44).directories.map(directory => directory.path)).toEqual(['assets/art/', 'assets/sfx/'])
+    expect(changeManifest([set(mixed)], 40).directories.map(directory => directory.path)).toEqual(['assets/', 'docs/'])
+    expect(changeManifest([set(mixed)], 3).directories.map(directory => directory.path)).toEqual(['assets/', 'docs/', 'src/props/'])
+  })
+  it('keeps repositories apart and says so when files that share no directory alone exceed the limit', () => {
+    const { lines } = changeManifest([set([['a/1', 'added'], ['a/2', 'added'], ['a/3', 'added']]), set([['a/1', 'modified'], ['b', 'modified']], 'web')], 3)
+    expect(lines).toEqual(['- `app` `a/` — 3 changed files under this directory (3 added)', '- `web` `a/1` (modified)', '- `web` `b` (modified)'])
+    expect(changeManifest([set([['x', 'added'], ['y', 'added'], ['z', 'added']])], 2).lines.at(-1)).toBe('- … 1 more not listed.')
   })
 })
