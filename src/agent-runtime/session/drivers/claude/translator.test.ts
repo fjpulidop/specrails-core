@@ -147,3 +147,15 @@ describe('Claude usage limits', () => {
     expect(events).toEqual([{ kind: 'rate-limit', rateLimit: expect.objectContaining({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: new Date(1791368400_000).toISOString(), utilization: 1 }) }])
   })
 })
+
+describe('provider request retries', () => {
+  it('reports each API retry of the CLI as provider.retrying, naming a missing response', () => {
+    const translator = new ClaudeTranslator()
+    translator.translate(init())
+    // Claude Code 2.1.x on a dropped network: no HTTP status, category unknown.
+    expect(translator.translate({ type: 'system', subtype: 'api_retry', attempt: 3, max_retries: 10, retry_delay_ms: 4800, error_status: null, error: 'unknown', session_id: 'sess-1' }))
+      .toEqual([{ kind: 'diagnostic', level: 'warning', code: 'provider.retrying', message: 'Provider API request failed (no HTTP response); retry 3 of 10 in 5 s' }])
+    expect(translator.translate({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, retry_delay_ms: 500, error_status: 529, error: 'overloaded' }))
+      .toEqual([{ kind: 'diagnostic', level: 'warning', code: 'provider.retrying', message: 'Provider API request failed (HTTP 529 overloaded); retry 1 of 10 in 1 s' }])
+  })
+})

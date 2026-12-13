@@ -196,7 +196,7 @@ Every event has `{ type, at }`, where `at` is an ISO-8601 commit time.
 | `turn.output` | `turnId, channel: 'text' \| 'thinking', delta` |
 | `turn.tool` | `turnId, toolUseId, name, phase: 'started' \| 'completed', input?, output?, isError?` |
 | `turn.image` | `turnId, imageId, path, mimeType, prompt?` — an image the provider generated in the turn, saved by the provider at the absolute local `path` (Codex `imageGeneration`). Image bytes never enter the journal; the host copies the file if it keeps it |
-| `turn.completed` | `turnId, status: 'completed' \| 'failed' \| 'stopped' \| 'interrupted', text, error?, usage: Usage, context?: ContextUsage` |
+| `turn.completed` | `turnId, status: 'completed' \| 'failed' \| 'stopped' \| 'interrupted', text, error?, failure?: TurnFailure, usage: Usage, context?: ContextUsage` |
 | `subagent.started` | `subagentId, parentId \| null, kind: 'foreground' \| 'background', agentType?, description, prompt?` |
 | `subagent.phase` | `subagentId, phase: 'running' \| 'idle' \| 'failed' \| 'stopped' \| 'killed' \| 'interrupted', reason?` |
 | `subagent.output` | `subagentId, channel: 'text' \| 'tool', delta?, tool?: { toolUseId, name, phase, input?, output?, isError? }` |
@@ -234,6 +234,19 @@ interface Usage {
 ```
 
 A missing provider value is `null`, never `0`.
+
+`turn.completed.failure` (contract 5.25) types why a `failed` turn failed when the
+provider CLI's own failure sentence says so. Today the only kind is
+`{ kind: 'provider_unavailable', network }`: the provider's service, or the network
+to it, failed for a moment and the CLI's own retries are spent. `network` is true when
+the API could not be reached or the connection dropped (Claude Code's "API Error: Can't
+reach the API server … (ENOTFOUND)", "Connection error", "Request timed out"), false
+when the service answered with an error (5xx, overloaded). The rule is shared with the
+run failure classifier (`src/shared/provider-outage.ts`) and is the same for every
+driver. Network codes in tool or verification output (a local test server, a package
+registry) never produce it. A host may run the turn again once the provider is
+reachable; nothing about the work is wrong. Claude Code's own request retries appear as
+`provider.diagnostic { level: 'warning', code: 'provider.retrying' }`.
 
 `turn.completed.context` (also kept on the snapshot's `turns[].context`) is how
 full the main agent's context window was when the turn ended. It is a snapshot,

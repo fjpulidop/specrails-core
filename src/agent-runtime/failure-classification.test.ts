@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { failureField } from './cli.js'
 import { definitionFailure } from './engine/cli.js'
 import type { WorkflowState } from './workflow-types.js'
-import { classifyFailure, classifyStop, FAILURE_KINDS, isDeterministicProviderFailure, isProviderConfigurationError, providerLimitReset, STOP_ACTORS, STOP_CODES, stopCodeOfError, stopDisposition, stopField } from './failure-classification.js'
+import { classifyFailure, classifyStop, FAILURE_KINDS, isDeterministicProviderFailure, isProviderConfigurationError, providerLimitReset, STOP_ACTORS, STOP_CODES, isProviderUnavailableError, stopCodeOfError, stopDisposition, stopField } from './failure-classification.js'
 
 const steps = (record: Record<string, { status: string; visits?: number; error?: string }>) => record
 
@@ -49,6 +49,29 @@ describe('classifyFailure', () => {
       expect(classifyFailure({ status: 'failed', error: { code: 'provider_execution_error', message } })?.kind).toBe('provider_unavailable')
     }
     expect(classifyFailure({ status: 'failed', error: { code: 'provider_unavailable', message: 'codex execution failed (exit 1). workspace routing discovery timed out' } })?.kind).toBe('provider_unavailable')
+  })
+
+  it('classifies a provider CLI that cannot reach its API as provider_unavailable (contract 5.25)', () => {
+    for (const message of [
+      "claude execution failed (exit 1). API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
+      'claude execution failed (exit 1). API Error: Connection error.',
+      'claude execution failed (exit 1). API Error: Request timed out.',
+      'gemini execution failed (exit 1). [API Error: exception TypeError: fetch failed sending request]',
+      'kimi execution failed (exit 1). openai.APIConnectionError: Connection error.',
+    ]) {
+      const record = classifyFailure({ status: 'failed', error: { code: 'provider_execution_error', message } })
+      expect(record?.kind).toBe('provider_unavailable')
+      expect(stopCodeOfError('provider_execution_error', message)).toBe('provider_unavailable')
+    }
+  })
+
+  it('never reads a local server or the package registry as the provider being unreachable', () => {
+    // Verification output and tool output are the work's own failures, whatever network code they carry.
+    expect(classifyFailure({ status: 'failed', error: { code: 'verification_failed', message: 'Verification failed: npm run e2e exited 1 — Error: connect ECONNREFUSED 127.0.0.1:4173' } })?.kind).not.toBe('provider_unavailable')
+    expect(classifyFailure({ status: 'failed', error: { code: 'verification_host_precondition', message: 'npm error code ENOTFOUND\nnpm error network request to https://registry.npmjs.org/left-pad failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org' } })?.kind).toBe('environment')
+    // Even inside a provider failure, a bare code from a tool is not the provider's API.
+    expect(isProviderUnavailableError('provider_execution_error', 'claude execution failed (exit 1). Error: connect ECONNREFUSED 127.0.0.1:4173')).toBe(false)
+    expect(isProviderUnavailableError('provider_execution_error', 'codex execution failed (exit 1). npm error code ENOTFOUND registry.npmjs.org')).toBe(false)
   })
 
   it('keeps a limit, a sign-out and a failing test that mentions a network error out of provider_unavailable', () => {
