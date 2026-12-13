@@ -12,7 +12,7 @@ import { DEFAULT_VERIFICATION_TIMEOUT_MS, frozenAcceptanceCriteria, pipelineStat
 import { toolIdleWindowMs } from '../cli-process.js'
 import type { ExecutorRegistry } from '../executors.js'
 import { effortInvocationFacts, effortSettlementNote, type EffortSettlement } from '../capabilities.js'
-import { AgentExecutionError, unknownUsage, type AgentEvent, type AgentEventRole, type AgentResult, type AgentRole, type RuntimeConfig, type RuntimeAgentConfig } from '../executor-types.js'
+import { AgentExecutionError, unknownUsage, type AgentEvent, type AgentEventRole, type AgentResult, type AgentRole, type AgentUsage, type RuntimeConfig, type RuntimeAgentConfig } from '../executor-types.js'
 import { ROLE_INSTRUCTIONS_VERSION, repairInstructions } from '../prompts.js'
 import { asksBeforePlanning } from './clarifications.js'
 import type { WorkflowStepContext } from '../workflow-types.js'
@@ -140,6 +140,17 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
     const invocationIdentity = await step.reportInvocationStarted?.(measurement)
     const started = performance.now()
     let toolCalls = 0, succeeded = false, usageReported = false, usage = unknownUsage()
+    // A resumed session of a provider that reports its cost cumulatively: this invocation cost the difference
+    // from what the session had cost before. Counting the total again made every resumed turn pay for all the
+    // earlier ones (a 13 s resend of a result was billed like the 20 min turn before it). An unknown earlier
+    // total gives an unknown cost, never a guessed one; a total below the earlier one is a new count.
+    const cumulative = capabilities.costOnResume === 'session-cumulative'
+    const sessionCostBefore = cumulative && resumeSessionId ? (typeof previous?.costUsd === 'number' ? previous.costUsd : null) : undefined
+    const ownUsage = (reported: AgentUsage): AgentUsage => {
+      if (sessionCostBefore === undefined || typeof reported.costUsd !== 'number') return reported
+      if (sessionCostBefore === null) return { ...reported, costUsd: null }
+      return { ...reported, costUsd: reported.costUsd >= sessionCostBefore ? reported.costUsd - sessionCostBefore : reported.costUsd }
+    }
     // Tool calls and notes of a correction round are attributed to the FIXER so
     // the log reads `[fixer] read_file …`, not as another developer pass.
     const onEvent = forward(extra.stance === 'fixer' ? 'fixer' : role, structured)
@@ -162,10 +173,12 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
         ...(extra.stance ? { stance: extra.stance } : {}),
         resumeSessionId, outputSchema: extra.outputSchema, onEvent: event => { if (event.kind === 'tool-start') toolCalls++; onEvent(event) },
       })
+      const sessionCost = cumulative && typeof result.usage.costUsd === 'number' ? result.usage.costUsd : undefined
+      result.usage = ownUsage(result.usage)
       usage = result.usage
       step.reportUsage(result.usage)
       usageReported = true
-      if (result.sessionId && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(result.sessionId)) saved.sessions[role] = { identity, sessionId: result.sessionId, context: snapshot }
+      if (result.sessionId && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(result.sessionId)) saved.sessions[role] = { identity, sessionId: result.sessionId, context: snapshot, ...(sessionCost === undefined ? {} : { costUsd: sessionCost }) }
       else delete saved.sessions[role]
       persist()
       succeeded = true
@@ -173,7 +186,9 @@ export function createRoleInvoker(deps: RoleInvokerDeps): RoleInvoker {
       return result
     } catch (error) {
       if (!usageReported) {
-        usage = error instanceof AgentExecutionError ? error.usage : unknownUsage()
+        usage = error instanceof AgentExecutionError ? ownUsage(error.usage) : unknownUsage()
+        // The session went on costing while it failed: the next resume starts from that total.
+        if (cumulative && error instanceof AgentExecutionError && typeof error.usage.costUsd === 'number' && saved.sessions[role] && (resumeSessionId ? saved.sessions[role]!.sessionId === resumeSessionId : false)) { saved.sessions[role] = { ...saved.sessions[role]!, costUsd: error.usage.costUsd }; persist() }
         step.reportUsage(usage)
       }
       throw error

@@ -57,7 +57,7 @@ function fixture() {
     expect(pieces.validateParams('role-turn', params, '/test')).toEqual([])
     return pieces.get('role-turn').execute(params, execution)
   }
-  return { deps, pieces, run, requests, execution }
+  return { deps, pieces, run, requests, execution, step }
 }
 
 const PLAN_HEADING = 'Core owns these complete verification commands and will run them after your turn.'
@@ -270,6 +270,37 @@ describe("role-turn decisions: 'ask' (capability roleDecisions)", () => {
     expect(f.requests).toHaveLength(2)
     expect(f.requests[1].prompt).toContain('Duplicate structured results')
     expect(result).toMatchObject({ outcome: 'next', output: { structured: { summary: 'Real result' } } })
+  })
+
+  it('charges a resumed turn only its own cost when the provider reports the session\'s total', async () => {
+    // A resend of 13 s was billed like the 20 minute turn before it: Claude's `--resume` reports the session's total so far.
+    const f = fixture()
+    const replies = [
+      { structured: { summary: 'placeholder', incomplete: [] }, structuredResults: 2, sessionId: 'session-1', usage: { inputTokens: 1000, outputTokens: 100, costUsd: 4.06 } },
+      { structured: { summary: 'Real result', incomplete: [] }, sessionId: 'session-1', usage: { inputTokens: 50, outputTokens: 10, costUsd: 4.64 } },
+    ]
+    const registry = f.deps.registry
+    f.deps.registry = new ExecutorRegistry().register('fixture', { capabilities: async () => ({ ...(await registry.capabilities('fixture')), costOnResume: 'session-cumulative' as const }),
+      async execute(request) { f.requests.push(request); const reply = replies.shift()!; return { text: JSON.stringify(reply.structured), ...reply } } })
+    const reported = vi.mocked(f.step.reportUsage)
+    await f.run({ roleId: 'writer', prompt: 'Implement', structuredOutput: implementation })
+    expect(f.requests[1].resumeSessionId).toBe('session-1')
+    expect(reported.mock.calls.map(([usage]) => usage.costUsd)).toEqual([4.06, expect.closeTo(0.58, 5)])
+    // Tokens are the turn's own already and stay as reported.
+    expect(reported.mock.calls.map(([usage]) => usage.inputTokens)).toEqual([1000, 50])
+  })
+
+  it('leaves a resumed turn\'s cost as reported for a provider that reports it per invocation', async () => {
+    const f = fixture()
+    const replies = [
+      { structured: { summary: 'placeholder', incomplete: [] }, structuredResults: 2, sessionId: 'session-1', usage: { inputTokens: 1000, outputTokens: 100, costUsd: 4.06 } },
+      { structured: { summary: 'Real result', incomplete: [] }, sessionId: 'session-1', usage: { inputTokens: 50, outputTokens: 10, costUsd: 0.5 } },
+    ]
+    const registry = f.deps.registry
+    f.deps.registry = new ExecutorRegistry().register('fixture', { capabilities: () => registry.capabilities('fixture'),
+      async execute(request) { f.requests.push(request); const reply = replies.shift()!; return { text: JSON.stringify(reply.structured), ...reply } } })
+    await f.run({ roleId: 'writer', prompt: 'Implement', structuredOutput: implementation })
+    expect(vi.mocked(f.step.reportUsage).mock.calls.map(([usage]) => usage.costUsd)).toEqual([4.06, 0.5])
   })
 
   it('stays autonomous when the role needs no decision: one call, the host schema shape, no answers', async () => {

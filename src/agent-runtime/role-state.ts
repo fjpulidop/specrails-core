@@ -9,6 +9,8 @@ export interface RoleSession {
   identity: string
   sessionId: string
   context: RepositoryContextSnapshot
+  /** The session's cost so far, for a provider whose resumed invocations report it cumulatively (`costOnResume`). Absent: unknown. */
+  costUsd?: number
 }
 export interface RoleExecutionState {
   sessions: Partial<Record<AgentRole, RoleSession>>
