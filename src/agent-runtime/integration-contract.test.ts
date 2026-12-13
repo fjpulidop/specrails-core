@@ -33,7 +33,7 @@ const contract = JSON.parse(readFileSync(new URL('../../integration-contract.jso
 
 describe('Desktop integration contract', () => {
   it('matches the runtime identity and ordered implementation phases', () => {
-    expect(contract.schemaVersion).toBe('5.25')
+    expect(contract.schemaVersion).toBe('5.26')
     expect(contract.agentRuntime.apiVersion).toBe(RUNTIME_API_VERSION)
     expect(contract.agentRuntime.workflowVersion).toBe(CORE_WORKFLOW_VERSION)
     expect(contract.agentRuntime.instructionsVersion).toBe(String(ROLE_INSTRUCTIONS_VERSION))
@@ -77,7 +77,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents structured question options as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.25')
+    expect(contract.schemaVersion).toBe('5.26')
     expect(contract.agentRuntime.questionOptions).toMatchObject({ version: 1, capability: 'questionOptions' })
     expect(contract.agentRuntime.questionOptions.answer).toContain('--option')
     expect(contract.agentRuntime.questionOptions.reject).toContain('--reject')
@@ -97,7 +97,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents fork route overrides as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.25')
+    expect(contract.schemaVersion).toBe('5.26')
     expect(contract.agentRuntime.forkRouteOverrides).toMatchObject({ version: 1, capability: 'forkRouteOverrides' })
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('runtime fork')
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('--route-overrides')
@@ -109,7 +109,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents effort mode as an additive capability the runtime advertises (contract 5.20)', async () => {
-    expect(contract.schemaVersion).toBe('5.25')
+    expect(contract.schemaVersion).toBe('5.26')
     expect(contract.agentRuntime.effortPreference).toMatchObject({ version: 1, capability: 'effortPreference' })
     expect(contract.agentRuntime.effortPreference.field).toContain("'preference' | 'required'")
     expect(contract.agentRuntime.effortPreference.evidence).toContain('appliedEffort')
@@ -132,6 +132,12 @@ describe('Desktop integration contract', () => {
     const messages: unknown[] = []
     expect(await runRuntimeCommand({}, ['api'], value => messages.push(value))).toBe(0)
     expect((messages[0] as { capabilities: Record<string, unknown> }).capabilities.slots).toBe(1)
+  })
+
+  it('documents consumption by agent with one token meaning for every provider (contract 5.26)', () => {
+    const consumption = contract.agentRuntime.sessions.consumption
+    for (const fragment of ['usage.allAgents', 'subagent.usage consumed', 'subagent.usage context', 'fresh input only', 'never estimated', 'subagents[].consumed']) expect(consumption).toContain(fragment)
+    expect(contract.agentRuntime.sessions.eventTypes).toContain('subagent.usage')
   })
 
   it('documents a provider outage as a typed turn failure and a provider_unavailable run (contract 5.25)', () => {

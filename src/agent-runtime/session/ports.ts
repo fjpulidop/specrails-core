@@ -7,7 +7,7 @@
  */
 import type { SessionEvent, SessionEventEnvelope, ToolActivity } from './domain/events.js'
 import type { SessionSnapshot } from './domain/snapshot.js'
-import type { Attachment, ContextUsage, DriverDescriptor, InputDelivery, OutputChannel, RateLimitInfo, SessionPolicy, SubagentKind, SubagentPhase } from './domain/types.js'
+import type { Attachment, ContextUsage, DriverDescriptor, InputDelivery, OutputChannel, RateLimitInfo, SessionPolicy, SubagentKind, SubagentPhase, TokenCounts } from './domain/types.js'
 import type { ReportedUsage, UsageBaseline } from './domain/usage.js'
 
 // ── Drivers ─────────────────────────────────────────────────────────────────
@@ -71,7 +71,7 @@ export type DriverEvent =
   | { kind: 'subagent.phase'; subagentId: string; phase: SubagentPhase; reason?: string }
   | { kind: 'subagent.output'; subagentId: string; channel: 'text' | 'tool'; delta?: string; tool?: ToolActivity }
   /** Cumulative per-sub-agent usage as reported (the application derives deltas when needed). */
-  | { kind: 'subagent.usage'; subagentId: string; usage: ReportedUsage; toolUses?: number; durationMs?: number }
+  | { kind: 'subagent.usage'; subagentId: string; usage: ReportedUsage; toolUses?: number; durationMs?: number; consumed?: TokenCounts; context?: ContextUsage }
   | { kind: 'subagent.result'; subagentId: string; summary: string }
   /** The provider's authoritative list of live sub-agent ids, when it reports one. */
   | { kind: 'roster'; liveSubagentIds: string[] }

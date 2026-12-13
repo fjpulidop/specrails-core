@@ -176,6 +176,24 @@ describe('Codex 0.160 transcripts (subAgentActivity)', () => {
     expect(snapshot).toMatchObject({ phase: 'idle', settled: { settled: true, live: 0 } })
   })
 
+  it('records each child thread\'s own consumption (fresh input apart from cache) and context window (contract 5.26)', async () => {
+    const replayer = FixtureReplayer.fromFile(fixture('codex-0160-multi-wait'))
+    const ctx = setup(replayer)
+    const { sessionId } = await ctx.service.open({ driver: 'codex', model: 'gpt-6.1-sol', cwd: '/repo', policy: { subagents: 'enabled' } })
+    await ctx.service.send(sessionId, { inputId: 'in-1', text: 'Spawn two sub-agents and wait', delivery: 'queue' })
+    await drain(replayer)
+    ctx.clock.advance(DEFAULT_LIMITS.settleDebounceMs)
+    await drain(replayer)
+
+    const nodes = Object.fromEntries(Object.values(ctx.service.snapshot(sessionId).subagents).map((node) => [node.description, node]))
+    expect(nodes['agent a']?.consumed ?? nodes['agent b']?.consumed).toBeDefined()
+    const byThread = Object.values(ctx.service.snapshot(sessionId).subagents).map((node) => [node.subagentId, node.consumed, node.context])
+    expect(byThread).toEqual(expect.arrayContaining([
+      ['01a11684-2fcf-75d2-9c73-22268f1a33e4', { inputTokens: 3_214, cacheReadTokens: 50_048, cacheWriteTokens: 0, outputTokens: 95 }, { usedTokens: 17_841, windowTokens: 258_400, model: null }],
+      ['01a11684-1cf1-7283-b7a0-69ca64250a8b', { inputTokens: 17_887, cacheReadTokens: 17_536, cacheWriteTokens: 0, outputTokens: 45 }, { usedTokens: 17_766, windowTokens: 258_400, model: null }],
+    ]))
+  })
+
   it('keeps an announced child running past the parent turn', async () => {
     const replayer = FixtureReplayer.fromFile(fixture('codex-0160-spawn-nowait'))
     const ctx = setup(replayer)

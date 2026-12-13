@@ -91,6 +91,39 @@ describe('CodexTranslator context usage', () => {
   })
 })
 
+describe('CodexTranslator sub-agent consumption (contract 5.26)', () => {
+  it('reports a child thread\'s cumulative tokens with fresh input apart from cache, and its own context', () => {
+    const translator = rootTurn()
+    translator.notification('item/completed', { threadId: 'thread-1', item: { type: 'subAgentActivity', id: 'sa-1', kind: 'started', agentThreadId: 'child-1', agentPath: '/root/worker' } })
+    const events = translator.notification('thread/tokenUsage/updated', {
+      threadId: 'child-1',
+      turnId: 'turn-c',
+      tokenUsage: {
+        total: { totalTokens: 32_163, inputTokens: 32_045, cachedInputTokens: 26_368, cacheWriteInputTokens: 0, outputTokens: 118, reasoningOutputTokens: 40 },
+        last: { totalTokens: 16_117, inputTokens: 16_068, cachedInputTokens: 13_184, cacheWriteInputTokens: 0, outputTokens: 49, reasoningOutputTokens: 0 },
+        modelContextWindow: 258_400,
+      },
+    })
+    const usage = events.find((event) => event.kind === 'subagent.usage')
+    expect(usage).toMatchObject({
+      subagentId: 'child-1',
+      // The provider's raw figures stay as reported (cached input inside inputTokens).
+      usage: { inputTokens: 32_045, cacheReadTokens: 26_368, outputTokens: 118, totalTokens: 32_163 },
+      consumed: { inputTokens: 5_677, cacheReadTokens: 26_368, cacheWriteTokens: 0, outputTokens: 118 },
+      context: { usedTokens: 16_117, windowTokens: 258_400, model: null },
+    })
+  })
+
+  it('omits consumed and context when the update has neither', () => {
+    const translator = rootTurn()
+    translator.notification('item/completed', { threadId: 'thread-1', item: { type: 'subAgentActivity', id: 'sa-1', kind: 'started', agentThreadId: 'child-1', agentPath: '/root/worker' } })
+    const usage = translator.notification('thread/tokenUsage/updated', { threadId: 'child-1', turnId: 't', tokenUsage: {} }).find((event) => event.kind === 'subagent.usage')
+    expect(usage).toBeDefined()
+    expect(usage).not.toHaveProperty('consumed')
+    expect(usage).not.toHaveProperty('context')
+  })
+})
+
 describe('CodexTranslator usage limits', () => {
   it('reports account/rateLimits/updated as a typed rate-limit event without a thread', () => {
     const translator = new CodexTranslator()
