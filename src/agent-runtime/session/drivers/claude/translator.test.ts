@@ -71,6 +71,15 @@ describe('Claude translator context usage', () => {
     expect(done.context).toEqual({ usedTokens: 20_005, windowTokens: 200_000, model: 'claude-sonnet-4-5-20250929' })
   })
 
+  it('names the main agent\'s model for the turn, not an auxiliary model listed first in modelUsage', () => {
+    const done = run([
+      init(),
+      assistant(usage(10, 8_334, 22_376, 400)),
+      result({ modelUsage: modelUsage({ 'claude-haiku-4-5-20251001': 200_000, 'claude-sonnet-4-5-20250929': 200_000 }) }),
+    ])
+    expect(done.usage.model).toBe('claude-sonnet-4-5-20250929')
+  })
+
   it('reports compaction after the last measured request as unknown usage', () => {
     const done = run([
       init(),

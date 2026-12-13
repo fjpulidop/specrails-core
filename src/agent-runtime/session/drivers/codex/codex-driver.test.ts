@@ -101,6 +101,35 @@ describe('Codex driver against recorded transcripts', () => {
   })
 })
 
+describe('Codex fresh provider session', () => {
+  it('resumes the thread after a retirement, and starts a new thread for a fresh provider session', async () => {
+    const replayer = FixtureReplayer.fromFile(fixture('codex-disabled'))
+    const ctx = setup(replayer)
+    const { sessionId } = await ctx.service.open({ driver: 'codex', model: 'gpt-5.6-luna', cwd: '/repo', policy: { subagents: 'disabled' } })
+    const ask = async (inputId: string) => {
+      await ctx.service.send(sessionId, { inputId, text: 'Try to spawn a sub-agent', delivery: 'queue' })
+      await drain(replayer)
+    }
+    const threadMethods = (index: number) => replayer.sessions[index]!.written.map((line) => line.method).filter((method) => method === 'thread/start' || method === 'thread/resume')
+    await ask('in-1')
+    const threadId = ctx.service.snapshot(sessionId).providerSessionRef!
+    expect(threadMethods(0)).toEqual(['thread/start'])
+    ctx.clock.advance(DEFAULT_LIMITS.idleMs)
+    await drain(replayer)
+    await ask('in-2')
+    expect(threadMethods(1)).toEqual(['thread/resume'])
+    expect((replayer.sessions[1]!.written.find((line) => line.method === 'thread/resume') as { params: Record<string, unknown> }).params.threadId).toBe(threadId)
+
+    expect(await ctx.service.update(sessionId, { providerSession: 'fresh' })).toEqual({ outcome: 'applied' })
+    expect(ctx.service.snapshot(sessionId).providerSessionRef).toBeNull()
+    await ask('in-3')
+    expect(replayer.sessions).toHaveLength(3)
+    expect(threadMethods(2)).toEqual(['thread/start'])
+    expect(ctx.service.snapshot(sessionId).inputs['in-3']?.state).toBe('completed')
+    expect(ctx.service.snapshot(sessionId).providerSessionRef).toBe(threadId)
+  })
+})
+
 describe('Codex interrupt delivery (recorded on 0.160.1)', () => {
   it('sends turn/interrupt, waits for the interrupted turn, then turn/start with the correction', async () => {
     const replayer = FixtureReplayer.fromFile(fixture('codex-0160-interrupt-then-start'))

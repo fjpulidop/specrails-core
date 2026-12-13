@@ -45,6 +45,8 @@ export type CloseReason =
   | 'user_stop'
   | 'host_request'
   | 'config_change'
+  /** `session.update { providerSession: 'fresh' }`: the next process starts a new provider session. */
+  | 'fresh_session'
   | 'evicted'
   | 'shutdown'
   | 'session_closed'

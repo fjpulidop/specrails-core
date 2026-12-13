@@ -13,6 +13,13 @@ export type TurnStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'inter
  * `interrupt`: cut the running turn and run this input next (like `queue` when idle).
  */
 export type InputDelivery = 'queue' | 'steer' | 'interrupt'
+/**
+ * `session.update { providerSession: 'fresh' }`: the next turn starts a new
+ * provider session, without resume and without the provider's history. It is
+ * a request, not configuration: hosts send it only when they want the reset.
+ */
+export type ProviderSessionRequest = 'fresh'
+export const FRESH_PROVIDER_SESSION: ProviderSessionRequest = 'fresh'
 export type InputState = 'accepted' | 'queued' | 'started' | 'completed' | 'rejected' | 'interrupted'
 export type SubagentKind = 'foreground' | 'background'
 export type SubagentPhase = 'running' | 'idle' | 'failed' | 'stopped' | 'killed' | 'interrupted'

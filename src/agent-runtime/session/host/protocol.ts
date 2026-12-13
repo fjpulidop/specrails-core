@@ -1,19 +1,23 @@
 import { Ajv2020, type ValidateFunction } from 'ajv/dist/2020.js'
 
-import type { InputDelivery } from '../domain/types.js'
+import { FRESH_PROVIDER_SESSION, type InputDelivery, type ProviderSessionRequest } from '../domain/types.js'
 
 /** Protocol versions this host speaks (docs/agent-sessions/protocol.md). */
 export const SESSION_PROTOCOL_VERSIONS = Object.freeze([1])
 /** `session.send` deliveries this host accepts (mirrored into integration-contract.json). */
 export const SESSION_DELIVERIES = Object.freeze(['queue', 'steer', 'interrupt'] as const satisfies readonly InputDelivery[])
+/** `session.update` `providerSession` values this host accepts (mirrored into integration-contract.json). */
+export const SESSION_PROVIDER_SESSION_REQUESTS = Object.freeze([FRESH_PROVIDER_SESSION] as const satisfies readonly ProviderSessionRequest[])
 /**
  * Capabilities `initialize` advertises (mirrored into integration-contract.json).
  * `delegation`: session.delegate / session.waitSubagents and subagentRuntime.mode 'delegated'.
  * `flowSessions`: session.send delivery 'interrupt' and per-driver capabilities.interrupt.
  * `sessionBackgroundLimits`: policy.limits.limitGraceMs / backgroundBudgetUsd / subagentHistory,
  * graceful background caps, `session.process.limit` and the `superseded` / `dropped` update outcomes.
+ * `sessionFreshProvider`: session.update `providerSession: 'fresh'` (next turn in a new provider session)
+ * and `freshSeed` (text that first turn starts with, whatever its origin; `notice.seed`).
  */
-export const SESSION_HOST_CAPABILITIES = Object.freeze({ sessions: 1, delegation: 1, flowSessions: 1, sessionBackgroundLimits: 1 } as const)
+export const SESSION_HOST_CAPABILITIES = Object.freeze({ sessions: 1, delegation: 1, flowSessions: 1, sessionBackgroundLimits: 1, sessionFreshProvider: 1 } as const)
 /** Longest accepted request line. */
 export const MAX_FRAME_BYTES = 2 * 1024 * 1024
 
@@ -83,7 +87,7 @@ export const METHOD_SCHEMAS: Readonly<Record<string, Schema>> = Object.freeze({
   'session.stopSubagents': { type: 'object', additionalProperties: false, required: ['sessionId'], properties: { sessionId: id, subagentIds: { type: 'array', maxItems: 500, items: id } } },
   'session.delegate': { type: 'object', additionalProperties: false, required: ['sessionId', 'description', 'prompt'], properties: { sessionId: id, description: { type: 'string', minLength: 1, maxLength: 200 }, prompt: { type: 'string', minLength: 1, maxLength: 64 * 1024 }, agentType: { type: 'string', minLength: 1, maxLength: 100 }, contextTurns: { type: 'integer', minimum: 0, maximum: 10 } } },
   'session.waitSubagents': { type: 'object', additionalProperties: false, required: ['sessionId', 'timeoutMs'], properties: { sessionId: id, subagentIds: { type: 'array', maxItems: 500, items: id }, timeoutMs: { type: 'integer', minimum: 0, maximum: 30 * 60_000 } } },
-  'session.update': { type: 'object', additionalProperties: false, required: ['sessionId'], minProperties: 2, properties: { sessionId: id, model: { type: 'string', minLength: 1, maxLength: 200 }, effort: { type: 'string', maxLength: 50 }, systemPrompt: text, policy } },
+  'session.update': { type: 'object', additionalProperties: false, required: ['sessionId'], minProperties: 2, properties: { sessionId: id, model: { type: 'string', minLength: 1, maxLength: 200 }, effort: { type: 'string', maxLength: 50 }, systemPrompt: text, policy, providerSession: { enum: [...SESSION_PROVIDER_SESSION_REQUESTS] }, freshSeed: { type: 'string', minLength: 1, maxLength: 1024 * 1024 } }, dependentRequired: { freshSeed: ['providerSession'] } },
   'session.close': { type: 'object', additionalProperties: false, required: ['sessionId', 'reason'], properties: { sessionId: id, reason: { type: 'string', minLength: 1, maxLength: 200 } } },
   'session.snapshot': { type: 'object', additionalProperties: false, required: ['sessionId'], properties: { sessionId: id } },
   'session.events': { type: 'object', additionalProperties: false, required: ['sessionId', 'afterSeq'], properties: { sessionId: id, afterSeq: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 5000 } } },
