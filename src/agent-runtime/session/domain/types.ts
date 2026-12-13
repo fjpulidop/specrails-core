@@ -38,7 +38,33 @@ export interface Usage {
   /** True when the cost was derived from a rate card instead of billed by the provider. */
   costEstimated: boolean
   model: string | null
+  /**
+   * Every request the provider process made during the turn — the main agent,
+   * its native sub-agents and the CLI's auxiliary calls — when the provider
+   * reports that total (contract 5.26; Claude: the delta of `result.modelUsage`).
+   * Absent when not reported, never estimated.
+   */
+  allAgents?: TokenCounts
 }
+
+/**
+ * Tokens by kind, in one meaning for every provider (contract 5.26):
+ * `inputTokens` is fresh input only (it never includes cache reads or cache
+ * writes); output includes reasoning. `null` means "not reported", never zero.
+ */
+export interface TokenCounts {
+  inputTokens: number | null
+  cacheReadTokens: number | null
+  cacheWriteTokens: number | null
+  outputTokens: number | null
+}
+
+export const EMPTY_TOKEN_COUNTS: TokenCounts = Object.freeze({
+  inputTokens: null,
+  cacheReadTokens: null,
+  cacheWriteTokens: null,
+  outputTokens: null,
+})
 
 export const EMPTY_USAGE: Usage = Object.freeze({
   inputTokens: null,

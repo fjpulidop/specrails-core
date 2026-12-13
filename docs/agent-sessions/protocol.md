@@ -200,7 +200,7 @@ Every event has `{ type, at }`, where `at` is an ISO-8601 commit time.
 | `subagent.started` | `subagentId, parentId \| null, kind: 'foreground' \| 'background', agentType?, description, prompt?` |
 | `subagent.phase` | `subagentId, phase: 'running' \| 'idle' \| 'failed' \| 'stopped' \| 'killed' \| 'interrupted', reason?` |
 | `subagent.output` | `subagentId, channel: 'text' \| 'tool', delta?, tool?: { toolUseId, name, phase, input?, output?, isError? }` |
-| `subagent.usage` | `subagentId, usage: Usage, toolUses?, durationMs?` |
+| `subagent.usage` | `subagentId, usage: Usage, toolUses?, durationMs?, billing?, consumed?: TokenCounts, context?: ContextUsage` |
 | `subagent.result` | `subagentId, summary` |
 | `subagents.settled` | `settled: boolean, live: number` |
 | `output.truncated` | `scope: { turnId } \| { subagentId }, droppedEvents, droppedBytes` |
@@ -230,10 +230,51 @@ interface Usage {
   costUsd: number | null      // per-turn delta; never added on top of by sub-agent usage
   costEstimated: boolean      // true when derived from a rate card, not billed by the provider
   model: string | null
+  allAgents?: TokenCounts     // 5.26: every request of the provider process in the turn
+}
+
+interface TokenCounts {       // 5.26: one meaning for every provider
+  inputTokens: number | null       // fresh input only: never cache reads or writes
+  cacheReadTokens: number | null
+  cacheWriteTokens: number | null
+  outputTokens: number | null      // includes reasoning
 }
 ```
 
-A missing provider value is `null`, never `0`.
+A missing provider value is `null`, never `0`. `Usage`'s own token fields keep the
+provider's meaning (Codex counts cached input inside `inputTokens`); `TokenCounts`
+never does.
+
+### Consumption by agent (contract 5.26)
+
+Context (below) says how full one window is; consumption says how many tokens
+each agent processed. Both are reported, never estimated.
+
+- `turn.completed.usage.allAgents`: the tokens of every request the provider
+  process made during the turn — the main agent, its native sub-agents and the
+  CLI's auxiliary calls (titles, summaries). Claude: the delta of
+  `result.modelUsage` summed over its models, which is session-cumulative across
+  `--resume` like the cost; the last totals are kept in the usage baseline, so a
+  turn whose baseline is unknown (a session resumed from history Core never saw,
+  or a baseline stored before 5.26) omits it. Codex reports each thread apart, so
+  it does not send it: the main thread's `usage` plus the children's `consumed` is
+  the total. Absent for executor-backed drivers.
+- `subagent.usage.consumed` (also on the snapshot's `subagents[].consumed`): the
+  cumulative tokens the sub-agent itself processed, as far as the provider
+  itemizes them. Claude: the prompt side of each streamed sub-agent request,
+  counted once per message id (the CLI repeats a message per content block);
+  `outputTokens` is `null` because streamed messages carry a partial output
+  count, and a foreground sub-agent's last answer may not be streamed at all.
+  The difference with `allAgents` is what the provider did not itemize. Codex:
+  the child thread's `tokenUsage.total`, with cached input taken out of
+  `inputTokens`.
+- `subagent.usage.context` (also on `subagents[].context`): how full the
+  sub-agent's own window is. Claude: `usedTokens` is the progress frame's
+  `total_tokens` (the size of its conversation so far), `windowTokens` the
+  window `result.modelUsage` reported for its model (`null` until a result
+  names that model), `model` its message model (`null` before its first
+  request). Codex: the child's `tokenUsage.last.totalTokens` and
+  `modelContextWindow`.
 
 `turn.completed.failure` (contract 5.25) types why a `failed` turn failed when the
 provider CLI's own failure sentence says so. Today the only kind is

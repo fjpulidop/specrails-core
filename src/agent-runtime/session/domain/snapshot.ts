@@ -21,6 +21,7 @@ import type {
   SessionStatus,
   SubagentKind,
   SubagentPhase,
+  TokenCounts,
   TurnOrigin,
   TurnStatus,
   Usage,
@@ -68,6 +69,10 @@ export interface SubagentNode {
   startedAt: string
   endedAt: string | null
   usage: Usage | null
+  /** Cumulative tokens it processed, by kind, as far as the provider itemizes them (5.26). */
+  consumed?: TokenCounts
+  /** How full its own context window is, when the provider reports it (5.26). */
+  context?: ContextUsage
   toolUses: number | null
   durationMs: number | null
   resultSummary: string | null
@@ -299,7 +304,7 @@ export function applyEvent(state: SessionSnapshot, event: SessionEvent): Session
       return state
     case 'subagent.usage': {
       const node = requireSubagent(state, event.subagentId)
-      return withSubagent(state, { ...node, usage: event.usage, toolUses: event.toolUses ?? node.toolUses, durationMs: event.durationMs ?? node.durationMs })
+      return withSubagent(state, { ...node, usage: event.usage, ...(event.consumed ? { consumed: event.consumed } : {}), ...(event.context ? { context: event.context } : {}), toolUses: event.toolUses ?? node.toolUses, durationMs: event.durationMs ?? node.durationMs })
     }
     case 'subagent.result': {
       const node = requireSubagent(state, event.subagentId)

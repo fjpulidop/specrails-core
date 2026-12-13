@@ -1,4 +1,4 @@
-import type { ContextUsage, SubagentPhase } from '../../domain/types.js'
+import type { ContextUsage, SubagentPhase, TokenCounts } from '../../domain/types.js'
 import type { ToolActivity } from '../../domain/events.js'
 import type { DriverEvent } from '../../ports.js'
 import type { ReportedUsage } from '../../domain/usage.js'
@@ -57,6 +57,23 @@ function tokens(usage: Json): ReportedUsage {
     cacheReadTokens: num(usage.cachedInputTokens),
     cacheWriteTokens: num(usage.cacheWriteInputTokens),
     totalTokens: num(usage.totalTokens),
+  }
+}
+
+/**
+ * Codex counts cached input inside `inputTokens`; the common meaning (5.26) is
+ * fresh input only, so the cached part is taken out.
+ */
+function tokenCounts(usage: Json): TokenCounts | null {
+  const input = num(usage.inputTokens)
+  const cached = num(usage.cachedInputTokens)
+  const output = num(usage.outputTokens)
+  if (input === null && cached === null && output === null) return null
+  return {
+    inputTokens: input === null ? null : Math.max(0, input - (cached ?? 0)),
+    cacheReadTokens: cached,
+    cacheWriteTokens: num(usage.cacheWriteInputTokens),
+    outputTokens: output,
   }
 }
 
@@ -212,8 +229,15 @@ export class CodexTranslator {
       case 'item/started':
       case 'item/completed':
         return this.item(threadId, obj(params.item), method === 'item/completed')
-      case 'thread/tokenUsage/updated':
-        return [{ kind: 'subagent.usage', subagentId: threadId, usage: tokens(obj(obj(params.tokenUsage).total)) }]
+      case 'thread/tokenUsage/updated': {
+        // A child thread's totals are cumulative and its own: they are its consumption as is.
+        const tokenUsage = obj(params.tokenUsage)
+        const consumed = tokenCounts(obj(tokenUsage.total))
+        const usedTokens = num(obj(tokenUsage.last).totalTokens)
+        const windowTokens = num(tokenUsage.modelContextWindow)
+        const context: ContextUsage | null = usedTokens !== null || windowTokens !== null ? { usedTokens, windowTokens, model: null } : null
+        return [{ kind: 'subagent.usage', subagentId: threadId, usage: tokens(obj(tokenUsage.total)), ...(consumed ? { consumed } : {}), ...(context ? { context } : {}) }]
+      }
       case 'turn/completed': {
         const turn = obj(params.turn)
         this.childTurn.set(threadId, null)

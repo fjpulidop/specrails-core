@@ -9,6 +9,7 @@ import type {
   SessionPolicy,
   SubagentKind,
   SubagentPhase,
+  TokenCounts,
   TurnFailure,
   TurnOrigin,
   Usage,
@@ -63,7 +64,12 @@ export type SessionEventBody =
   | { type: 'subagent.started'; subagentId: string; parentId: string | null; kind: SubagentKind; agentType?: string; description: string; prompt?: string; delegated?: { driver: string; model: string } }
   | { type: 'subagent.phase'; subagentId: string; phase: SubagentPhase; reason?: string }
   | { type: 'subagent.output'; subagentId: string; channel: 'text' | 'tool'; delta?: string; tool?: ToolActivity }
-  | { type: 'subagent.usage'; subagentId: string; usage: Usage; toolUses?: number; durationMs?: number; billing?: 'included' | 'separate' }
+  /**
+   * `usage`: what the provider reported in this update (Claude: progress totals; Codex: thread totals).
+   * `consumed` (5.26): cumulative tokens the sub-agent itself processed, by kind, as far as the provider
+   * itemizes them. `context` (5.26): how full the sub-agent's own context window is.
+   */
+  | { type: 'subagent.usage'; subagentId: string; usage: Usage; toolUses?: number; durationMs?: number; billing?: 'included' | 'separate'; consumed?: TokenCounts; context?: ContextUsage }
   | { type: 'subagent.result'; subagentId: string; summary: string }
   | { type: 'subagents.settled'; settled: boolean; live: number }
   | { type: 'output.truncated'; scope: { turnId: string } | { subagentId: string }; droppedEvents: number; droppedBytes: number }

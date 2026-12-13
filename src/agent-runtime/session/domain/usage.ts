@@ -1,4 +1,4 @@
-import { EMPTY_USAGE, type Usage, type UsageSemantics } from './types.js'
+import { EMPTY_USAGE, type TokenCounts, type Usage, type UsageSemantics } from './types.js'
 
 /** Raw values as a provider reported them for one turn (or one sub-agent thread). */
 export interface ReportedUsage {
@@ -9,6 +9,13 @@ export interface ReportedUsage {
   totalTokens?: number | null
   costUsd?: number | null
   model?: string | null
+  /**
+   * Session-cumulative tokens of every request of the provider process (main
+   * agent, native sub-agents, auxiliary calls), when the provider reports them
+   * (Claude: `result.modelUsage` summed over models). Core turns it into the
+   * turn's `allAgents` delta.
+   */
+  allAgents?: TokenCounts | null
 }
 
 type Counter = 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheWriteTokens'
@@ -25,9 +32,14 @@ export interface UsageBaseline {
   outputTokens: number | null
   cacheReadTokens: number | null
   cacheWriteTokens: number | null
+  /** Last session-cumulative all-agents totals (5.26). Absent in baselines stored before: unknown. */
+  allAgents?: TokenCounts
 }
 
-export const FRESH_BASELINE: UsageBaseline = Object.freeze({ costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 })
+const ZERO_COUNTS: TokenCounts = Object.freeze({ inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 })
+const TOKEN_KINDS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'] as const
+
+export const FRESH_BASELINE: UsageBaseline = Object.freeze({ costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, allAgents: ZERO_COUNTS })
 export const UNKNOWN_BASELINE: UsageBaseline = Object.freeze({ costUsd: null, inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null })
 
 export interface TurnUsageResult {
@@ -80,6 +92,19 @@ export function computeTurnUsage(semantics: UsageSemantics, baseline: UsageBasel
       usage[key] = result.value
       next[key] = result.next
     }
+  }
+  if (reported.allAgents) {
+    // Session-cumulative like Claude's cost: a delta against the last known totals.
+    const known = baseline.allAgents ?? null
+    const counts = {} as Record<(typeof TOKEN_KINDS)[number], number | null>
+    const nextCounts = {} as Record<(typeof TOKEN_KINDS)[number], number | null>
+    for (const key of TOKEN_KINDS) {
+      const result = delta(finite(reported.allAgents[key]), known ? known[key] : null, `allAgents.${key}`, resets)
+      counts[key] = result.value
+      nextCounts[key] = result.next
+    }
+    next.allAgents = nextCounts
+    if (TOKEN_KINDS.some((key) => counts[key] !== null)) usage.allAgents = counts
   }
   return { usage, baseline: next, resets }
 }
