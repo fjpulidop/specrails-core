@@ -120,7 +120,7 @@ describe('requirement-trace piece', () => {
 
   it('finds the tags of a suite in a language it has no name shape for: no gap, and it says it could not analyse them', async () => {
     const w = workspace()
-    w.put('game/tests/suite.gd', '# spec: search/page-size\nfunc test_page_size():\n\tassert(page().size() == 25)\n\n# spec: search/sort-order\nfunc test_sort_order():\n\tassert(sorted())\n')
+    w.put('app/tests/suite.lua', '-- spec: search/page-size\nfunction test_page_size()\n  assert(#page() == 25)\nend\n\n-- spec: search/sort-order\nfunction test_sort_order()\n  assert(sorted())\nend\n')
     const result = await trace(w)
     expect(result.outcome).toBe('clean')
     expect(result.output.requirements).toMatchObject({ touched: 2, tagged: 2, untested: [], testsNotAnalysed: 2 })
@@ -373,7 +373,7 @@ describe('requirement-trace piece', () => {
 
 describe('isTestPath', () => {
   it('accepts test sources and rejects specs, fixtures and documents under test-like directories', () => {
-    for (const file of ['src/a.test.ts', 'tests/test_a.py', 'pkg/a_test.go', 'tests/paging.rs', 'src/__tests__/a.js', 'spec/a_spec.rb', 'game/tests/suite.gd', 'test/all.lua', 'tests/run.zig']) expect(isTestPath(file), file).toBe(true)
+    for (const file of ['src/a.test.ts', 'tests/test_a.py', 'pkg/a_test.go', 'tests/paging.rs', 'src/__tests__/a.js', 'spec/a_spec.rb', 'app/tests/suite.lua', 'test/all.nim', 'tests/run.zig']) expect(isTestPath(file), file).toBe(true)
     for (const file of ['openspec/specs/search/spec.md', 'tests/fixtures/data.json', 'docs/test.md', 'src/search.ts', 'openspec/specs/tests/helper.py', 'tests/expected.snap', 'tests/shot.png', 'tests/Makefile', 'tests/level.tscn']) expect(isTestPath(file), file).toBe(false)
   })
 })

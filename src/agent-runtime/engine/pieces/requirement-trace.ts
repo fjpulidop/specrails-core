@@ -97,7 +97,7 @@ export interface RequirementTrace {
 export function isTestPath(file: string): boolean {
   if (TEST_FILE.test(file)) return true
   // The broad shapes also match data and documents (`openspec/specs/x/spec.md`, `tests/fixtures/a.json`): those never count.
-  // Any other file with an extension does, in whatever language (`tests/suite.gd`): the tracer reads its tags the same way.
+  // Any other file with an extension does, in whatever language (`tests/suite.lua`): the tracer reads its tags the same way.
   return TEST_FILE_PATTERN.test(file) && /\.[A-Za-z0-9]+$/.test(file) && !NON_TEST_EXTENSION.test(file) && !/^(?:openspec|\.specrails)\//.test(file)
 }
 

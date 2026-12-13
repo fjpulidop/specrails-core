@@ -116,9 +116,9 @@ describe('traceSpecs', () => {
   it('reads a tagged test under a test directory in a language no name shape covers', () => {
     write('openspec/specs/search/spec.md', requirement('Exclude archived projects') + requirement('Page size') + requirement('Sort order') + requirement('Highlight matches'))
     // One suite file per project, named after nothing a runner convention knows.
-    write('game/tests/suite.gd', '# spec: search/highlight-matches\nfunc test_highlight():\n\tassert(true)\n')
+    write('app/tests/suite.lua', '-- spec: search/highlight-matches\nfunction test_highlight()\n  assert(true)\nend\n')
     const report = traceSpecs({ specsRoot: root, repositories: repositories(), testsPassed: true })
-    expect(report.demonstrated.find(item => item.id === 'search/highlight-matches')?.tests).toEqual([{ repositoryId: 'app', file: 'game/tests/suite.gd', line: 1 }])
+    expect(report.demonstrated.find(item => item.id === 'search/highlight-matches')?.tests).toEqual([{ repositoryId: 'app', file: 'app/tests/suite.lua', line: 1 }])
     expect(report.scannedFiles).toBe(3)
     expect(report.truncated).toBe(false)
   })
@@ -129,7 +129,7 @@ describe('traceSpecs', () => {
     write('tests/notes.md', '# spec: search/sort-order\n')
     write('tests/fixtures/sample.lua', '-- spec: search/sort-order\n')
     write('tests/blob.zig', 'a\0b // spec: search/sort-order\n')
-    write('lib/suite.gd', '# spec: search/sort-order\n')
+    write('lib/suite.lua', '# spec: search/sort-order\n')
     const report = traceSpecs({ specsRoot: root, repositories: repositories(), testsPassed: true })
     expect(report.scannedFiles).toBe(2)
     expect(report.demonstrated.find(item => item.id === 'search/sort-order')?.tests.map(test => test.file)).toEqual(['tests/test_search.py'])
@@ -144,7 +144,7 @@ describe('traceSpecs', () => {
   })
 
   it('keeps configured globs as the only discovery: a tagged file outside them is not read', () => {
-    write('tests/suite.gd', '# spec: search/sort-order\n')
+    write('tests/suite.lua', '# spec: search/sort-order\n')
     const report = traceSpecs({ specsRoot: root, repositories: repositories(), testGlobs: ['src/**/*.test.ts'], testsPassed: true })
     expect(report.scannedFiles).toBe(1)
     expect(report.undemonstrated.map(item => item.id)).toContain('search/sort-order')

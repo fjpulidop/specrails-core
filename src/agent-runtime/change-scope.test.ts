@@ -239,19 +239,19 @@ describe('change manifest for a role that cannot run git', () => {
   })
   it('folds assets and data before source, however many source files a directory holds', () => {
     const mixed: Array<[string, 'added' | 'modified' | 'deleted']> = [
-      ...Array.from({ length: 30 }, (_, index) => [`src/props/p${index}.gd`, 'added'] as [string, 'added']),
+      ...Array.from({ length: 30 }, (_, index) => [`src/parts/p${index}.lua`, 'added'] as [string, 'added']),
       ...Array.from({ length: 10 }, (_, index) => [`assets/sfx/s${index}.wav`, 'added'] as [string, 'added']),
       ...Array.from({ length: 8 }, (_, index) => [`assets/art/a${index}.png`, 'added'] as [string, 'added']),
     ]
     mixed.push(...Array.from({ length: 12 }, (_, index) => [`docs/d${index}.md`, 'modified'] as [string, 'modified']))
     const { lines, directories } = changeManifest([set(mixed)], 52)
     expect(directories.map(directory => directory.path)).toEqual(['assets/sfx/'])
-    expect(lines).toContain('- `src/props/p0.gd` (added)')
+    expect(lines).toContain('- `src/parts/p0.lua` (added)')
     expect(lines).toContain('- `docs/d0.md` (modified)')
     // Media first, then documents, and a source directory only once nothing else is left.
     expect(changeManifest([set(mixed)], 44).directories.map(directory => directory.path)).toEqual(['assets/art/', 'assets/sfx/'])
     expect(changeManifest([set(mixed)], 40).directories.map(directory => directory.path)).toEqual(['assets/', 'docs/'])
-    expect(changeManifest([set(mixed)], 3).directories.map(directory => directory.path)).toEqual(['assets/', 'docs/', 'src/props/'])
+    expect(changeManifest([set(mixed)], 3).directories.map(directory => directory.path)).toEqual(['assets/', 'docs/', 'src/parts/'])
   })
   it('keeps repositories apart and says so when files that share no directory alone exceed the limit', () => {
     const { lines } = changeManifest([set([['a/1', 'added'], ['a/2', 'added'], ['a/3', 'added']]), set([['a/1', 'modified'], ['b', 'modified']], 'web')], 3)

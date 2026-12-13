@@ -7,7 +7,7 @@
 // (`// spec: <capability>/<slug>`, `# spec: …` for Python and shell; any
 // language). Test files are found by name (`x.test.ts`, `test_x.py`, …) and,
 // for languages those shapes do not cover, by a tag in a source file under a
-// test directory (`tests/suite.gd`). The scanner crosses the tags with verification receipts: a
+// test directory (`tests/suite.lua`). The scanner crosses the tags with verification receipts: a
 // requirement is demonstrated when a tagged test file was executed by a
 // verification command that exited 0.
 //
@@ -28,7 +28,7 @@ export const TEST_FILE = /(?:^|\/)(?:test_[^/]+\.(?:py|sh)|[^/]+(?:\.(?:test|spe
 
 /**
  * A directory that holds tests by convention (`tests/`, `test/`, `__tests__/`, `spec/`). A file under
- * one whose name is not test-shaped (`tests/suite.gd`, `test/all.lua`, `tests/run.zig`) is still read:
+ * one whose name is not test-shaped (`tests/suite.lua`, `test/all.nim`, `tests/run.zig`) is still read:
  * it counts as a test file when it carries a tag, whatever its language.
  */
 export const TEST_DIRECTORY = /(?:^|\/)(?:tests?|__tests__|spec)\//i
