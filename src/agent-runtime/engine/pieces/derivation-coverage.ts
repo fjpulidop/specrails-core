@@ -38,8 +38,8 @@ const DECISION_TEXT_LIMIT = 600
 
 /**
  * The decisions under the summary's `## Decisions` heading, one per top-level bullet, as `D-001`, `D-002`, …
- * The summary is append-only within a session, so an id keeps naming the same decision across the
- * derivations of one run. A summary without the section has none.
+ * A bullet that starts with its own id (`- D-012 …`, written by the host) keeps it; the others are numbered
+ * in order. A summary without the section has none.
  */
 export function summaryDecisions(summary: string): SummaryDecision[] {
   const section = sectionBody(summary.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, ''), /^decisions\s*$/i)
@@ -51,7 +51,21 @@ export function summaryDecisions(summary: string): SummaryDecision[] {
     // An indented line continues the bullet above it.
     else if (items.length && /^[ \t]+\S/.test(line)) items[items.length - 1] += ' ' + line.trim()
   }
-  return items.slice(0, SUMMARY_DECISIONS_LIMIT).map((text, index) => ({ id: 'D-' + String(index + 1).padStart(3, '0'), text: text.length > DECISION_TEXT_LIMIT ? text.slice(0, DECISION_TEXT_LIMIT).trimEnd() + '…' : text }))
+  // A host that numbers its decisions itself (`- D-012 …`) keeps the same id for a decision in every summary
+  // of the session, also when an older summary had to leave its first decisions out to fit its size limit.
+  // Bullets without an id are numbered in order, after the highest id the host gave.
+  const used = new Set<number>()
+  const parsed = items.slice(0, SUMMARY_DECISIONS_LIMIT).map(item => {
+    const explicit = /^D-(\d{1,5})[:.]?\s+(\S.*)$/i.exec(item)
+    const number = explicit ? Number(explicit[1]) : undefined
+    if (number === undefined || number < 1) return { number: undefined as number | undefined, text: item }
+    // A repeated id names one decision only: the second bullet gets a number of its own.
+    if (used.has(number)) return { number: undefined as number | undefined, text: explicit![2]! }
+    used.add(number)
+    return { number, text: explicit![2]! }
+  })
+  let next = Math.max(0, ...used)
+  return parsed.map(item => ({ id: 'D-' + String(item.number ?? ++next).padStart(3, '0'), text: item.text.length > DECISION_TEXT_LIMIT ? item.text.slice(0, DECISION_TEXT_LIMIT).trimEnd() + '…' : item.text }))
 }
 
 /** The body of design.md's `Decisions` section, or undefined when absent. */

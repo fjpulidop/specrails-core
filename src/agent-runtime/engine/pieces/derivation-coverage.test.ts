@@ -106,6 +106,16 @@ describe('session decisions', () => {
     expect(many.at(-1)!.id).toBe('D-' + SUMMARY_DECISIONS_LIMIT)
     expect(summaryDecisions('## Decisions\n- ' + 'x'.repeat(2000) + '\n')[0]!.text.length).toBeLessThanOrEqual(601)
   })
+  it('keeps the ids the host gave, so a summary that had to leave its first decisions out names the rest the same', () => {
+    expect(summaryDecisions('## Decisions\n- D-041 [2026-01-01 10:00 UTC] gates do not save\n- D-42: the bats take turns\n- one the host did not number\n- D-041 a repeated id\n- D-0 not an id\n')).toEqual([
+      { id: 'D-041', text: '[2026-01-01 10:00 UTC] gates do not save' },
+      { id: 'D-042', text: 'the bats take turns' },
+      { id: 'D-043', text: 'one the host did not number' },
+      { id: 'D-044', text: 'a repeated id' },
+      { id: 'D-045', text: 'D-0 not an id' },
+    ])
+  })
+
   it('accounts for a decision only when the design\'s Decisions section cites its id as a whole', () => {
     const decisions = summaryDecisions(summary)
     const cited = decisionCoverage('# Design\nD-001 mentioned outside the section.\n\n## Decisions\n- D-002: `route/gates-do-not-save`\n- d-3 — design\n- D-0010: another\n\n## Non-Goals\n- D-001\n', decisions)
