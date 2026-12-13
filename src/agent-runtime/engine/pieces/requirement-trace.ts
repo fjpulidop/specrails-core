@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { lstatSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import { changeDirectory, scanTags, TEST_FILE, touchedRequirements, traceSpecs, type SpecTraceReport, type TraceTest } from '../../../pipeline/spec-trace.js'
+import { changeDirectory, NON_TEST_EXTENSION, scanTags, TEST_FILE, touchedRequirements, traceSpecs, type SpecTraceReport, type TraceTest } from '../../../pipeline/spec-trace.js'
 import { pipelineStateDirectory, type PipelineContext, type VerificationReceipt } from '../../../pipeline/pipeline-state.js'
 import { repositoryChanges, repositoryHead, type RepositoryChangeSet } from '../../change-scope.js'
 import { commandReachesTest, TEST_FILE_PATTERN } from '../../compact/test-reachability.js'
@@ -96,10 +96,10 @@ export interface RequirementTrace {
 /** A test file by the tracer's own shapes or the broader directory shapes (`tests/…`, `__tests__/…`). */
 export function isTestPath(file: string): boolean {
   if (TEST_FILE.test(file)) return true
-  // The broad shapes also match data and documents (`openspec/specs/x/spec.md`, `tests/fixtures/a.json`): only source files count.
-  return TEST_FILE_PATTERN.test(file) && SOURCE_FILE.test(file) && !/^(?:openspec|\.specrails)\//.test(file)
+  // The broad shapes also match data and documents (`openspec/specs/x/spec.md`, `tests/fixtures/a.json`): those never count.
+  // Any other file with an extension does, in whatever language (`tests/suite.gd`): the tracer reads its tags the same way.
+  return TEST_FILE_PATTERN.test(file) && /\.[A-Za-z0-9]+$/.test(file) && !NON_TEST_EXTENSION.test(file) && !/^(?:openspec|\.specrails)\//.test(file)
 }
-const SOURCE_FILE = /\.(?:[cm]?[jt]sx?|py|rs|go|rb|java|kts?|cs|swift|php|exs?|sh|bats|scala|dart|c|cc|cpp|m)$/i
 
 function gitEnv(): NodeJS.ProcessEnv {
   // An inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE must not redirect the inspection.

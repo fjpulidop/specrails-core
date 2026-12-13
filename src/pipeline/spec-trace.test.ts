@@ -113,6 +113,43 @@ describe('traceSpecs', () => {
     expect(report.untagged).toEqual([{ tag: 'search/hightlight-matches', line: 1, form: 'title', repositoryId: 'app', file: 'src/typo.spec.ts' }])
   })
 
+  it('reads a tagged test under a test directory in a language no name shape covers', () => {
+    write('openspec/specs/search/spec.md', requirement('Exclude archived projects') + requirement('Page size') + requirement('Sort order') + requirement('Highlight matches'))
+    // One suite file per project, named after nothing a runner convention knows.
+    write('game/tests/suite.gd', '# spec: search/highlight-matches\nfunc test_highlight():\n\tassert(true)\n')
+    const report = traceSpecs({ specsRoot: root, repositories: repositories(), testsPassed: true })
+    expect(report.demonstrated.find(item => item.id === 'search/highlight-matches')?.tests).toEqual([{ repositoryId: 'app', file: 'game/tests/suite.gd', line: 1 }])
+    expect(report.scannedFiles).toBe(3)
+    expect(report.truncated).toBe(false)
+  })
+
+  it('never takes an untagged helper, a data file or a fixture under a test directory for a test file', () => {
+    write('tests/helpers.lua', 'local M = {}\nreturn M\n')
+    write('tests/expected.json', '{"note": "[spec:search/sort-order]"}\n')
+    write('tests/notes.md', '# spec: search/sort-order\n')
+    write('tests/fixtures/sample.lua', '-- spec: search/sort-order\n')
+    write('tests/blob.zig', 'a\0b // spec: search/sort-order\n')
+    write('lib/suite.gd', '# spec: search/sort-order\n')
+    const report = traceSpecs({ specsRoot: root, repositories: repositories(), testsPassed: true })
+    expect(report.scannedFiles).toBe(2)
+    expect(report.demonstrated.find(item => item.id === 'search/sort-order')?.tests.map(test => test.file)).toEqual(['tests/test_search.py'])
+    expect(report.truncated).toBe(false)
+  })
+
+  it('says the scan is truncated when a test directory holds more unread source files than the bound', () => {
+    for (const name of ['a', 'b', 'c']) write(`tests/${name}.lua`, '-- nothing\n')
+    write('tests/z.lua', '-- spec: search/page-size\n')
+    expect(traceSpecs({ specsRoot: root, repositories: repositories(), testsPassed: true, maxFiles: 3 }).truncated).toBe(true)
+    expect(traceSpecs({ specsRoot: root, repositories: repositories(), testsPassed: true }).truncated).toBe(false)
+  })
+
+  it('keeps configured globs as the only discovery: a tagged file outside them is not read', () => {
+    write('tests/suite.gd', '# spec: search/sort-order\n')
+    const report = traceSpecs({ specsRoot: root, repositories: repositories(), testGlobs: ['src/**/*.test.ts'], testsPassed: true })
+    expect(report.scannedFiles).toBe(1)
+    expect(report.undemonstrated.map(item => item.id)).toContain('search/sort-order')
+  })
+
   it('restricts discovery to configured globs and adds explicit plan files', () => {
     write('qa/checks.ts', '// spec: search/sort-order\n')
     const report = traceSpecs({ specsRoot: root, repositories: repositories(), testGlobs: ['src/**/*.test.ts'], testFiles: [{ repositoryId: 'app', file: 'qa/checks.ts' }], testsPassed: true })

@@ -5,7 +5,9 @@
 // `<capability>/<slug>`. A test claims a requirement with a tag in its title
 // (`[spec:<capability>/<slug>]`) or a comment on the line before it
 // (`// spec: <capability>/<slug>`, `# spec: …` for Python and shell; any
-// language). The scanner crosses the tags with verification receipts: a
+// language). Test files are found by name (`x.test.ts`, `test_x.py`, …) and,
+// for languages those shapes do not cover, by a tag in a source file under a
+// test directory (`tests/suite.gd`). The scanner crosses the tags with verification receipts: a
 // requirement is demonstrated when a tagged test file was executed by a
 // verification command that exited 0.
 //
@@ -23,6 +25,19 @@ const SKIPPED_DIRECTORIES = new Set(['node_modules', '.git', '.hg', '.svn', 'dis
 
 /** A file that IS a test across ecosystems: `x.test.ts`, `x.spec.js`, `test_x.py`, `x_test.go`, `x_spec.rb`, `XTest.java`, `test_x.sh`, `x.bats`. */
 export const TEST_FILE = /(?:^|\/)(?:test_[^/]+\.(?:py|sh)|[^/]+(?:\.(?:test|spec)\.[a-z0-9]+|_test\.(?:go|py|rs|rb|exs?|ts|js|sh)|_spec\.rb|Tests?\.(?:java|kt|cs|swift)|\.bats))$/i
+
+/**
+ * A directory that holds tests by convention (`tests/`, `test/`, `__tests__/`, `spec/`). A file under
+ * one whose name is not test-shaped (`tests/suite.gd`, `test/all.lua`, `tests/run.zig`) is still read:
+ * it counts as a test file when it carries a tag, whatever its language.
+ */
+export const TEST_DIRECTORY = /(?:^|\/)(?:tests?|__tests__|spec)\//i
+/** Data, documents and binaries: files that live next to tests and cannot be one. */
+export const NON_TEST_EXTENSION = /\.(?:json[c5]?|ya?ml|toml|ini|cfg|conf|env|lock|snap|md|mdx|txt|rst|adoc|csv|tsv|xml|html?|css|s[ac]ss|less|map|log|svg|png|jpe?g|gif|webp|avif|bmp|ico|icns|pdf|mp[34]|m4a|wav|ogg|flac|mov|webm|ttf|otf|woff2?|eot|zip|gz|tgz|bz2|xz|7z|tar|jar|war|bin|dat|db|sqlite3?|so|dylib|dll|exe|o|a|class|pyc|wasm|import|uid|tres|tscn|res|meta|plist|pbxproj|xcassets|storyboard|xib|d\.ts)$/i
+/** A file under a test directory that may be a test in a language the name shapes do not cover. */
+export function testDirectoryCandidate(file: string): boolean {
+  return TEST_DIRECTORY.test(file) && !NON_TEST_EXTENSION.test(file) && /\.[A-Za-z0-9]+$/.test(file) && !/(?:^|\/)(?:fixtures?|__fixtures__|__snapshots__|snapshots?|testdata|data|assets|resources|golden|cassettes)\//i.test(file)
+}
 
 /** `capability/slug`: lowercase, accents removed (NFKD), every run of non-alphanumerics a single dash, no leading or trailing dash. */
 export function requirementSlug(name: string): string {
@@ -172,8 +187,14 @@ function globToRegExp(glob: string): RegExp {
   const source = posix(glob).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\//g, '\u0001').replace(/\*\*/g, '\u0002').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\u0001/g, '(?:.*/)?').replace(/\u0002/g, '.*')
   return new RegExp(`^${source}$`)
 }
-function discoverTests(root: string, globs: RegExp[] | undefined, limit = MAX_FILES): { files: string[]; truncated: boolean } {
+/**
+ * Test files under a root. `files` are test-shaped by name (or match the globs). `candidates`, only
+ * without globs, are the other source files under a test directory: the caller reads them and keeps
+ * the ones that carry a tag.
+ */
+function discoverTests(root: string, globs: RegExp[] | undefined, limit = MAX_FILES): { files: string[]; candidates: string[]; truncated: boolean } {
   const found: string[] = []
+  const candidates: string[] = []
   let truncated = false
   const walk = (directory: string, relative: string): void => {
     if (truncated) return
@@ -183,14 +204,19 @@ function discoverTests(root: string, globs: RegExp[] | undefined, limit = MAX_FI
       if (entry.isSymbolicLink()) continue
       const name = relative ? relative + '/' + entry.name : entry.name
       if (entry.isDirectory()) { if (!SKIPPED_DIRECTORIES.has(entry.name)) walk(path.join(directory, entry.name), name); continue }
-      if (!entry.isFile() || !(globs ? globs.some(glob => glob.test(name)) : TEST_FILE.test(name))) continue
+      if (!entry.isFile()) continue
+      if (!(globs ? globs.some(glob => glob.test(name)) : TEST_FILE.test(name))) {
+        // Beyond the bound the remaining candidates are not read: a tag in one of them would be missed, so the scan says so.
+        if (!globs && testDirectoryCandidate(name)) { if (candidates.length >= limit) truncated = true; else candidates.push(name) }
+        continue
+      }
       // One more test file than the bound: the scan is incomplete and says so.
       if (found.length >= limit) { truncated = true; return }
       found.push(name)
     }
   }
   walk(root, '')
-  return { files: found, truncated }
+  return { files: found, candidates, truncated }
 }
 
 /** Literal reachability: a command naming test-shaped paths reaches only those; any other command is assumed to discover every test. */
@@ -236,6 +262,17 @@ export function traceSpecs(input: SpecTraceInput): SpecTraceReport {
       if (text === undefined) { truncated ||= existsSync(absolute); continue }
       scannedFiles += 1
       for (const tag of scanTags(text)) tags.push({ ...tag, repositoryId: repository.id, file: relative })
+    }
+    // A file under a test directory in a language the name shapes do not know is a test file when it is tagged.
+    // One that cannot be read (too large, binary) is taken for data: nothing says it is a test.
+    for (const file of discovered.candidates) {
+      if (files.has(file)) continue
+      const text = readText(path.resolve(repository.root, file))
+      if (text === undefined || text.includes('\0')) continue
+      const found = scanTags(text)
+      if (!found.length) continue
+      scannedFiles += 1
+      for (const tag of found) tags.push({ ...tag, repositoryId: repository.id, file })
     }
   }
   const receipt = input.receipt ?? null
