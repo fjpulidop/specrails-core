@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { admitVerificationProposals, packageScriptOf, runsRepositoryScript } from './verification-proposals.js'
+import { admitVerificationProposals, packageScriptOf, runsRepositoryScript, shebangInterpreter } from './verification-proposals.js'
 import type { PipelineContext } from '../pipeline/pipeline-state.js'
 
 describe('packageScriptOf', () => {
@@ -331,5 +331,58 @@ describe('one subprocess appears once in the plan', () => {
       expect(admitVerificationProposals(only, planned, [script, { ...script, cwd: root }], identity)).toEqual([{ ...script, timeoutMs: 60 * 60_000 }])
       expect(admitVerificationProposals(only, planned, [script, { ...script, cwd: root, timeoutMs: 120_000 }], identity)).toEqual([{ ...script, timeoutMs: 60 * 60_000 }])
     } finally { cleanup(root) }
+  })
+})
+
+describe('a proposal that runs a script with the wrong interpreter', () => {
+  const repo = (files: Record<string, string>) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'shebang-'))
+    for (const [file, content] of Object.entries(files)) { mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); writeFileSync(path.join(root, file), content) }
+    return root
+  }
+  const context = (root: string) => ({ repositories: [{ id: 'app', name: 'App', path: root }] }) as unknown as PipelineContext
+  const same = (command: Parameters<typeof admitVerificationProposals>[2][number]) => command
+
+  it('runs the script with the interpreter its shebang names', () => {
+    const root = repo({ 'tools/test.sh': '#!/bin/zsh\ncd ${0:A:h:h}\n', 'tools/check.py': '#!/usr/bin/env python3\nprint(1)\n', 'tools/run': '#! /usr/bin/env  bash\n' })
+    try {
+      expect(shebangInterpreter(root, { command: 'bash', args: ['tools/test.sh'] })).toBe('zsh')
+      expect(shebangInterpreter(root, { command: 'sh', args: ['tools/run', '--check'] })).toBe('bash')
+      expect(shebangInterpreter(root, { command: 'node', args: ['tools/check.py'] })).toBe('python3')
+      const admitted = admitVerificationProposals(context(root), [], [
+        { repositoryId: 'app', command: 'bash', args: ['tools/test.sh'] },
+        { repositoryId: 'app', command: 'bash', args: ['tools/test.sh', '--check'] },
+      ], same)
+      expect(admitted.map(command => [command.command, ...command.args])).toEqual([['zsh', 'tools/test.sh'], ['zsh', 'tools/test.sh', '--check']])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('leaves a proposal as written when the interpreter already matches or the shebang is not a plain one', () => {
+    const root = repo({
+      'a.sh': '#!/bin/bash\n', 'b.py': '#!/usr/bin/env python3.12\n', 'c.sh': 'echo no shebang\n', 'd.ts': '#!/usr/bin/env -S deno run\n', 'e.sh': '#!/bin/bash -e\n', 'f.sh': '#!/opt/tools/custom\n',
+    })
+    try {
+      expect(shebangInterpreter(root, { command: 'bash', args: ['a.sh'] })).toBeUndefined()
+      expect(shebangInterpreter(root, { command: 'python3', args: ['b.py'] })).toBeUndefined()
+      expect(shebangInterpreter(root, { command: 'bash', args: ['c.sh'] })).toBeUndefined()
+      expect(shebangInterpreter(root, { command: 'node', args: ['d.ts'] })).toBeUndefined()
+      expect(shebangInterpreter(root, { command: 'sh', args: ['e.sh'] })).toBeUndefined()
+      expect(shebangInterpreter(root, { command: 'sh', args: ['f.sh'] })).toBeUndefined()
+      // Not a script run: options first, a file outside the repository, another executable.
+      expect(shebangInterpreter(root, { command: 'sh', args: ['-c', 'a.sh'] })).toBeUndefined()
+      expect(shebangInterpreter(root, { command: 'sh', args: ['../a.sh'] })).toBeUndefined()
+      expect(shebangInterpreter(root, { command: 'npm', args: ['a.sh'] })).toBeUndefined()
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('judges admission next to configured checks by the proposal as written, then corrects what runs', () => {
+    const root = repo({ 'scripts/smoke.sh': '#!/bin/zsh\n' })
+    try {
+      const planned = [{ repositoryId: 'app', command: 'npm', args: ['test'], cwd: root }]
+      const admitted = admitVerificationProposals(context(root), planned, [{ repositoryId: 'app', command: 'bash', args: ['scripts/smoke.sh'] }], same)
+      expect(admitted).toHaveLength(1)
+      expect(admitted[0]).toMatchObject({ command: 'zsh', args: ['scripts/smoke.sh'] })
+      expect(admitted[0]!.timeoutMs).toBeGreaterThan(0)
+    } finally { rmSync(root, { recursive: true, force: true }) }
   })
 })
