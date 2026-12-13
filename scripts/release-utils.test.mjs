@@ -5,7 +5,7 @@ import { load as yaml } from 'js-yaml'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { integrity, releaseVersion, validateVersions, validateArtifact, validatePackFiles, validateRelease, run } from './release-utils.mjs'
+import { integrity, releaseVersion, validateVersions, validateArtifact, validatePackFiles, validateRelease, validateDesktopLevel, DESKTOP_LEVEL_ENGINE, run } from './release-utils.mjs'
 import { awaitCi, selectCiRun, isCurrentMain } from './await-ci.mjs'
 import { readArtifact, publishedState, assertMonotonicRelease, compareStableVersions } from './publish-package.mjs'
 import { isolatedEnvironment } from './verify-package.mjs'
@@ -13,7 +13,7 @@ import { isolatedEnvironment } from './verify-package.mjs'
 const sha = 'a'.repeat(40)
 const bytes = Buffer.from('real package bytes')
 const manifest = { schemaVersion: 1, name: 'specrails-core', version: '5.0.0', sha, filename: 'specrails-core-5.0.0.tgz', integrity: integrity(bytes) }
-const versions = () => [{ name: 'specrails-core', version: '5.0.0' }, { version: '5.0.0', packages: { '': { version: '5.0.0' } } }, { '.': '5.0.0' }]
+const versions = () => [{ name: 'specrails-core', version: '5.0.0', engines: { 'specrails-desktop-level': '>=1' } }, { version: '5.0.0', packages: { '': { version: '5.0.0', engines: { 'specrails-desktop-level': '>=1' } } } }, { '.': '5.0.0' }]
 const packFiles = ['package.json', 'bin/specrails-core.mjs', 'dist/installer/cli.js', 'dist/pipeline/pipeline-state.js', 'integration-contract.json', 'pinned-versions.json', 'schemas/agent-runtime.schema.json', 'templates/commands/specrails/implement.md'].map((path) => ({ path }))
 const response = (status, body) => ({ status, ok: status >= 200 && status < 300, json: async () => body })
 const ciRun = (changes = {}) => ({ id: 10, head_sha: sha, head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success', ...changes })
@@ -31,6 +31,19 @@ test('release versions require root lockfile and release-please parity', () => {
   }
   const inputs = versions(); inputs[1].packages[''].version = '4.12.0'
   assert.throws(() => validateVersions('5.0.0', ...inputs))
+})
+test('the published package declares the lowest Desktop level it works with', () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
+  const read = (name) => JSON.parse(readFileSync(path.join(root, name), 'utf8'))
+  assert.ok(validateDesktopLevel(read('package.json'), read('package-lock.json')) >= 1)
+})
+test('desktop level must be a >=N range mirrored in the lockfile', () => {
+  const pkg = (level) => ({ engines: { node: '>=22', ...(level === undefined ? {} : { [DESKTOP_LEVEL_ENGINE]: level }) } })
+  const lock = (level) => ({ packages: { '': { engines: { [DESKTOP_LEVEL_ENGINE]: level } } } })
+  assert.equal(validateDesktopLevel(pkg('>=3'), lock('>=3')), 3)
+  assert.equal(validateDesktopLevel(pkg('>=1')), 1)
+  for (const level of [undefined, '1', '>=0', '>= 2', '^2', '>=2 <4', '>=01', 2]) assert.throws(() => validateDesktopLevel(pkg(level)), /must be ">=N"/)
+  assert.throws(() => validateDesktopLevel(pkg('>=2'), lock('>=1')), /same engines/)
 })
 test('artifact validation binds exact bytes, version and tested commit', () => {
   assert.equal(validateArtifact(manifest, bytes, { version: '5.0.0', sha }), manifest)
