@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'nod
 import { load as yaml } from 'js-yaml'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { integrity, releaseVersion, validateVersions, validateArtifact, validatePackFiles, validateRelease, validateDesktopLevel, DESKTOP_LEVEL_ENGINE, run } from './release-utils.mjs'
 import { awaitCi, selectCiRun, isCurrentMain } from './await-ci.mjs'
 import { readArtifact, publishedState, assertMonotonicRelease, compareStableVersions } from './publish-package.mjs'
@@ -33,7 +33,7 @@ test('release versions require root lockfile and release-please parity', () => {
   assert.throws(() => validateVersions('5.0.0', ...inputs))
 })
 test('the published package declares the lowest Desktop level it works with', () => {
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const read = (name) => JSON.parse(readFileSync(path.join(root, name), 'utf8'))
   assert.ok(validateDesktopLevel(read('package.json'), read('package-lock.json')) >= 1)
 })
