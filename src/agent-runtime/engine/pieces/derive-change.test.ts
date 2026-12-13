@@ -9,6 +9,7 @@ import type { AgentRequest, AgentResult, RuntimeConfig } from '../../executor-ty
 import { ExecutorRegistry } from '../../executors.js'
 import { OpenSpecTools } from '../../openspec.js'
 import { roleInstructions } from '../../prompts.js'
+import { definitionVersion } from '../canonical-json.js'
 import { RunDatabase } from '../checkpoint/database.js'
 import { validateWorkflowDefinition } from '../definition-validator.js'
 import { configuredRoles } from '../preflight.js'
@@ -434,6 +435,73 @@ describe('derive-change through the flow-spec reference definition', () => {
     expect(requests[2]!.prompt).toContain('Rule: every decision below is an issue for the deriver')
     expect(requests[2]!.prompt).toContain('- D-002: the guide says so')
   }, integrationTimeout)
+
+  describe('adopt: a change that was derived before', () => {
+    /** The reference definition with `adopt` on its derive node, as a host with the capability compiles it. */
+    const adopting = () => { const { version: _version, ...body } = definition(); body.nodes.derive.params.adopt = true; return { ...body, version: definitionVersion(body) } }
+    const again = (context: PipelineContext, runId: string): PipelineContext => validatePipelineContext({ ...context, runId })
+    /** A first run that derives and ends with the reviewer still asking for changes: the change stays, as after "Back to Intent". */
+    async function derivedOnce() {
+      const { context, repository } = workspace()
+      const first = fixture([{}], { review: () => ({ approved: false, issues: ['Not yet'] }), fix: () => {} })
+      const result = await createRun({ context, config, definition: adopting(), registry: first.registry, change })
+      expect(result.state.status).not.toBe('succeeded')
+      expect(existsSync(path.join(repository, 'openspec/changes', change, 'design.md'))).toBe(true)
+      return { context, repository }
+    }
+
+    it('asks no model when nothing moved and the artifacts pass every check: it goes straight to the checks and the review', async () => {
+      const { context } = await derivedOnce()
+      const second = fixture([{}])
+      const next = again(context, 'flow-run-2')
+      const result = await createRun({ context: next, config, definition: adopting(), registry: second.registry, change })
+      expect(result, JSON.stringify(result)).toMatchObject({ state: { status: 'succeeded' }, completion: { ok: true, verified: true } })
+      expect(second.requests.map(request => request.role)).toEqual(['reviewer'])
+      const derive = (await attempts(next)).find(row => row.node === 'derive')!.output as { adopted: boolean; movedFiles: number; structured: { verification: unknown[] } }
+      expect(derive).toMatchObject({ adopted: true, movedFiles: 0 })
+      // The plan the adopted change is verified with is the one its derivation proposed.
+      expect(derive.structured.verification).toEqual([proposal])
+    }, integrationTimeout * 2)
+
+    it('tells the deriver only what moved since, and records the new state', async () => {
+      const { context, repository } = await derivedOnce()
+      writeFileSync(path.join(repository, 'src/value.cjs'), 'module.exports = 2 // now with a note\n')
+      const second = fixture([{}])
+      const next = again(context, 'flow-run-2')
+      const result = await createRun({ context: next, config, definition: adopting(), registry: second.registry, change })
+      expect(result.state.status).toBe('succeeded')
+      expect(second.requests.map(request => request.role)).toEqual(['deriver', 'reviewer'])
+      const section = second.requests[0]!.prompt.split('## The change already exists')[1]!.split('Read them, and bring')[0]!
+      expect(section).toContain('- `src/value.cjs` (modified)')
+      expect(section).not.toContain('README.md')
+      expect(section).not.toContain('src/añadido.cjs')
+      expect((await attempts(next)).find(row => row.node === 'derive')!.output).toMatchObject({ adopted: false, movedFiles: 1 })
+    }, integrationTimeout * 2)
+
+    it('never adopts artifacts that no longer pass Core\'s checks, whatever the files say', async () => {
+      const { context, repository } = await derivedOnce()
+      // Nothing moved in the code, but the design lost a file of its Blast radius.
+      const design = path.join(repository, 'openspec/changes', change, 'design.md')
+      writeFileSync(design, readFileSync(design, 'utf8').replace('- `README.md`: changed by Flow\n', ''))
+      const second = fixture([{}])
+      const result = await createRun({ context: again(context, 'flow-run-2'), config, definition: adopting(), registry: second.registry, change })
+      expect(result.state.status).toBe('succeeded')
+      expect(second.requests[0]!.role).toBe('deriver')
+      expect(second.requests[0]!.prompt).toContain('No changed file moved since that derivation')
+    }, integrationTimeout * 2)
+
+    it('derives in full the first time, and without the param records and reads nothing', async () => {
+      const fresh = workspace()
+      const first = fixture([{}])
+      await createRun({ context: fresh.context, config, definition: adopting(), registry: first.registry, change })
+      expect(first.requests[0]!.prompt).not.toContain('## The change already exists')
+      expect((await attempts(fresh.context)).find(row => row.node === 'derive')!.output).toMatchObject({ adopted: false, movedFiles: null })
+      const plain = workspace()
+      await createRun({ context: plain.context, config, definition: definition(), registry: fixture([{}]).registry, change })
+      expect(existsSync(path.join(path.dirname(pipelineStateDirectory(plain.context)), '_derivations'))).toBe(false)
+      expect((await attempts(plain.context)).find(row => row.node === 'derive')!.output).not.toHaveProperty('adopted')
+    }, integrationTimeout * 2)
+  })
 
   it('returns fail with a repair note, then accepts the repaired derivation in the same session', async () => {
     const { context } = workspace()

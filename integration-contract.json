@@ -858,6 +858,7 @@
         "change": "required; the run's frozen change name ({{run.changeId}})",
         "summaryPath": "optional; file relative to <backlogRoot>/.specrails/pipeline/<runId>/, at most 32768 bytes, no symlinks or .. segments; absent or empty derives from the diff alone; optional front matter 'transcriptTurns: <n>'",
         "feedback": "optional string (at most 32000 characters, normally {{run.latestFindings}}); when non-blank the deriver re-derives the existing change in place after a correction round, with the findings bounded to 8000 characters as untrusted fenced data under '## Re-derivation after a correction round'",
+        "adopt": "optional boolean (capability deriveAdopt): read only what moved since the change was last derived, and ask no model when nothing moved and the artifacts pass Core's checks (output.adopted)",
         "timeoutMs": "optional",
         "idleTimeoutMs": "optional"
       },

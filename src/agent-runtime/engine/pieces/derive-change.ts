@@ -1,8 +1,8 @@
-import { existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { pipelineStateDirectory, type PipelineContext } from '../../../pipeline/pipeline-state.js'
-import { changeBases, changeManifest, changeSet, repositoryHead } from '../../change-scope.js'
+import { changeBases, changeManifest, changeSet, repositoryHead, type RepositoryChangeSet } from '../../change-scope.js'
 import { artifactPath, DEFAULT_PROJECT_CONFIG } from '../../openspec.js'
 import { DERIVER_OUTPUT_SCHEMA } from '../../prompts.js'
 import { EngineError, type JsonObject, type JsonValue, type Piece, type PieceExecutionContext, type PieceResult } from '../contracts.js'
@@ -123,7 +123,7 @@ function decisionsCompletionTask(change: string, missing: readonly SummaryDecisi
 }
 
 /** The deriver's task for one visit: change set, bases, summary, and the re-derivation and repair sections when they apply. */
-export function deriverTask(change: string, changeSetLines: string[], bases: Record<string, string>, summary: string, repair: string | undefined, feedback = '', decisions: readonly SummaryDecision[] = []): string {
+export function deriverTask(change: string, changeSetLines: string[], bases: Record<string, string>, summary: string, repair: string | undefined, feedback = '', decisions: readonly SummaryDecision[] = [], existing: string[] = []): string {
   return [
     `Derive the OpenSpec change \`${change}\` from the code that already exists in the repositories in scope.`,
     '',
@@ -142,6 +142,7 @@ export function deriverTask(change: string, changeSetLines: string[], bases: Rec
     '',
     ...decisionsToAccountFor(decisions),
     ...(feedback.trim() ? reDerivationSection(change, feedback) : []),
+    ...existing,
     ...(repair ? ['## Previous derivation was rejected', '', 'Core rejected your previous artifacts. Fix exactly these problems in the same change, keep the correct parts, and reply with the same JSON contract:', repair, ''] : []),
   ].join('\n')
 }
@@ -171,6 +172,83 @@ function verificationProposals(structured: JsonObject | undefined): JsonValue[] 
 }
 
 /**
+ * What a change described when it was last derived, kept beside the runs of a backlog (not in the
+ * repository, not in one run's directory): a later run of the same change (a relaunch after the
+ * person went back to the session, a spec sync during it) reads it to know what moved since.
+ */
+export interface DerivationState {
+  schemaVersion: 1
+  change: string
+  /** Content identity of every changed file at that derivation, by `<repositoryId>\0<path>`. */
+  files: Record<string, string>
+  /** What the deriver proposed then: the plan a run that adopts the change verifies with. */
+  verification: JsonValue[]
+  confidence: 'high' | 'medium' | 'low' | null
+  recordedAt: string
+}
+const STATE_FILE_LIMIT = 8 * 1024 * 1024, HASHED_FILE_LIMIT = 64 * 1024 * 1024
+function derivationStateFile(context: PipelineContext, change: string): string {
+  return path.join(path.dirname(pipelineStateDirectory(context)), '_derivations', change + '.json')
+}
+export function readDerivationState(context: PipelineContext, change: string): DerivationState | undefined {
+  try {
+    const file = derivationStateFile(context, change)
+    if (lstatSync(file).size > STATE_FILE_LIMIT) return undefined
+    const value = JSON.parse(readFileSync(file, 'utf8')) as Partial<DerivationState>
+    if (value.schemaVersion !== 1 || value.change !== change || !value.files || typeof value.files !== 'object' || Array.isArray(value.files) || !Array.isArray(value.verification)) return undefined
+    if (Object.values(value.files).some(hash => typeof hash !== 'string')) return undefined
+    return { schemaVersion: 1, change, files: value.files, verification: value.verification.slice(0, VERIFICATION_PROPOSALS_LIMIT),
+      confidence: value.confidence === 'high' || value.confidence === 'medium' || value.confidence === 'low' ? value.confidence : null, recordedAt: typeof value.recordedAt === 'string' ? value.recordedAt : '' }
+  } catch { return undefined }
+}
+function writeDerivationState(context: PipelineContext, state: DerivationState): void {
+  const file = derivationStateFile(context, state.change), temp = file + '.' + randomUUID() + '.tmp'
+  try {
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    writeFileSync(temp, JSON.stringify(state) + '\n', { flag: 'wx', mode: 0o600 })
+    renameSync(temp, file)
+  } catch { /* The state only saves work later: a run never fails because it could not be kept. */ } finally { rmSync(temp, { force: true }) }
+}
+/** The content identity of each changed file now: a digest, `deleted`, or a marker for what is not hashed. */
+function changeHashes(context: PipelineContext, sets: readonly RepositoryChangeSet[], files: readonly CoverageFile[]): Record<string, string> {
+  const hashes: Record<string, string> = {}
+  for (const file of files) {
+    const key = file.repositoryId + '\0' + file.path
+    const repository = context.repositories.find(item => item.id === file.repositoryId)
+    const status = sets.find(set => set.repositoryId === file.repositoryId)?.files.find(item => item.path === file.path)?.status
+    if (!repository || status === 'deleted') { hashes[key] = 'deleted'; continue }
+    try {
+      const absolute = path.resolve(repository.path, file.path), stat = lstatSync(absolute)
+      // A symlink is its target path; a directory or an oversized file is what the listing can tell of it.
+      if (stat.isSymbolicLink() || !stat.isFile()) hashes[key] = 'entry:' + (stat.isDirectory() ? 'directory' : 'other')
+      else if (stat.size > HASHED_FILE_LIMIT) hashes[key] = `large:${stat.size}:${Math.floor(stat.mtimeMs)}`
+      else hashes[key] = createHash('sha256').update(readFileSync(absolute)).digest('hex')
+    } catch { hashes[key] = 'unreadable' }
+  }
+  return hashes
+}
+/** Changed files whose content is not what the last derivation described, and files it described that left the change set. */
+function movedSince(state: DerivationState, hashes: Record<string, string>): { changed: string[]; left: string[] } {
+  // An unreadable file is never taken for unchanged.
+  const changed = Object.keys(hashes).filter(key => state.files[key] !== hashes[key] || hashes[key] === 'unreadable')
+  return { changed, left: Object.keys(state.files).filter(key => !(key in hashes)) }
+}
+/** The section a derivation gets when the change was derived before: what moved since, so only that is read again. */
+function existingChangeSection(change: string, lines: string[], left: string[]): string[] {
+  return [
+    '## The change already exists',
+    '',
+    `An earlier derivation wrote the change \`${change}\`, and its artifacts described the code as it was then. Update the EXISTING artifacts in place (the workflow tool's \`new\` action returns the existing change's status; never delete or recreate the change). Core recorded the content of every changed file at that derivation, so what follows is exact.`,
+    ...(lines.length
+      ? ['Only these files changed since (every other file of the change set is exactly as the artifacts describe it, and needs no second reading):', ...lines,
+        'Read them, and bring proposal, design, delta specs and tasks up to date with what they now do. A new file goes into the Blast radius; behaviour that changed becomes an ADDED or MODIFIED requirement with its scenarios.']
+      : ['No changed file moved since that derivation. Only what this task lists as missing or rejected needs work.']),
+    ...(left.length ? ['These files are no longer part of the change (they are back to their base content, or gone from the change set): remove them from the Blast radius, and any requirement or task that only they supported: ' + left.slice(0, 50).map(file => '`' + file + '`').join(', ') + (left.length > 50 ? ` and ${left.length - 50} more` : '') + '.'] : []),
+    '',
+  ]
+}
+
+/**
  * Writes the OpenSpec change for a diff that already exists (Intent mode, formerly Flow): the
  * `deriver` authors the artifacts, then Core measures coverage, completed tasks,
  * strict validation and the archive preflight itself. Coverage gaps never fail
@@ -178,7 +256,7 @@ function verificationProposals(structured: JsonObject | undefined): JsonValue[] 
  */
 export function deriveChangePiece(bindings: PieceDependencyProvider): Piece {
   return {
-    descriptor: { kind: 'derive-change', paramsSchema: paramsSchema({ ...invocationTimers, change: { type: 'string', minLength: 1, maxLength: 128 }, summaryPath: summaryPathSchema, feedback: stringSchema }, ['change']),
+    descriptor: { kind: 'derive-change', paramsSchema: paramsSchema({ ...invocationTimers, change: { type: 'string', minLength: 1, maxLength: 128 }, summaryPath: summaryPathSchema, feedback: stringSchema, adopt: { type: 'boolean' } }, ['change']),
       outcomes: ['pass', 'fail'], effect: 'write', requiresAI: true },
     execute: (params, context) => executeDeriveChange(bindings(), params, context),
   }
@@ -199,8 +277,33 @@ async function executeDeriveChange(deps: PieceDependencies, params: JsonObject, 
   const decisions = summaryDecisions(summary)
   // Measured over the files the change is judged by, so the scaffold never shows up in it.
   const manifest = changeManifest(sets.map(set => ({ ...set, files: set.files.filter(file => files.some(item => item.repositoryId === set.repositoryId && item.path === file.path)) })))
-  const turn = await executeRoleTurn(deps, { roleId: DERIVER_ROLE, prompt: deriverTask(change, manifest.lines, bases, summary, repair, text(params.feedback), decisions), structuredOutput: DERIVER_OUTPUT_SCHEMA as JsonObject,
-    sessionContinuity: 'run', ...(params.timeoutMs === undefined ? {} : { timeoutMs: params.timeoutMs }), ...(params.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: params.idleTimeoutMs }) }, context)
+  // `adopt`: the change may have been derived before (an earlier run of the same Intent, a spec sync during
+  // the session). Core recorded what every changed file held then, so this visit reads only what moved since;
+  // and when nothing moved and the artifacts pass every check Core runs on them, it asks no model at all.
+  const adopt = params.adopt === true
+  const hashes = adopt ? changeHashes(deps.context, sets, files) : undefined
+  const state = adopt ? readDerivationState(deps.context, change) : undefined
+  const feedback = text(params.feedback)
+  const artifactsExist = (): boolean => readOptional(root, `openspec/changes/${change}/design.md`) !== undefined && readOptional(root, `openspec/changes/${change}/tasks.md`) !== undefined
+    && deltaSpecs(root, change).length > 0 && existsSync(path.join(root, `openspec/changes/${change}`, '.openspec.yaml'))
+  const moved = state && hashes && artifactsExist() ? movedSince(state, hashes) : undefined
+  let adopted = false
+  if (moved && !moved.changed.length && !moved.left.length && !feedback.trim() && !repair) {
+    const design = readOptional(root, `openspec/changes/${change}/design.md`) ?? ''
+    const complete = !blastRadiusCoverage(design, files, multiple, manifest.directories).unexplained.length && !decisionCoverage(design, decisions).unaccounted.length
+      && taskCheckboxes(readOptional(root, `openspec/changes/${change}/tasks.md`) ?? '').every(task => task.done)
+    adopted = complete && (await checkOpenSpecChange(root, change, context.signal)).ok
+  }
+  const existing = moved && !adopted ? existingChangeSection(change,
+    changeManifest(sets.map(set => ({ ...set, truncated: false, files: set.files.filter(file => moved.changed.includes(set.repositoryId + '\0' + file.path)) })), 200).lines,
+    moved.left.map(key => { const [repositoryId, file] = key.split('\0') as [string, string]; return coverageLabel({ repositoryId, path: file }, multiple) })) : []
+  let candidate: string | null = null
+  if (adopted) { try { candidate = deps.executionSnapshot(context).candidate?.hash ?? null } catch { /* a report without a candidate identity */ } }
+  const turn: PieceResult = adopted
+    ? { outcome: 'next', output: { structured: { ...(state!.confidence ? { confidence: state!.confidence } : {}), verification: state!.verification }, candidateHash: candidate, text: '' },
+      history: [historyEntry(context, `Change ${change} adopted as derived before: no changed file moved since, every changed file is explained, every decision is accounted for and the change validates.`)] }
+    : await executeRoleTurn(deps, { roleId: DERIVER_ROLE, prompt: deriverTask(change, manifest.lines, bases, summary, repair, feedback, decisions, existing), structuredOutput: DERIVER_OUTPUT_SCHEMA as JsonObject,
+      sessionContinuity: 'run', ...(params.timeoutMs === undefined ? {} : { timeoutMs: params.timeoutMs }), ...(params.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: params.idleTimeoutMs }) }, context)
   const turnOutput: JsonObject = turn.output && typeof turn.output === 'object' && !Array.isArray(turn.output) ? turn.output : {}
   if (turn.outcome !== 'next') {
     const note = `The deriver did not complete change ${change}: ${typeof turnOutput.error === 'string' ? turnOutput.error : 'no usable result'}`
@@ -254,7 +357,7 @@ async function executeDeriveChange(deps: PieceDependencies, params: JsonObject, 
     check = await checkOpenSpecChange(root, change, context.signal)
     if (!check.ok) problems.push(check.note)
   } else problems.push(`The change ${change} was not created; create it with the workflow tool (action=new) first.`)
-  const output = { change, derivation: json(derivation), derivationPath, structured: { ...(confidence ? { confidence } : {}), verification: verificationProposals(structured) },
+  const output = { change, derivation: json(derivation), derivationPath, ...(adopt ? { adopted, movedFiles: moved ? moved.changed.length + moved.left.length : null } : {}), structured: { ...(confidence ? { confidence } : {}), verification: verificationProposals(structured) },
     candidateHash: turnOutput.candidateHash ?? null, text: turnOutput.text ?? '', ...(check ? { validation: check.output } : {}) } satisfies JsonObject
   if (problems.length) {
     // Coverage gaps alone never fail the node, but a repair turn should close them too.
@@ -263,5 +366,7 @@ async function executeDeriveChange(deps: PieceDependencies, params: JsonObject, 
     const note = boundedText(`Derived change ${change} was rejected:\n` + problems.map(problem => '- ' + problem.replace(/\n/g, '\n  ')).join('\n'), 8000)
     return { outcome: 'fail', output: { ...output, reason: 'derivation_invalid', problems, repair: note }, history: [...(last.history ?? []), historyEntry(context, note, 1)], ...(last.session ? { session: last.session } : {}) }
   }
+  // What this derivation described, for the next one. Only a derivation that passed is a baseline.
+  if (adopt && hashes) writeDerivationState(deps.context, { schemaVersion: 1, change, files: hashes, verification: verificationProposals(structured), confidence, recordedAt: new Date().toISOString() })
   return { outcome: 'pass', output, history: last.history, ...(last.session ? { session: last.session } : {}) }
 }
