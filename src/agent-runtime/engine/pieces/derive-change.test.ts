@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -489,6 +489,72 @@ describe('derive-change through the flow-spec reference definition', () => {
       expect(second.requests[0]!.role).toBe('deriver')
       expect(second.requests[0]!.prompt).toContain('No changed file moved since that derivation')
     }, integrationTimeout * 2)
+
+    describe('a change the session kept current itself, before any run derived it', () => {
+      /** Artifacts as a session helper leaves them: written by a run that keeps no record (no `adopt`), then a sync record beside them. */
+      async function keptBySession(record: (startedAt: string) => Record<string, unknown> | null) {
+        const { context, repository } = workspace()
+        const first = fixture([{}], { review: () => ({ approved: false, issues: ['Not yet'] }), fix: () => {} })
+        await createRun({ context, config, definition: definition(), registry: first.registry, change })
+        const design = path.join(repository, 'openspec/changes', change, 'design.md')
+        const started = new Date(statSync(design).mtimeMs)
+        // The code was written before the helper started reading it.
+        const before = new Date(started.getTime() - 60_000)
+        for (const file of CHANGED) utimesSync(path.join(repository, file), before, before)
+        const value = record(started.toISOString())
+        if (value) write(path.join(repository, '.specrails/spec-sync.json'), JSON.stringify(value))
+        return { context: again(context, 'flow-run-2'), repository, started }
+      }
+      const run = async (context: PipelineContext) => {
+        const second = fixture([{}])
+        const result = await createRun({ context, config, definition: adopting(), registry: second.registry, change })
+        return { result, requests: second.requests, derive: (await attempts(context)).find(row => row.node === 'derive')!.output as Record<string, unknown> }
+      }
+
+      it('adopts it without asking a model when nothing was written since and the session recorded how to check it', async () => {
+        const { context } = await keptBySession(startedAt => ({ schemaVersion: 1, change, startedAt, verification: [{ command: proposal.command, args: proposal.args }] }))
+        const { result, requests, derive } = await run(context)
+        expect(result, JSON.stringify(result)).toMatchObject({ state: { status: 'succeeded' }, completion: { ok: true, verified: true } })
+        expect(requests.map(request => request.role)).toEqual(['reviewer'])
+        expect(derive).toMatchObject({ adopted: true, movedFiles: 0, sessionSync: true, structured: { verification: [proposal] } })
+      }, integrationTimeout * 2)
+
+      it('asks the deriver, pointing at what was written since, when a file moved or no check was recorded', async () => {
+        const moved = await keptBySession(startedAt => ({ schemaVersion: 1, change, startedAt, verification: [{ command: proposal.command, args: proposal.args }] }))
+        writeFileSync(path.join(moved.repository, 'src/value.cjs'), 'module.exports = 2 // touched after the sync\n')
+        const first = await run(moved.context)
+        expect(first.requests.map(request => request.role)).toEqual(['deriver', 'reviewer'])
+        const section = first.requests[0]!.prompt.split('## The change already exists')[1]!.split('Read them, and bring')[0]!
+        expect(section).toContain('The session that built this code kept the change')
+        expect(section).toContain('- `src/value.cjs` (modified)')
+        expect(section).not.toContain('README.md')
+        expect(first.derive).toMatchObject({ adopted: false, movedFiles: 1, sessionSync: true })
+
+        const unplanned = await keptBySession(startedAt => ({ schemaVersion: 1, change, startedAt }))
+        const second = await run(unplanned.context)
+        expect(second.requests[0]!.role).toBe('deriver')
+        expect(second.requests[0]!.prompt).toContain('No changed file moved since that derivation')
+        expect(second.derive).toMatchObject({ adopted: false, movedFiles: 0 })
+      }, integrationTimeout * 4)
+
+      it('ignores a record of another change, from the future, older than the design or malformed: the change is derived in full', async () => {
+        const future = new Date(Date.now() + 3_600_000).toISOString()
+        for (const record of [
+          (startedAt: string) => ({ schemaVersion: 1, change: 'another-change', startedAt }),
+          () => ({ schemaVersion: 1, change, startedAt: future }),
+          () => ({ schemaVersion: 1, change, startedAt: 'yesterday' }),
+          (startedAt: string) => ({ schemaVersion: 2, change, startedAt }),
+          () => null,
+        ]) {
+          const { context } = await keptBySession(record)
+          const { requests, derive } = await run(context)
+          expect(requests[0]!.role).toBe('deriver')
+          expect(requests[0]!.prompt).not.toContain('## The change already exists')
+          expect(derive).toMatchObject({ adopted: false, movedFiles: null })
+          expect(derive).not.toHaveProperty('sessionSync')
+        }
+      }, integrationTimeout * 8)
+    })
 
     it('derives in full the first time, and without the param records and reads nothing', async () => {
       const fresh = workspace()
