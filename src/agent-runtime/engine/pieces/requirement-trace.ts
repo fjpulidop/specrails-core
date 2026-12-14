@@ -324,6 +324,7 @@ export function requirementTracePiece(bindings: PieceDependencyProvider): Piece 
 
       // 3. What the candidate did to existing tests, and whether it stayed inside the plan's declared scope.
       let sets: RepositoryChangeSet[] | undefined
+      let bases: Record<string, string> = {}
       let changes: ChangedTests = { deleted: [], renamed: [], weakened: [], notAnalysed: [], limited: false }
       try {
         // The default OpenSpec project file the workflow tool scaffolds is not part of the change (as in derive-change).
@@ -332,6 +333,7 @@ export function requirementTracePiece(bindings: PieceDependencyProvider): Piece 
           try { return readFileSync(artifactPath(root, file.path), 'utf8') === DEFAULT_PROJECT_CONFIG } catch { return false }
         }
         const measured = measureChanges(deps.context, change)
+        bases = measured.bases
         sets = measured.sets.map(set => set.repositoryId === deps.context.artifactRepositoryId ? { ...set, files: set.files.filter(file => !scaffold(file)) } : set)
         changes = changedTests(deps, sets, measured.bases, context.signal)
         if (sets.some(set => set.truncated || set.files.some(file => file.path.endsWith('/')))) incomplete.add('changes-truncated')
@@ -340,8 +342,32 @@ export function requirementTracePiece(bindings: PieceDependencyProvider): Piece 
         if (error instanceof EngineError) throw error
         incomplete.add('changes-unavailable')
       }
-      const changedFiles = sets ? new Set(sets.flatMap(set => set.files.filter(file => file.status !== 'deleted').map(file => set.repositoryId + '\0' + file.path))) : undefined
-      const unknownTags = report.untagged.map(tag => ({ tag: tag.tag, file: label({ repositoryId: tag.repositoryId, path: tag.file }), line: tag.line, changed: changedFiles ? changedFiles.has(tag.repositoryId + '\0' + tag.file) : null }))
+      const changedFiles = sets ? new Map(sets.flatMap(set => set.files.filter(file => file.status !== 'deleted').map(file => [set.repositoryId + '\0' + file.path, file.status] as const))) : undefined
+      // A tag is the change's own when the change wrote it. In a file the change only modified, a tag the
+      // base already carried is older than the change: a project that keeps its tests in one large file
+      // would otherwise have every stale tag in it counted against each change that adds a test there.
+      const older = new Map<string, Map<string, number>>()
+      const writtenByChange = (tag: { repositoryId: string; file: string; tag: string }): boolean | null => {
+        if (!changedFiles) return null
+        const key = tag.repositoryId + '\0' + tag.file, status = changedFiles.get(key)
+        if (status === undefined) return false
+        if (status !== 'modified') return true
+        let left = older.get(key)
+        if (!left) {
+          left = new Map()
+          const repository = deps.context.repositories.find(item => item.id === tag.repositoryId), base = bases[tag.repositoryId]
+          const before = repository && base ? baseContent(repository.path, base, tag.file) : undefined
+          // The base cannot be read: the tag is counted as the change's, as before.
+          if (before !== undefined) for (const found of scanTags(before)) left.set(found.tag, (left.get(found.tag) ?? 0) + 1)
+          older.set(key, left)
+        }
+        const remaining = left.get(tag.tag) ?? 0
+        if (remaining <= 0) return true
+        left.set(tag.tag, remaining - 1)
+        return false
+      }
+      const unknownTags = [...report.untagged].sort((left, right) => left.line - right.line)
+        .map(tag => ({ tag: tag.tag, file: label({ repositoryId: tag.repositoryId, path: tag.file }), line: tag.line, changed: writtenByChange(tag) }))
         .sort((left, right) => Number(right.changed === true) - Number(left.changed === true))
       const unknownChanged = unknownTags.filter(tag => tag.changed === true).length
       let design: string | undefined

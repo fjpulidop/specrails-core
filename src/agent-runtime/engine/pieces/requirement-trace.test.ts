@@ -185,6 +185,24 @@ describe('requirement-trace piece', () => {
     expect(humanOnlyRequirements('- [ ] 1. Check search/page-size by eye\n- [ ] 2. [human] Look at the page size\n', ids).size).toBe(0)
   })
 
+  it('counts a stale tag against the change only when the change wrote it: one the base already carried is older, even in a file the change modified', async () => {
+    // A project that keeps its tests in one large file: two stale tags were there before this change.
+    const LEGACY = "it('[spec:search/gone] old', () => { expect(1).toBe(1) })\n// spec: search/also-gone\nit('older', () => { expect(1).toBe(1) })\n"
+    const w = workspace({ app: { 'src/search.test.ts': LEGACY } })
+    // The change adds its tagged test to that file and nothing else: the trace is clean, the old tags only reported.
+    w.put('src/search.test.ts', LEGACY + TAGGED)
+    const clean = await trace(w)
+    expect(clean.outcome).toBe('clean')
+    expect(clean.output.counts).toMatchObject({ unknownTags: 2, unknownTagsChanged: 0 })
+    expect(clean.output.unknownTags.map((tag: { changed: boolean }) => tag.changed)).toEqual([false, false])
+    // A typo the change itself writes is the change's, and so is one more copy of an old stale tag.
+    w.put('src/search.test.ts', LEGACY + TAGGED + "it('[spec:search/page-sise] typo', () => { expect(1).toBe(1) })\nit('[spec:search/gone] again', () => { expect(1).toBe(1) })\n")
+    const gaps = await trace(w)
+    expect(gaps.outcome).toBe('gaps')
+    expect(gaps.output.counts).toMatchObject({ unknownTags: 4, unknownTagsChanged: 2 })
+    expect(gaps.output.unknownTags.filter((tag: { changed: boolean }) => tag.changed).map((tag: { tag: string }) => tag.tag).sort()).toEqual(['search/gone', 'search/page-sise'])
+  })
+
   it('flags a tag in a changed test that cites a requirement that does not exist, and only reports old ones', async () => {
     const w = workspace({ app: { 'src/old.test.ts': "it('[spec:search/gone] old', () => { expect(1).toBe(1) })\n" } })
     w.put('src/search.test.ts', TAGGED + "it('[spec:search/page-sise] typo', () => { expect(1).toBe(1) })\n")
