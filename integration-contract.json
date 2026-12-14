@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "5.26",
+  "schemaVersion": "5.27",
   "providers": {
     "claude": {
       "cli": {
