@@ -772,7 +772,7 @@ describe('what the turn record keeps of a tool result', () => {
       })()`
     const runProcess: CliProcessRunner = (_invocation, options) => runCliProcess({ command: process.execPath, args: ['-e', script] }, options)
     const tools: string[] = []
-    const result = await new CliExecutor('claude', { runProcess }).execute({ ...request(), onEvent: event => { if (event.kind === 'tool-start') tools.push(event.tool) } })
+    const result = await new CliExecutor('claude', { runProcess }).execute({ ...request(), onEvent: event => { if (event.kind === 'tool-start') tools.push(String(event.tool)) } })
     expect(result.text).toBe('derived')
     expect(tools).toHaveLength(6)
   }, 60_000)
