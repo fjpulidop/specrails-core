@@ -233,57 +233,12 @@ function movedSince(state: DerivationState, hashes: Record<string, string>): { c
   const changed = Object.keys(hashes).filter(key => state.files[key] !== hashes[key] || hashes[key] === 'unreadable')
   return { changed, left: Object.keys(state.files).filter(key => !(key in hashes)) }
 }
-/** Where a session that keeps its change current says when it last did (`<artifactRoot>/.specrails/spec-sync.json`). */
-export const SPEC_SYNC_FILE = '.specrails/spec-sync.json'
-/** How far before the recorded start a file's time may be and still count as moved (clock and file-system granularity). */
-const SYNC_SLACK_MS = 2000
-/**
- * A change kept current DURING the session that built the code, before any run derived it: whoever
- * wrote the artifacts (a helper of that session) recorded when it started reading the code and, when
- * it knows them, the commands that check the change. Core has no content record of that moment, so
- * what moved since is told by file times: a changed file written at or after that start (or that
- * cannot be read) is read again. The record counts only for this change, only when it is not from the
- * future, and only when design.md was written after it.
- */
-export interface SessionSync { startedAt: number; verification: JsonValue[] }
-export function readSessionSync(context: PipelineContext, change: string, now = Date.now()): SessionSync | undefined {
-  try {
-    const file = path.join(context.artifactRoot, SPEC_SYNC_FILE), stat = lstatSync(file)
-    if (!stat.isFile() || stat.size > 64 * 1024) return undefined
-    const value = JSON.parse(readFileSync(file, 'utf8')) as { schemaVersion?: unknown; change?: unknown; startedAt?: unknown; verification?: unknown }
-    const startedAt = typeof value.startedAt === 'string' ? Date.parse(value.startedAt) : Number.NaN
-    if (value.schemaVersion !== 1 || value.change !== change || !Number.isFinite(startedAt) || startedAt > now) return undefined
-    const design = lstatSync(artifactPath(context.artifactRoot, `openspec/changes/${change}/design.md`))
-    if (design.mtimeMs + SYNC_SLACK_MS < startedAt) return undefined
-    const artifactRepository = context.artifactRepositoryId ?? context.repositories[0]?.id
-    const verification = (Array.isArray(value.verification) ? value.verification : []).slice(0, VERIFICATION_PROPOSALS_LIMIT).flatMap((item): JsonValue[] => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) return []
-      const entry = item as { repositoryId?: unknown; command?: unknown; args?: unknown }
-      if (typeof entry.command !== 'string' || !entry.command.trim() || (entry.args !== undefined && (!Array.isArray(entry.args) || entry.args.some(arg => typeof arg !== 'string')))) return []
-      const repositoryId = typeof entry.repositoryId === 'string' && context.repositories.some(repository => repository.id === entry.repositoryId) ? entry.repositoryId : artifactRepository
-      return repositoryId ? [{ repositoryId, command: entry.command, args: (entry.args as string[] | undefined) ?? [] }] : []
-    })
-    return { startedAt, verification }
-  } catch { return undefined }
-}
-/** Changed files written at or after the session sync started, or whose time cannot be read. A deleted file has none: the Blast radius check covers it. */
-function movedSinceSync(context: PipelineContext, sets: readonly RepositoryChangeSet[], files: readonly CoverageFile[], sync: SessionSync): string[] {
-  return files.filter(file => {
-    const repository = context.repositories.find(item => item.id === file.repositoryId)
-    if (sets.find(set => set.repositoryId === file.repositoryId)?.files.find(item => item.path === file.path)?.status === 'deleted') return false
-    if (!repository) return true
-    try { return lstatSync(path.resolve(repository.path, file.path)).mtimeMs + SYNC_SLACK_MS >= sync.startedAt } catch { return true }
-  }).map(file => file.repositoryId + '\0' + file.path)
-}
-
 /** The section a derivation gets when the change was derived before: what moved since, so only that is read again. */
-function existingChangeSection(change: string, lines: string[], left: string[], exact = true): string[] {
+function existingChangeSection(change: string, lines: string[], left: string[]): string[] {
   return [
     '## The change already exists',
     '',
-    exact
-      ? `An earlier derivation wrote the change \`${change}\`, and its artifacts described the code as it was then. Update the EXISTING artifacts in place (the workflow tool's \`new\` action returns the existing change's status; never delete or recreate the change). Core recorded the content of every changed file at that derivation, so what follows is exact.`
-      : `The session that built this code kept the change \`${change}\` current as it worked: its artifacts described the code when it last synced them. Update the EXISTING artifacts in place (the workflow tool's \`new\` action returns the existing change's status; never delete or recreate the change). Nobody has checked those artifacts against the code yet, so read each one critically; the list below is told by file times since that sync.`,
+    `An earlier derivation wrote the change \`${change}\`, and its artifacts described the code as it was then. Update the EXISTING artifacts in place (the workflow tool's \`new\` action returns the existing change's status; never delete or recreate the change). Core recorded the content of every changed file at that derivation, so what follows is exact.`,
     ...(lines.length
       ? ['Only these files changed since (every other file of the change set is exactly as the artifacts describe it, and needs no second reading):', ...lines,
         'Read them, and bring proposal, design, delta specs and tasks up to date with what they now do. A new file goes into the Blast radius; behaviour that changed becomes an ADDED or MODIFIED requirement with its scenarios.']
@@ -331,14 +286,9 @@ async function executeDeriveChange(deps: PieceDependencies, params: JsonObject, 
   const feedback = text(params.feedback)
   const artifactsExist = (): boolean => readOptional(root, `openspec/changes/${change}/design.md`) !== undefined && readOptional(root, `openspec/changes/${change}/tasks.md`) !== undefined
     && deltaSpecs(root, change).length > 0 && existsSync(path.join(root, `openspec/changes/${change}`, '.openspec.yaml'))
-  // No content record yet (no run derived this change), but the session may have kept it current itself.
-  const sync = adopt && !state && artifactsExist() ? readSessionSync(deps.context, change) : undefined
-  const moved = state && hashes && artifactsExist() ? movedSince(state, hashes) : sync ? { changed: movedSinceSync(deps.context, sets, files, sync), left: [] } : undefined
-  // What an adopted change is verified with: what its derivation proposed, or what the session recorded.
-  const baseline = state ?? (sync ? { verification: sync.verification, confidence: null } : undefined)
+  const moved = state && hashes && artifactsExist() ? movedSince(state, hashes) : undefined
   let adopted = false
-  // Without a recorded plan the deriver is still asked: it is the one that proposes how the change is checked.
-  if (moved && baseline && (state || baseline.verification.length) && !moved.changed.length && !moved.left.length && !feedback.trim() && !repair) {
+  if (moved && !moved.changed.length && !moved.left.length && !feedback.trim() && !repair) {
     const design = readOptional(root, `openspec/changes/${change}/design.md`) ?? ''
     const complete = !blastRadiusCoverage(design, files, multiple, manifest.directories).unexplained.length && !decisionCoverage(design, decisions).unaccounted.length
       && taskCheckboxes(readOptional(root, `openspec/changes/${change}/tasks.md`) ?? '').every(task => task.done)
@@ -346,12 +296,12 @@ async function executeDeriveChange(deps: PieceDependencies, params: JsonObject, 
   }
   const existing = moved && !adopted ? existingChangeSection(change,
     changeManifest(sets.map(set => ({ ...set, truncated: false, files: set.files.filter(file => moved.changed.includes(set.repositoryId + '\0' + file.path)) })), 200).lines,
-    moved.left.map(key => { const [repositoryId, file] = key.split('\0') as [string, string]; return coverageLabel({ repositoryId, path: file }, multiple) }), !!state) : []
+    moved.left.map(key => { const [repositoryId, file] = key.split('\0') as [string, string]; return coverageLabel({ repositoryId, path: file }, multiple) })) : []
   let candidate: string | null = null
   if (adopted) { try { candidate = deps.executionSnapshot(context).candidate?.hash ?? null } catch { /* a report without a candidate identity */ } }
   const turn: PieceResult = adopted
-    ? { outcome: 'next', output: { structured: { ...(baseline!.confidence ? { confidence: baseline!.confidence } : {}), verification: baseline!.verification }, candidateHash: candidate, text: '' },
-      history: [historyEntry(context, `Change ${change} adopted as ${state ? 'derived before' : 'the session kept it'}: no changed file moved since, every changed file is explained, every decision is accounted for and the change validates.`)] }
+    ? { outcome: 'next', output: { structured: { ...(state!.confidence ? { confidence: state!.confidence } : {}), verification: state!.verification }, candidateHash: candidate, text: '' },
+      history: [historyEntry(context, `Change ${change} adopted as derived before: no changed file moved since, every changed file is explained, every decision is accounted for and the change validates.`)] }
     : await executeRoleTurn(deps, { roleId: DERIVER_ROLE, prompt: deriverTask(change, manifest.lines, bases, summary, repair, feedback, decisions, existing), structuredOutput: DERIVER_OUTPUT_SCHEMA as JsonObject,
       sessionContinuity: 'run', ...(params.timeoutMs === undefined ? {} : { timeoutMs: params.timeoutMs }), ...(params.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: params.idleTimeoutMs }) }, context)
   const turnOutput: JsonObject = turn.output && typeof turn.output === 'object' && !Array.isArray(turn.output) ? turn.output : {}
@@ -407,7 +357,7 @@ async function executeDeriveChange(deps: PieceDependencies, params: JsonObject, 
     check = await checkOpenSpecChange(root, change, context.signal)
     if (!check.ok) problems.push(check.note)
   } else problems.push(`The change ${change} was not created; create it with the workflow tool (action=new) first.`)
-  const output = { change, derivation: json(derivation), derivationPath, ...(adopt ? { adopted, movedFiles: moved ? moved.changed.length + moved.left.length : null, ...(sync ? { sessionSync: true } : {}) } : {}), structured: { ...(confidence ? { confidence } : {}), verification: verificationProposals(structured) },
+  const output = { change, derivation: json(derivation), derivationPath, ...(adopt ? { adopted, movedFiles: moved ? moved.changed.length + moved.left.length : null } : {}), structured: { ...(confidence ? { confidence } : {}), verification: verificationProposals(structured) },
     candidateHash: turnOutput.candidateHash ?? null, text: turnOutput.text ?? '', ...(check ? { validation: check.output } : {}) } satisfies JsonObject
   if (problems.length) {
     // Coverage gaps alone never fail the node, but a repair turn should close them too.
