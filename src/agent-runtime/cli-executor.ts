@@ -197,6 +197,36 @@ function inclusiveCacheUsage(reported: Record<string, unknown>): CacheTokenUsage
 interface ParsedCliResult extends AgentResult { terminal: boolean; failed: boolean; turns: number; failureKind?: 'max_turns' | 'cost_budget' | 'structured_output_retries' }
 /** The tool Claude's --json-schema mode submits a structured result through. */
 const CLAUDE_STRUCTURED_TOOL = 'StructuredOutput'
+/** A stream line shorter than this is kept as it is, unread. */
+export const TOOL_PAYLOAD_LINE_BYTES = 64 * 1024
+/** The longest string a tool's result keeps in the turn's record. */
+export const TOOL_PAYLOAD_STRING_CHARS = 8 * 1024
+/** Whether a stream event carries what a tool returned to the model (never the model's own words, nor the turn's result). */
+function isToolResultEvent(provider: CliProvider, event: Record<string, unknown>): boolean {
+  if (provider === 'claude') return event.type === 'user'
+  if (provider === 'codex') return (event.type === 'item.completed' || event.type === 'item.updated') && object(event.item).type !== 'agent_message'
+  if (provider === 'gemini') return event.type === 'tool_result'
+  return event.role === 'tool'
+}
+function shortenStrings(value: unknown, depth = 0): unknown {
+  if (typeof value === 'string') return value.length > TOOL_PAYLOAD_STRING_CHARS ? `${value.slice(0, 256)}… [${value.length} characters not kept in the turn record]` : value
+  if (depth > 12 || value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map(item => shortenStrings(item, depth + 1))
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, shortenStrings(item, depth + 1)]))
+}
+/**
+ * What the turn's record keeps of one stream line. The model reads a tool's result whole from its
+ * provider; this record needs only that the result happened (its ids and error flag), so a long
+ * payload in it (the bytes of an image the agent opened, a huge file) is cut to its first characters
+ * and its size. Every other line, and every short one, is kept as it came.
+ */
+export function retainedStreamLine(provider: CliProvider, line: string): string {
+  if (line.length < TOOL_PAYLOAD_LINE_BYTES) return line
+  let event: Record<string, unknown>
+  try { event = object(JSON.parse(line)) } catch { return line }
+  return isToolResultEvent(provider, event) ? JSON.stringify(shortenStrings(event)) : line
+}
+
 export function parseCliOutput(provider: CliProvider, stdout: string): ParsedCliResult {
   let text = '', terminal = false, failed = false, sessionId: string | undefined, turns = 0
   let usage = unknownUsage()
@@ -381,8 +411,9 @@ export class CliExecutor implements AgentExecutor {
         ...(request.toolIdleTimeoutMs ? { toolIdleTimeoutMs: request.toolIdleTimeoutMs, liveness: (control: CliLivenessControl) => { live = control } } : {}),
         // A resume after machine sleep is a fact of the run, not a failure: it is said in the role's log.
         onLimitEvent: event => { if (event.type === 'suspended_resume') request.onEvent?.({ kind: 'text', text: `\nThe machine was suspended for about ${Math.max(1, Math.round(event.gapMs / 60_000))} min; that time is not counted against this turn's limits.\n` }) },
+        retain: (line: string) => retainedStreamLine(this.provider, line),
         onLine: line => {
-          stream += line + '\n'
+          stream += retainedStreamLine(this.provider, line) + '\n'
           let event: Record<string, unknown>
           try { event = object(JSON.parse(line)) } catch { return }
           const sessionId = typeof event.thread_id === 'string' ? event.thread_id : event.session_id

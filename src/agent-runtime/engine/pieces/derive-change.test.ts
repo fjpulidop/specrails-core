@@ -14,7 +14,7 @@ import { RunDatabase } from '../checkpoint/database.js'
 import { validateWorkflowDefinition } from '../definition-validator.js'
 import { configuredRoles } from '../preflight.js'
 import { createRun, definitionRunDirectory } from '../runs.js'
-import { DERIVATION_FILE, DERIVE_FEEDBACK_LIMIT, DERIVE_SUMMARY_LIMIT, deriverTask, readDeriveSummary } from './derive-change.js'
+import { DERIVATION_FILE, DERIVE_FEEDBACK_LIMIT, DERIVE_SUMMARY_LIMIT, DERIVER_BINARY_RULE, deriverTask, readDeriveSummary } from './derive-change.js'
 import { validationPieceRegistry } from './index.js'
 
 // The reference definition starts the real pinned OpenSpec CLI several times.
@@ -605,5 +605,16 @@ describe('derive-change admission', () => {
     expect(review).toContain('2 of 3 changed files are explained; deriver confidence low')
     expect(review).toContain('- `src/x.ts`')
     expect(roleInstructions('reviewer', context, change)).not.toContain('## Derivation coverage')
+  })
+})
+
+describe('the deriver and binary files', () => {
+  it('is told, next to the change set, never to open them: a spec is written from code and words', () => {
+    const task = deriverTask('repaint-a-page', ['- `art/book/3.png` (modified)', '- `docs/ART.md` (modified)'], { primary: 'abc' }, 'The sun on the forehead goes away.', undefined)
+    expect(task).toContain(DERIVER_BINARY_RULE)
+    expect(DERIVER_BINARY_RULE).toContain('Do not open images, audio, video, fonts, archives or other binary files')
+    // Right after the files it applies to, before the rest of the task.
+    expect(task.indexOf(DERIVER_BINARY_RULE)).toBeGreaterThan(task.indexOf('art/book/3.png'))
+    expect(task.indexOf(DERIVER_BINARY_RULE)).toBeLessThan(task.indexOf('Base commits'))
   })
 })

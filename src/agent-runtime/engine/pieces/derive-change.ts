@@ -122,6 +122,13 @@ function decisionsCompletionTask(change: string, missing: readonly SummaryDecisi
   ].join('\n')
 }
 
+/**
+ * A spec is written from code and words. Opening an image, a sound or another binary file tells the
+ * deriver nothing it can put in one and loads the whole file into the turn (seen: eight illustrations
+ * read to describe one repainted page).
+ */
+export const DERIVER_BINARY_RULE = 'Do not open images, audio, video, fonts, archives or other binary files, changed or not: nothing in them belongs in a spec, and each one loads whole into this turn. Say what a binary file is and why it changes from its path, the code and documents that use it, and the conversation summary.'
+
 /** The deriver's task for one visit: change set, bases, summary, and the re-derivation and repair sections when they apply. */
 export function deriverTask(change: string, changeSetLines: string[], bases: Record<string, string>, summary: string, repair: string | undefined, feedback = '', decisions: readonly SummaryDecision[] = [], existing: string[] = []): string {
   return [
@@ -131,6 +138,8 @@ export function deriverTask(change: string, changeSetLines: string[], bases: Rec
     '',
     'Files that differ from the base, measured by Core from git (base to working tree). Every one must appear in design.md\'s `## Blast radius`. This list is complete: do not count or search for changed files yourself. A line that names a directory stands for every changed file under it; name that directory in the Blast radius exactly as written (with its trailing slash), saying what its files are and why they changed:',
     ...changeSetLines,
+    '',
+    DERIVER_BINARY_RULE,
     '',
     'Base commits: ' + Object.entries(bases).map(([id, base]) => `\`${id}\` ${base}`).join(', '),
     '',
