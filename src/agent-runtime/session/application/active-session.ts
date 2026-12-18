@@ -2,10 +2,11 @@ import { SessionError, isSessionError } from '../domain/errors.js'
 import type { SessionEvent, SessionEventBody, SessionEventEnvelope, ToolActivity } from '../domain/events.js'
 import { fingerprint } from '../domain/fingerprint.js'
 import { buildInterruptionNotice } from '../domain/interruption.js'
+import { turnFailure } from '../domain/turn-failure.js'
 import { capSessionEvent } from '../domain/payload-caps.js'
 import { nativeSubagentsAllowed, subagentsActive } from '../domain/policy.js'
 import { applyEvent, liveSubagents, type SessionSnapshot } from '../domain/snapshot.js'
-import { EMPTY_USAGE, type ContextUsage, type DriverDescriptor, type InputDelivery, type LimitKind, type LimitRetirement, type SessionPolicy, type SubagentPhase, type Usage } from '../domain/types.js'
+import { EMPTY_USAGE, FRESH_PROVIDER_SESSION, type ContextUsage, type DriverDescriptor, type InputDelivery, type LimitKind, type LimitRetirement, type ProviderSessionRequest, type SessionPolicy, type SubagentPhase, type Usage } from '../domain/types.js'
 import { FRESH_BASELINE, UNKNOWN_BASELINE, computeTurnUsage, withEstimatedCost, type RateCard, type ReportedUsage, type UsageBaseline } from '../domain/usage.js'
 import type { Clock, CloseReason, DriverEvent, DriverFactory, DriverInput, DriverSession, Ids, SessionJournal } from '../ports.js'
 import { OutputBuffer, type OutputLimits } from './output-buffer.js'
@@ -35,6 +36,17 @@ export interface SessionConfig {
   policy: SessionPolicy
 }
 
+/** What `session.update` can change: configuration, and a request for a fresh provider session. */
+export interface SessionChanges {
+  model?: string
+  effort?: string
+  systemPrompt?: string
+  policy?: SessionPolicy
+  providerSession?: ProviderSessionRequest
+  /** Prefixed to the first turn of the fresh provider session, whatever starts it. */
+  freshSeed?: string
+}
+
 /** How work that was running ends when the process goes away. */
 interface Teardown {
   turnStatus: 'stopped' | 'interrupted' | 'failed'
@@ -47,6 +59,8 @@ interface Teardown {
   completeStarted?: boolean
   /** Set when a background cap retires the process; journaled on `session.process`. */
   limit?: LimitRetirement
+  /** The session or the host ends: inputs held for a fresh provider session end too. */
+  final?: boolean
 }
 
 /** Delegated results the parent never saw: the agent receives them in a system turn. */
@@ -124,6 +138,20 @@ export class ActiveSession {
   private softLimit: { kind: LimitKind; graceExpired: boolean } | null = null
   /** A cap retired the process: Core starts no autonomous turn until the user is back. */
   private limitRetired = false
+  /**
+   * Inputs sent while a fresh provider session is pending. Nothing reaches the
+   * current provider session after the request: they wait here, in order
+   * (interrupts first), and go to the fresh process once the request applies.
+   */
+  private readonly freshQueue: DriverInput[] = []
+  /** The turn an `interrupt` sent while a fresh provider session was pending is stopping. */
+  private freshCutTurnId: string | null = null
+  /** A fresh provider session has run no turn yet: Core starts none of its own before the host's. */
+  private freshAwaitingTurn = false
+  /** Inputs sent before a fresh request are being carried to a new process (interrupt grace). */
+  private carryingInputs = false
+  /** A seed whose input could not be delivered: the next input to the fresh provider session carries it. */
+  private seedFallback: string | null = null
   lastUsedAt: number
 
   constructor(readonly sessionId: string, snapshot: SessionSnapshot, private config: SessionConfig, private readonly deps: ActiveSessionDeps) {
@@ -159,6 +187,39 @@ export class ActiveSession {
     return this.processAlive && this.inFlightInputs.size > 0
   }
 
+  /**
+   * A fresh provider session drops the provider's history, so it also waits
+   * for everything that still belongs to the current one: every sub-agent
+   * (delegated ones too, whose results this conversation is owed) until the
+   * session settles, and inputs sent before the request. Inputs sent after it
+   * are held for the fresh process and never block it.
+   */
+  private get freshBlocked(): boolean {
+    if (this.configBlocked || this.carryingInputs) return true
+    if (liveSubagents(this.state).length > 0) return true
+    // A process that is alive can still report sub-agents until the session settles.
+    return this.processAlive && !this.state.settled.settled
+  }
+
+  /** A fresh provider session was requested and is not applied yet. */
+  private get freshPending(): boolean {
+    return this.pendingDeferred?.providerSession === FRESH_PROVIDER_SESSION
+  }
+
+  private blockedFor(changes: Record<string, unknown>): boolean {
+    return changes.providerSession === FRESH_PROVIDER_SESSION ? this.freshBlocked : this.configBlocked
+  }
+
+  /** Something a fresh provider session would discard: a provider session to resume, or a live process. */
+  private get hasProviderHistory(): boolean {
+    return this.state.providerSessionRef !== null || this.processAlive
+  }
+
+  /** The seed the fresh provider session's first turn still has to start with. */
+  private get armedSeed(): string | undefined {
+    return this.seedFallback ?? this.state.freshSeed
+  }
+
   // ── Use cases ─────────────────────────────────────────────────────────────
 
   async send(input: { inputId: string; text: string; attachments?: DriverInput['attachments']; delivery: InputDelivery }): Promise<{ inputId: string; state: string }> {
@@ -174,7 +235,8 @@ export class ActiveSession {
     this.noteUserActivity(true)
     // A change deferred while work ran is in place before this input's turn.
     await this.applyPending()
-    const notice = buildInterruptionNotice(this.state)
+    // An input held for a fresh provider session reaches a provider that never saw the interrupted work.
+    const notice = this.freshPending ? null : buildInterruptionNotice(this.state)
     this.commit([
       { type: 'input.accepted', inputId: input.inputId, delivery: input.delivery, text: input.text, ...(input.attachments ? { attachments: input.attachments } : {}) },
       ...(notice ? [{ type: 'notice.interruption' as const, subagentIds: notice.subagentIds, inputIds: notice.inputIds }] : []),
@@ -242,8 +304,10 @@ export class ActiveSession {
    * Apply now when nothing would be cut (together with any change still
    * pending); otherwise defer to the first point where nothing would be.
    * `applied` means the effective configuration is the requested one.
+   * `providerSession: 'fresh'` coalesces: a session that has no provider
+   * history yet is already fresh, and a pending request absorbs repeats.
    */
-  async update(changes: { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicy }): Promise<'applied' | 'deferred'> {
+  async update(changes: SessionChanges): Promise<'applied' | 'deferred'> {
     this.assertOpen()
     const recorded: Record<string, unknown> = Object.fromEntries(Object.entries(changes).filter(([, value]) => value !== undefined))
     // Hosts re-send their whole configuration before every turn. A change that
@@ -255,10 +319,11 @@ export class ActiveSession {
       if (pending) {
         this.pendingDeferred = null
         this.commit([{ type: 'session.updated', changes: recorded, outcome: 'superseded', reason: 'reverted' }])
+        await this.releaseFreshQueue()
       }
       return 'applied'
     }
-    if (!this.configBlocked) {
+    if (!this.blockedFor(wanted)) {
       this.pendingDeferred = null
       await this.applyChanges(wanted)
       return 'applied'
@@ -277,7 +342,12 @@ export class ActiveSession {
       this.commit([{ type: 'session.updated', changes, outcome: 'dropped', reason: 'session_closed' }])
     }
     await this.retire('session_closed', { turnStatus: 'stopped', subagentPhase: 'stopped', reason: 'host_request' })
-    this.commit([{ type: 'session.closed', reason }])
+    // Inputs held for a fresh provider session that never started (no process was left to retire).
+    const held = this.freshQueue.splice(0).filter((input) => this.waiting(input.inputId))
+    this.commit([
+      ...held.map((input) => ({ type: 'input.state' as const, inputId: input.inputId, state: 'interrupted' as const, reason: 'host_request' })),
+      { type: 'session.closed', reason },
+    ])
     this.timers.cancelAll()
   }
 
@@ -318,6 +388,9 @@ export class ActiveSession {
     const driver = this.driver ?? (this.opening ? await this.opening.catch(() => null) : null)
     if (!driver) return
     this.closing = true
+    // The provider session is being replaced: nothing its process still reports
+    // (a turn it starts on its own while closing) belongs to the conversation.
+    if (reason === 'fresh_session') this.liveGeneration = null
     try {
       await driver.close(reason)
     } finally {
@@ -325,7 +398,7 @@ export class ActiveSession {
       this.driver = null
       this.liveGeneration = null
       this.toolsInFlight.clear()
-      this.endRunningWork(teardown)
+      this.endRunningWork(reason === 'shutdown' || reason === 'session_closed' ? { ...teardown, final: true } : teardown)
       this.commit([{ type: 'session.process', state: 'retired', generation: this.generation, reason, ...(teardown.limit ? { limit: teardown.limit } : {}) }])
       // Nothing runs any more: a deferred change applies to the next process.
       void this.applyPending()
@@ -336,6 +409,12 @@ export class ActiveSession {
   // ── Delivery and process lifecycle ────────────────────────────────────────
 
   private async deliver(input: DriverInput): Promise<void> {
+    // After a fresh request nothing new reaches the current provider session.
+    if (this.freshPending) return this.holdForFresh(input)
+    return this.deliverToProvider(input)
+  }
+
+  private async deliverToProvider(input: DriverInput): Promise<void> {
     if (input.delivery === 'interrupt') return this.deliverInterrupt(input)
     const caps = this.descriptor.capabilities
     const turnRunning = this.state.openTurn !== null
@@ -358,7 +437,7 @@ export class ActiveSession {
     const turn = this.state.openTurn
     const driver = this.driver
     const pending = this.pendingInterrupt
-    if (!pending && (!turn || !driver)) return this.deliver({ ...input, delivery: 'queue' })
+    if (!pending && (!turn || !driver)) return this.deliverToProvider({ ...input, delivery: 'queue' })
     const caps = this.descriptor.capabilities
     if (pending) pending.inputs.push(input)
     else this.pendingInterrupt = { turnId: turn!.turnId, inputs: [input] }
@@ -400,21 +479,82 @@ export class ActiveSession {
    */
   private async retireForInterrupt(): Promise<void> {
     const caps = this.descriptor.capabilities
-    const waiting = (input: DriverInput) => {
-      const state = this.state.inputs[input.inputId]?.state
-      return state === 'accepted' || state === 'queued'
-    }
     const held = caps.nativeInputQueue ? (this.pendingInterrupt?.inputs ?? []) : [...this.interruptQueue, ...this.heldInputs]
-    const carried = held.filter(waiting).map((input) => ({ ...input, delivery: input.delivery === 'interrupt' ? 'queue' as const : input.delivery }))
-    await this.retire('user_stop', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'user_interrupt', completeStarted: true, keepInputIds: new Set(carried.map((input) => input.inputId)) })
-    if (this.state.status === 'closed' || carried.length === 0) return
-    if (caps.nativeInputQueue) {
-      for (const input of carried) await this.write(input).catch(() => undefined)
+    const carried = held.filter((input) => this.waiting(input.inputId)).map((input) => ({ ...input, delivery: input.delivery === 'interrupt' ? 'queue' as const : input.delivery }))
+    // These inputs were sent before any fresh request: they run before it applies.
+    this.carryingInputs = carried.length > 0
+    try {
+      await this.retire('user_stop', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'user_interrupt', completeStarted: true, keepInputIds: new Set(carried.map((input) => input.inputId)) })
+      if (this.state.status === 'closed' || carried.length === 0) return
+      await this.writeInOrder(carried)
+    } finally {
+      this.carryingInputs = false
+    }
+    // Nothing was left to run (every write failed): a pending fresh request applies now.
+    void this.applyPending()?.catch(() => undefined)
+  }
+
+  /**
+   * Deliver inputs to the provider in order: all at once to a native queue,
+   * otherwise the first now and the rest as each turn ends.
+   */
+  private async writeInOrder(inputs: DriverInput[]): Promise<void> {
+    if (this.descriptor.capabilities.nativeInputQueue) {
+      for (const input of inputs) await this.write(input).catch(() => undefined)
       return
     }
-    const [first, ...rest] = carried
+    const [first, ...rest] = inputs
     this.heldInputs.push(...rest)
-    await this.write(first!).catch(() => undefined)
+    for (let next: DriverInput | undefined = first; next;) {
+      try {
+        await this.write(next)
+        return
+      } catch {
+        // The failed input is recorded interrupted; the next one goes instead.
+        next = this.state.openTurn ? undefined : this.heldInputs.shift()
+      }
+    }
+  }
+
+  /**
+   * Hold an input for the fresh provider session. An `interrupt` also stops
+   * the running turn, which ends `interrupted`, and goes ahead of the held
+   * inputs that are not interrupts.
+   */
+  private async holdForFresh(input: DriverInput): Promise<void> {
+    if (input.delivery !== 'interrupt') {
+      this.freshQueue.push(input)
+      return
+    }
+    const at = this.freshQueue.findIndex((held) => held.delivery !== 'interrupt')
+    this.freshQueue.splice(at === -1 ? this.freshQueue.length : at, 0, input)
+    const turn = this.state.openTurn
+    const driver = this.driver
+    if (!turn || !driver || this.freshCutTurnId === turn.turnId || this.pendingInterrupt?.turnId === turn.turnId) return
+    this.freshCutTurnId = turn.turnId
+    this.timers.arm('interruptGrace', this.deps.interruptGraceMs ?? 5_000, () => {
+      // The provider did not end the turn: retire the process; the held inputs go to the fresh one.
+      if (this.state.openTurn?.turnId === turn.turnId) void this.retire('user_stop', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'user_interrupt', completeStarted: true })
+    })
+    try {
+      await driver.interrupt()
+    } catch (error) {
+      this.commit([{ type: 'provider.diagnostic', level: 'warning', code: 'provider.interrupt_failed', message: (error as Error).message.slice(0, 2_000) }])
+    }
+  }
+
+  /** Deliver, in order, the inputs held while a fresh provider session was pending. */
+  private async releaseFreshQueue(): Promise<void> {
+    if (this.freshPending || this.freshQueue.length === 0 || this.state.status === 'closed') return
+    // Nothing is running in the new provider session: every held input is a queued one now.
+    const held = this.freshQueue.splice(0).filter((input) => this.waiting(input.inputId)).map((input) => ({ ...input, delivery: 'queue' as const }))
+    if (held.length > 0) await this.writeInOrder(held)
+  }
+
+  /** Accepted (or queued by the provider) and not started yet. */
+  private waiting(inputId: string): boolean {
+    const state = this.state.inputs[inputId]?.state
+    return state === 'accepted' || state === 'queued'
   }
 
   /** Write one input to the provider; a failed write leaves the input `interrupted`, never half-sent. */
@@ -429,7 +569,7 @@ export class ActiveSession {
         const driver = await this.ensureDriver()
         if (this.retiring) continue
         this.inFlightInputs.add(input.inputId)
-        await driver.send(input)
+        await this.sendSeeded(driver, input)
         return
       }
     } catch (error) {
@@ -440,6 +580,24 @@ export class ActiveSession {
       }
       this.forgetPendingInterrupt([input.inputId])
       throw isSessionError(error) ? error : new SessionError('internal', `Could not deliver input: ${(error as Error).message}`)
+    }
+  }
+
+  /**
+   * The first input a fresh provider session receives starts its first turn,
+   * whatever its origin (the host's, or Core's own for sub-agent results): it
+   * carries the seed. A seed whose input fails is kept for the next input.
+   */
+  private async sendSeeded(driver: DriverSession, input: DriverInput): Promise<void> {
+    const seed = this.armedSeed
+    if (seed === undefined) return driver.send(input)
+    this.seedFallback = null
+    this.commit([{ type: 'notice.seed', inputId: input.inputId, chars: seed.length }])
+    try {
+      await driver.send({ ...input, text: `${seed}\n\n${input.text}` })
+    } catch (error) {
+      this.seedFallback ??= seed
+      throw error
     }
   }
 
@@ -572,7 +730,7 @@ export class ActiveSession {
         }
         return
       case 'subagent.usage':
-        this.commit([{ type: 'subagent.usage', subagentId: event.subagentId, usage: this.subagentUsage(event.usage), ...(event.toolUses !== undefined ? { toolUses: event.toolUses } : {}), ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}) }])
+        this.commit([{ type: 'subagent.usage', subagentId: event.subagentId, usage: this.subagentUsage(event.usage), ...(event.toolUses !== undefined ? { toolUses: event.toolUses } : {}), ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}), ...(event.consumed ? { consumed: event.consumed } : {}), ...(event.context ? { context: event.context } : {}) }])
         return
       case 'subagent.result':
         this.commit([{ type: 'subagent.result', subagentId: event.subagentId, summary: event.summary.slice(0, 4_096) }])
@@ -604,6 +762,7 @@ export class ActiveSession {
     }
     this.finishedSinceLastTurn.clear()
     this.textSegment = 'none'
+    this.freshAwaitingTurn = false
     for (const id of inputIds) this.inFlightInputs.delete(id)
     if (this.pendingInterrupt?.inputs.some((input) => inputIds.includes(input.inputId))) this.pendingInterrupt = null
     this.timers.cancel('idle', 'stall')
@@ -620,7 +779,9 @@ export class ActiveSession {
     // The turn's own tool calls end with it; background sub-agents' calls go on.
     this.forgetTools((owner) => owner === null || this.state.subagents[owner]?.phase !== 'running')
     // A stop the application asked for to run an interrupting input is an interruption.
-    const status = reportedStatus === 'stopped' && this.pendingInterrupt?.turnId === turn.turnId ? 'interrupted' : reportedStatus
+    const cut = this.pendingInterrupt?.turnId === turn.turnId || this.freshCutTurnId === turn.turnId
+    const status = reportedStatus === 'stopped' && cut ? 'interrupted' : reportedStatus
+    this.freshCutTurnId = null
     // Commit buffered deltas first so a cut turn keeps the partial text it streamed.
     if (this.output.hasPending()) { this.timers.cancel('flush'); this.commit(this.output.flush()) }
     const text = reportedText || (status === 'interrupted' ? this.state.openTurn?.text ?? '' : '')
@@ -628,7 +789,7 @@ export class ActiveSession {
     this.commit(
       [
         ...this.output.drainTurn(turn.turnId),
-        { type: 'turn.completed', turnId: turn.turnId, status, text, usage, ...(error ? { error } : {}), ...(context ? { context: { ...context } } : {}) },
+        { type: 'turn.completed', turnId: turn.turnId, status, text, usage, ...(error ? { error } : {}), ...turnFailure(status, error ?? text), ...(context ? { context: { ...context } } : {}) },
         ...this.completeTurnInputs(turn.inputIds, turn.turnId),
       ],
       baselineOption,
@@ -691,7 +852,11 @@ export class ActiveSession {
     if (this.state.phase === 'background') {
       this.commit([{ type: 'session.phase', phase: 'idle' }])
       this.enterIdle()
+    } else {
+      // Already idle: settling was what a pending fresh request waited for.
+      void this.applyPending()?.catch(() => undefined)
     }
+    // A fresh request applies first: sub-agent results never start a turn in the provider session it replaces.
     if (!this.maybeDeliverDelegatedResults()) this.maybeResumeAgent()
   }
 
@@ -708,6 +873,8 @@ export class ActiveSession {
     if (this.finishedSinceLastTurn.size === 0 || this.handoffs >= policy.limits.maxSettleHandoffs || !this.driver) return
     // A user correction runs first; the next settle point collects the sub-agents.
     if (this.pendingInterrupt) return
+    // The sub-agents belong to the provider session a fresh request replaces.
+    if (this.freshPending || this.freshAwaitingTurn) return
     if (this.autonomyCapped() || this.retiring) return
     this.handoffs += 1
     const inputId = this.deps.ids.input()
@@ -721,6 +888,10 @@ export class ActiveSession {
     if (this.delegatedResults.size === 0 || this.state.openTurn || this.state.status === 'closed' || this.closing || this.retiring) return false
     // A user correction runs first; the results follow at the next settle point.
     if (this.pendingInterrupt) return false
+    // Never into the provider session a fresh request replaces. In the fresh one they
+    // follow the host's first input; with a seed and no input waiting they may start it.
+    if (this.freshPending) return false
+    if (this.freshAwaitingTurn && (this.armedSeed === undefined || this.userInputWaiting())) return false
     if (this.handoffs >= this.config.policy.limits.maxSettleHandoffs) return false
     // Past a background cap the results wait for the user's next turn.
     if (this.autonomyCapped()) return false
@@ -976,10 +1147,19 @@ export class ActiveSession {
     if (this.state.phase === 'background') this.timers.arm('stall', this.config.policy.limits.stallMs, () => void this.retire('stalled', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'stalled' }))
   }
 
-  /** The entries of `changes` that differ from the current configuration. */
+  /**
+   * The entries of `changes` that differ from the current configuration. A
+   * fresh provider session differs while there is provider history to drop.
+   */
   private differences(changes: Record<string, unknown>): Record<string, unknown> {
     const current = this.config as unknown as Record<string, unknown>
-    return Object.fromEntries(Object.entries(changes).filter(([key, value]) => !sameValue(current[key], value)))
+    // An already fresh session still takes a new seed for its first turn.
+    const seed = changes.freshSeed
+    const fresh = changes.providerSession === FRESH_PROVIDER_SESSION
+      && (this.hasProviderHistory || (typeof seed === 'string' && seed !== this.armedSeed))
+    return Object.fromEntries(Object.entries(changes).filter(([key, value]) => key === 'providerSession' || key === 'freshSeed'
+      ? fresh
+      : !sameValue(current[key], value)))
   }
 
   /**
@@ -988,19 +1168,21 @@ export class ActiveSession {
    * (which retires a live process), or undefined when nothing was applied.
    */
   private applyPending(): Promise<void> | undefined {
-    if (!this.pendingDeferred || this.state.status === 'closed' || this.configBlocked) return undefined
     const pending = this.pendingDeferred
+    if (!pending || this.state.status === 'closed' || this.blockedFor(pending)) return undefined
     this.pendingDeferred = null
     const changes = this.differences(pending)
     if (Object.keys(changes).length === 0) {
       this.commit([{ type: 'session.updated', changes: pending, outcome: 'superseded', reason: 'unchanged' }])
-      return undefined
+      // The session had no provider history left to drop: held inputs go to it as they are.
+      return this.freshQueue.length > 0 ? this.releaseFreshQueue() : undefined
     }
     return this.applyChanges(changes)
   }
 
   private async applyChanges(changes: Record<string, unknown>): Promise<void> {
-    const next = changes as { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicy }
+    const next = changes as SessionChanges
+    const fresh = next.providerSession === FRESH_PROVIDER_SESSION
     this.config = {
       ...this.config,
       ...(next.model !== undefined ? { model: next.model } : {}),
@@ -1008,19 +1190,32 @@ export class ActiveSession {
       ...(next.systemPrompt !== undefined ? { systemPrompt: next.systemPrompt } : {}),
       ...(next.policy !== undefined ? { policy: next.policy } : {}),
     }
+    // A fresh request also forgets the provider session to resume (folded from this event).
     this.commit([{ type: 'session.updated', changes, outcome: 'applied' }])
-    // Provider flags are fixed at spawn: the next turn starts a new process with the new config.
-    if (this.processAlive && !this.retiring) {
-      await this.retire('config_change', this.idleTeardown('config_change'))
-      // Results owed to the agent go to the new process.
-      this.maybeDeliverDelegatedResults()
+    if (fresh) {
+      // A new provider session reports its usage from zero, and its first turn is the host's
+      // (or, with a seed, whatever starts it). The applied event armed the latest seed.
+      this.baseline = FRESH_BASELINE
+      this.freshAwaitingTurn = true
+      this.seedFallback = null
+      // A process already being retired for another reason belongs to the old provider session too.
+      if (this.retiring && this.driver) this.liveGeneration = null
     }
+    // Provider flags are fixed at spawn: the next turn starts a new process with the new config.
+    const retired = this.processAlive && !this.retiring
+    if (retired) await this.retire(fresh ? 'fresh_session' : 'config_change', this.idleTeardown(fresh ? 'fresh_session' : 'config_change'))
+    // Inputs sent while the request was pending start the fresh provider session.
+    await this.releaseFreshQueue()
+    // Results owed to the agent go to the new process (after a fresh request: first only
+    // with a seed and no host input waiting, otherwise after the host's first turn).
+    if (retired || fresh) this.maybeDeliverDelegatedResults()
   }
 
+  /** Inputs Core held while a turn ran were sent before any fresh request: they go to this provider session. */
   private async releaseHeldInput(): Promise<void> {
     if (this.state.openTurn) return
     const next = this.interruptQueue.shift() ?? this.heldInputs.shift()
-    if (next) await this.deliver(next.delivery === 'interrupt' ? { ...next, delivery: 'queue' } : next).catch(() => undefined)
+    if (next) await this.deliverToProvider(next.delivery === 'interrupt' ? { ...next, delivery: 'queue' } : next).catch(() => undefined)
   }
 
   private forgetPendingInterrupt(inputIds: readonly string[]): void {
@@ -1050,8 +1245,13 @@ export class ActiveSession {
         bodies.push(...this.output.drainSubagent(node.subagentId))
       }
     }
+    // Inputs held for a fresh provider session never reached this process: they outlive it,
+    // unless the session or the host ends.
+    const heldForFresh = new Set(teardown.final ? [] : this.freshQueue.map((input) => input.inputId))
+    if (teardown.final) this.freshQueue.length = 0
+    this.freshCutTurnId = null
     for (const input of Object.values(this.state.inputs)) {
-      if (teardown.keepInputIds?.has(input.inputId)) continue
+      if (teardown.keepInputIds?.has(input.inputId) || heldForFresh.has(input.inputId)) continue
       if (input.state === 'started' && teardown.completeStarted) {
         bodies.push({ type: 'input.state', inputId: input.inputId, state: 'completed', ...(input.turnId ? { turnId: input.turnId } : {}) })
         continue

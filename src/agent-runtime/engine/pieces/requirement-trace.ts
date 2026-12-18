@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process'
 import { lstatSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import { changeDirectory, scanTags, TEST_FILE, touchedRequirements, traceSpecs, type SpecTraceReport, type TraceTest } from '../../../pipeline/spec-trace.js'
+import { changeDirectory, NON_TEST_EXTENSION, scanTags, TEST_FILE, touchedRequirements, traceSpecs, type SpecTraceReport, type TraceTest } from '../../../pipeline/spec-trace.js'
 import { pipelineStateDirectory, type PipelineContext, type VerificationReceipt } from '../../../pipeline/pipeline-state.js'
-import { repositoryChanges, repositoryHead, type RepositoryChangeSet } from '../../change-scope.js'
+import { changeManifest, repositoryChanges, repositoryHead, type RepositoryChangeSet } from '../../change-scope.js'
 import { commandReachesTest, TEST_FILE_PATTERN } from '../../compact/test-reachability.js'
 import { artifactPath, DEFAULT_PROJECT_CONFIG } from '../../openspec.js'
 import { EngineError, type JsonObject, type JsonValue, type Piece, type PieceExecutionContext, type PieceResult } from '../contracts.js'
@@ -96,10 +96,10 @@ export interface RequirementTrace {
 /** A test file by the tracer's own shapes or the broader directory shapes (`tests/…`, `__tests__/…`). */
 export function isTestPath(file: string): boolean {
   if (TEST_FILE.test(file)) return true
-  // The broad shapes also match data and documents (`openspec/specs/x/spec.md`, `tests/fixtures/a.json`): only source files count.
-  return TEST_FILE_PATTERN.test(file) && SOURCE_FILE.test(file) && !/^(?:openspec|\.specrails)\//.test(file)
+  // The broad shapes also match data and documents (`openspec/specs/x/spec.md`, `tests/fixtures/a.json`): those never count.
+  // Any other file with an extension does, in whatever language (`tests/suite.lua`): the tracer reads its tags the same way.
+  return TEST_FILE_PATTERN.test(file) && /\.[A-Za-z0-9]+$/.test(file) && !NON_TEST_EXTENSION.test(file) && !/^(?:openspec|\.specrails)\//.test(file)
 }
-const SOURCE_FILE = /\.(?:[cm]?[jt]sx?|py|rs|go|rb|java|kts?|cs|swift|php|exs?|sh|bats|scala|dart|c|cc|cpp|m)$/i
 
 function gitEnv(): NodeJS.ProcessEnv {
   // An inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE must not redirect the inspection.
@@ -324,6 +324,7 @@ export function requirementTracePiece(bindings: PieceDependencyProvider): Piece 
 
       // 3. What the candidate did to existing tests, and whether it stayed inside the plan's declared scope.
       let sets: RepositoryChangeSet[] | undefined
+      let bases: Record<string, string> = {}
       let changes: ChangedTests = { deleted: [], renamed: [], weakened: [], notAnalysed: [], limited: false }
       try {
         // The default OpenSpec project file the workflow tool scaffolds is not part of the change (as in derive-change).
@@ -332,6 +333,7 @@ export function requirementTracePiece(bindings: PieceDependencyProvider): Piece 
           try { return readFileSync(artifactPath(root, file.path), 'utf8') === DEFAULT_PROJECT_CONFIG } catch { return false }
         }
         const measured = measureChanges(deps.context, change)
+        bases = measured.bases
         sets = measured.sets.map(set => set.repositoryId === deps.context.artifactRepositoryId ? { ...set, files: set.files.filter(file => !scaffold(file)) } : set)
         changes = changedTests(deps, sets, measured.bases, context.signal)
         if (sets.some(set => set.truncated || set.files.some(file => file.path.endsWith('/')))) incomplete.add('changes-truncated')
@@ -340,14 +342,39 @@ export function requirementTracePiece(bindings: PieceDependencyProvider): Piece 
         if (error instanceof EngineError) throw error
         incomplete.add('changes-unavailable')
       }
-      const changedFiles = sets ? new Set(sets.flatMap(set => set.files.filter(file => file.status !== 'deleted').map(file => set.repositoryId + '\0' + file.path))) : undefined
-      const unknownTags = report.untagged.map(tag => ({ tag: tag.tag, file: label({ repositoryId: tag.repositoryId, path: tag.file }), line: tag.line, changed: changedFiles ? changedFiles.has(tag.repositoryId + '\0' + tag.file) : null }))
+      const changedFiles = sets ? new Map(sets.flatMap(set => set.files.filter(file => file.status !== 'deleted').map(file => [set.repositoryId + '\0' + file.path, file.status] as const))) : undefined
+      // A tag is the change's own when the change wrote it. In a file the change only modified, a tag the
+      // base already carried is older than the change: a project that keeps its tests in one large file
+      // would otherwise have every stale tag in it counted against each change that adds a test there.
+      const older = new Map<string, Map<string, number>>()
+      const writtenByChange = (tag: { repositoryId: string; file: string; tag: string }): boolean | null => {
+        if (!changedFiles) return null
+        const key = tag.repositoryId + '\0' + tag.file, status = changedFiles.get(key)
+        if (status === undefined) return false
+        if (status !== 'modified') return true
+        let left = older.get(key)
+        if (!left) {
+          left = new Map()
+          const repository = deps.context.repositories.find(item => item.id === tag.repositoryId), base = bases[tag.repositoryId]
+          const before = repository && base ? baseContent(repository.path, base, tag.file) : undefined
+          // The base cannot be read: the tag is counted as the change's, as before.
+          if (before !== undefined) for (const found of scanTags(before)) left.set(found.tag, (left.get(found.tag) ?? 0) + 1)
+          older.set(key, left)
+        }
+        const remaining = left.get(tag.tag) ?? 0
+        if (remaining <= 0) return true
+        left.set(tag.tag, remaining - 1)
+        return false
+      }
+      const unknownTags = [...report.untagged].sort((left, right) => left.line - right.line)
+        .map(tag => ({ tag: tag.tag, file: label({ repositoryId: tag.repositoryId, path: tag.file }), line: tag.line, changed: writtenByChange(tag) }))
         .sort((left, right) => Number(right.changed === true) - Number(left.changed === true))
       const unknownChanged = unknownTags.filter(tag => tag.changed === true).length
       let design: string | undefined
       try { design = readFileSync(path.join(changeDirectory(root, change) ?? root, 'design.md'), 'utf8') } catch { /* no design: no declared scope */ }
       const declared = design !== undefined && blastRadiusSection(design) !== undefined
-      const outside = declared && sets ? blastRadiusCoverage(design!, sets.flatMap(set => set.files.filter(file => !file.path.endsWith('/')).map(file => ({ repositoryId: set.repositoryId, path: file.path }))), multiple).unexplained.map(label) : []
+      // The same manifest the deriver was given: a directory it folded may stand for its files in the design.
+      const outside = declared && sets ? blastRadiusCoverage(design!, sets.flatMap(set => set.files.filter(file => !file.path.endsWith('/')).map(file => ({ repositoryId: set.repositoryId, path: file.path }))), multiple, changeManifest(sets).directories).unexplained.map(label) : []
 
       // 4. One typed status. A truncated scan cannot prove a gap, so it wins over `gaps`.
       const gaps = untested.length + hollow.length + unknownChanged + undemonstrated.length

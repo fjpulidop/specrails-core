@@ -23,7 +23,7 @@ import { PAUSE_REASON } from './engine/steering/inbox.js'
 import { SESSION_EVENT_TYPES, SESSION_UPDATE_OUTCOMES } from './session/domain/events.js'
 import { SUBAGENT_DESCRIPTION_CAP, TOOL_INPUT_CAP } from './session/domain/payload-caps.js'
 import { DEFAULT_LIMITS } from './session/domain/policy.js'
-import { SESSION_DELIVERIES, SESSION_HOST_CAPABILITIES, SESSION_PROTOCOL_VERSIONS, validatorFor } from './session/host/protocol.js'
+import { SESSION_DELIVERIES, SESSION_HOST_CAPABILITIES, SESSION_PROTOCOL_VERSIONS, SESSION_PROVIDER_SESSION_REQUESTS, validatorFor } from './session/host/protocol.js'
 import { MACHINE_SLOT_SCOPE, MAX_SLOT_CAPACITY, SLOTS_ROOT_ENV, SLOT_CLASS_FILE, SLOT_HELD_ENV, SLOT_LABEL_ENV, SLOT_SCOPE_ENV } from './execution-slots.js'
 import { SLOT_EXIT_CODES } from './slot-cli.js'
 
@@ -33,7 +33,7 @@ const contract = JSON.parse(readFileSync(new URL('../../integration-contract.jso
 
 describe('Desktop integration contract', () => {
   it('matches the runtime identity and ordered implementation phases', () => {
-    expect(contract.schemaVersion).toBe('5.23')
+    expect(contract.schemaVersion).toBe('5.27')
     expect(contract.agentRuntime.apiVersion).toBe(RUNTIME_API_VERSION)
     expect(contract.agentRuntime.workflowVersion).toBe(CORE_WORKFLOW_VERSION)
     expect(contract.agentRuntime.instructionsVersion).toBe(String(ROLE_INSTRUCTIONS_VERSION))
@@ -77,7 +77,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents structured question options as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.23')
+    expect(contract.schemaVersion).toBe('5.27')
     expect(contract.agentRuntime.questionOptions).toMatchObject({ version: 1, capability: 'questionOptions' })
     expect(contract.agentRuntime.questionOptions.answer).toContain('--option')
     expect(contract.agentRuntime.questionOptions.reject).toContain('--reject')
@@ -97,7 +97,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents fork route overrides as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.23')
+    expect(contract.schemaVersion).toBe('5.27')
     expect(contract.agentRuntime.forkRouteOverrides).toMatchObject({ version: 1, capability: 'forkRouteOverrides' })
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('runtime fork')
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('--route-overrides')
@@ -109,7 +109,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents effort mode as an additive capability the runtime advertises (contract 5.20)', async () => {
-    expect(contract.schemaVersion).toBe('5.23')
+    expect(contract.schemaVersion).toBe('5.27')
     expect(contract.agentRuntime.effortPreference).toMatchObject({ version: 1, capability: 'effortPreference' })
     expect(contract.agentRuntime.effortPreference.field).toContain("'preference' | 'required'")
     expect(contract.agentRuntime.effortPreference.evidence).toContain('appliedEffort')
@@ -132,6 +132,40 @@ describe('Desktop integration contract', () => {
     const messages: unknown[] = []
     expect(await runRuntimeCommand({}, ['api'], value => messages.push(value))).toBe(0)
     expect((messages[0] as { capabilities: Record<string, unknown> }).capabilities.slots).toBe(1)
+  })
+
+  it('documents consumption by agent with one token meaning for every provider (contract 5.26)', () => {
+    const consumption = contract.agentRuntime.sessions.consumption
+    for (const fragment of ['usage.allAgents', 'subagent.usage consumed', 'subagent.usage context', 'fresh input only', 'never estimated', 'subagents[].consumed']) expect(consumption).toContain(fragment)
+    expect(contract.agentRuntime.sessions.eventTypes).toContain('subagent.usage')
+  })
+
+  it('documents a provider outage as a typed turn failure and a provider_unavailable run (contract 5.25)', () => {
+    const sessions = contract.agentRuntime.sessions
+    for (const fragment of ["turn.completed failure", "{kind: 'provider_unavailable', network: boolean}", 'every driver', 'provider.retrying']) expect(sessions.turnFailure).toContain(fragment)
+    const failures = JSON.stringify(contract)
+    expect(failures).toContain("Since 5.25 a provider CLI that cannot reach its API is provider_unavailable too")
+    expect(failures).toContain('never are')
+  })
+
+  it('documents fresh provider sessions and their seed as an additive capability the host and the runtime advertise (contract 5.24)', async () => {
+    const sessions = contract.agentRuntime.sessions
+    expect(SESSION_HOST_CAPABILITIES.sessionFreshProvider).toBe(1)
+    expect(sessions.capabilities).toContain('sessionFreshProvider')
+    expect(sessions.providerSessionRequests).toEqual([...SESSION_PROVIDER_SESSION_REQUESTS])
+    for (const fragment of ["providerSession: 'fresh'", 'freshSeed?', 'reason: fresh_session', 'outcome: deferred', 'outcome: applied', 'snapshot.pendingUpdate', 'session.provider-ref', 'subagents.settled']) expect(sessions.freshProviderSession).toContain(fragment)
+    for (const fragment of ['notice.seed {inputId, chars}', 'snapshot.pendingUpdate.freshSeed', 'snapshot.freshSeed', 'latest seed']) expect(sessions.freshSeed).toContain(fragment)
+    expect(sessions.eventTypes).toContain('notice.seed')
+    const update = validatorFor('session.update')!
+    expect(update({ sessionId: 's', providerSession: 'fresh' })).toBe(true)
+    expect(update({ sessionId: 's', providerSession: 'fresh', freshSeed: 'handoff', systemPrompt: 'v2', model: 'm' })).toBe(true)
+    expect(update({ sessionId: 's', providerSession: 'resume' })).toBe(false)
+    expect(update({ sessionId: 's', freshSeed: 'handoff', model: 'm' })).toBe(false)
+    expect(update({ sessionId: 's', providerSession: 'fresh', freshSeed: '' })).toBe(false)
+    const messages: unknown[] = []
+    expect(await runRuntimeCommand({}, ['api'], value => messages.push(value))).toBe(0)
+    expect((messages[0] as { capabilities: Record<string, unknown> }).capabilities.sessionFreshProvider).toBe(1)
+    expect(readFileSync(new URL('../../docs/agent-sessions/protocol.md', import.meta.url), 'utf8')).toContain('### Fresh provider session')
   })
 
   it('covers every machine operation exactly once and classifies presentation separately', () => {

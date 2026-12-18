@@ -1,4 +1,4 @@
-import type { ContextUsage, SubagentPhase } from '../../domain/types.js'
+import type { ContextUsage, SubagentPhase, TokenCounts } from '../../domain/types.js'
 import type { DriverEvent } from '../../ports.js'
 import { claudeRateLimit } from '../../../provider-rate-limits.js'
 
@@ -78,6 +78,14 @@ export class ClaudeTranslator {
   private messageModel: string | null = null
   private contextTokens: number | null = null
   private compacted = false
+  /**
+   * Per sub-agent, the prompt side of each of its provider requests, by message
+   * id: the CLI repeats a message once per content block, so a request counts once.
+   */
+  private readonly subagentRequests = new Map<string, Map<string, { input: number; cacheRead: number; cacheWrite: number }>>()
+  private readonly subagentModel = new Map<string, string>()
+  /** Context window per model, from every `result.modelUsage` seen. */
+  private readonly modelWindows = new Map<string, number>()
 
   /** The driver wrote this input; its receipts and replays belong to us. */
   noteInput(inputId: string): void { this.written.add(inputId) }
@@ -130,18 +138,24 @@ export class ClaudeTranslator {
         this.contextTokens = null
         this.compacted = true
         return []
+      case 'api_retry': {
+        // The CLI retries a failed API request on its own: `attempt` of `max_retries`, after
+        // `retry_delay_ms`. No HTTP status means no response at all (DNS, refused, timed out).
+        const status = num(frame.error_status)
+        const category = str(frame.error)
+        const cause = status !== undefined && status !== null ? `HTTP ${status}${category && category !== 'unknown' ? ` ${category}` : ''}` : 'no HTTP response'
+        const attempt = num(frame.attempt)
+        const max = num(frame.max_retries)
+        const delay = num(frame.retry_delay_ms)
+        const retry = attempt !== undefined ? `; retry ${attempt}${max !== undefined ? ` of ${max}` : ''}${delay !== undefined ? ` in ${Math.max(1, Math.round(delay / 1000))} s` : ''}` : ''
+        return [{ kind: 'diagnostic', level: 'warning', code: 'provider.retrying', message: `Provider API request failed (${cause})${retry}` }]
+      }
       case 'task_started': return this.taskStarted(frame)
       case 'task_progress': {
         const taskId = str(frame.task_id)
         const usage = frame.usage as Frame | undefined
         if (!taskId || !this.taskPhase.has(taskId)) return []
-        return [{
-          kind: 'subagent.usage',
-          subagentId: taskId,
-          usage: { totalTokens: num(usage?.total_tokens) ?? null },
-          ...(num(usage?.tool_uses) !== undefined ? { toolUses: num(usage?.tool_uses)! } : {}),
-          ...(num(usage?.duration_ms) !== undefined ? { durationMs: num(usage?.duration_ms)! } : {}),
-        }]
+        return [this.subagentUsage(taskId, usage)]
       }
       case 'task_updated': {
         const taskId = str(frame.task_id)
@@ -155,7 +169,7 @@ export class ClaudeTranslator {
         const usage = frame.usage as Frame | undefined
         const summary = str(frame.summary)
         return [
-          ...(usage ? [{ kind: 'subagent.usage' as const, subagentId: taskId, usage: { totalTokens: num(usage.total_tokens) ?? null }, ...(num(usage.tool_uses) !== undefined ? { toolUses: num(usage.tool_uses)! } : {}), ...(num(usage.duration_ms) !== undefined ? { durationMs: num(usage.duration_ms)! } : {}) }] : []),
+          ...(usage ? [this.subagentUsage(taskId, usage)] : []),
           ...(status === 'completed' && summary ? [{ kind: 'subagent.result' as const, subagentId: taskId, summary }] : []),
           ...(status ? this.phase(taskId, status) : []),
         ]
@@ -191,6 +205,65 @@ export class ClaudeTranslator {
     }]
   }
 
+  /**
+   * A sub-agent's progress: the CLI's `total_tokens` (the size of its
+   * conversation so far, which is also how full its own context window is) plus
+   * what its streamed requests itemize (5.26). Streamed messages carry their
+   * final prompt usage but a partial output count, so output stays unreported
+   * per sub-agent; the turn's `allAgents` holds the exact total.
+   */
+  private subagentUsage(taskId: string, usage: Frame | undefined): DriverEvent {
+    const totalTokens = num(usage?.total_tokens) ?? null
+    const requests = this.subagentRequests.get(taskId)
+    let consumed: TokenCounts | undefined
+    if (requests && requests.size > 0) {
+      let input = 0, cacheRead = 0, cacheWrite = 0
+      for (const request of requests.values()) { input += request.input; cacheRead += request.cacheRead; cacheWrite += request.cacheWrite }
+      consumed = { inputTokens: input, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, outputTokens: null }
+    }
+    const model = this.subagentModel.get(taskId) ?? null
+    const windowTokens = model ? this.windowOf(model) : null
+    const context: ContextUsage | undefined = totalTokens !== null && totalTokens > 0 ? { usedTokens: totalTokens, windowTokens, model } : undefined
+    return {
+      kind: 'subagent.usage',
+      subagentId: taskId,
+      usage: { totalTokens },
+      ...(num(usage?.tool_uses) !== undefined ? { toolUses: num(usage?.tool_uses)! } : {}),
+      ...(num(usage?.duration_ms) !== undefined ? { durationMs: num(usage?.duration_ms)! } : {}),
+      ...(consumed ? { consumed } : {}),
+      ...(context ? { context } : {}),
+    }
+  }
+
+  /** A model's context window: as `modelUsage` reported it, else the `[1m]` variant's 1M, else unknown. */
+  private windowOf(model: string): number | null {
+    const known = this.modelWindows.get(model)
+    if (known !== undefined) return known
+    if (model.endsWith(ONE_MILLION_SUFFIX)) return 1_000_000
+    // The `[1m]` main model is reported under its plain id in assistant messages.
+    if (this.initModel?.endsWith(ONE_MILLION_SUFFIX) && this.initModel.slice(0, -ONE_MILLION_SUFFIX.length) === model) return 1_000_000
+    return null
+  }
+
+  /** The prompt side of one streamed sub-agent request (repeated messages count once). */
+  private noteSubagentRequest(taskId: string, message: Frame | undefined): void {
+    const usage = message?.usage as Frame | undefined
+    const id = str(message?.id)
+    if (!usage || !id) return
+    const input = num(usage.input_tokens) ?? 0
+    const cacheRead = num(usage.cache_read_input_tokens) ?? 0
+    const cacheWrite = num(usage.cache_creation_input_tokens) ?? 0
+    if (input + cacheRead + cacheWrite <= 0) return
+    const model = str(message?.model)
+    if (model) this.subagentModel.set(taskId, model)
+    let requests = this.subagentRequests.get(taskId)
+    if (!requests) { requests = new Map(); this.subagentRequests.set(taskId, requests) }
+    const seen = requests.get(id)
+    requests.set(id, seen
+      ? { input: Math.max(seen.input, input), cacheRead: Math.max(seen.cacheRead, cacheRead), cacheWrite: Math.max(seen.cacheWrite, cacheWrite) }
+      : { input, cacheRead, cacheWrite })
+  }
+
   private phase(taskId: string, status: string): DriverEvent[] {
     const phase = TASK_PHASE[status]
     if (!phase || !this.taskPhase.has(taskId) || this.taskPhase.get(taskId) === phase) return []
@@ -224,6 +297,7 @@ export class ClaudeTranslator {
     const owner = this.ownerOf(frame)
     if (owner === undefined) return this.unknown('assistant:unattributed-parent')
     if (owner === null && frame.isSidechain !== true) this.noteContext(frame.message as Frame | undefined)
+    else if (owner !== null) this.noteSubagentRequest(owner, frame.message as Frame | undefined)
     const content = ((frame.message as Frame | undefined)?.content ?? []) as Frame[]
     const events: DriverEvent[] = []
     for (const block of Array.isArray(content) ? content : []) {
@@ -300,6 +374,10 @@ export class ClaudeTranslator {
     const usage = frame.usage as Frame | undefined
     const modelUsage = frame.modelUsage as Frame | undefined
     const context = this.context(modelUsage)
+    const allAgents = this.allAgents(modelUsage)
+    // The turn's model is the main agent's (the init model), not whichever key `modelUsage` lists
+    // first: the CLI also bills auxiliary calls (a small model for titles, hooks or summaries).
+    const mainModel = modelUsage ? contextWindow(modelUsage, this.initModel, this.messageModel).model ?? Object.keys(modelUsage)[0] ?? null : null
     return [{
       kind: 'turn.completed',
       status: interrupted ? 'stopped' : failed ? 'failed' : 'completed',
@@ -311,10 +389,45 @@ export class ClaudeTranslator {
         outputTokens: num(usage?.output_tokens) ?? null,
         cacheReadTokens: num(usage?.cache_read_input_tokens) ?? null,
         cacheWriteTokens: num(usage?.cache_creation_input_tokens) ?? null,
-        model: modelUsage ? Object.keys(modelUsage)[0] ?? null : null,
+        model: mainModel,
+        ...(allAgents ? { allAgents } : {}),
       },
       ...(context ? { context } : {}),
     }]
+  }
+
+  /**
+   * `modelUsage` is the session's cumulative usage per model — the main agent,
+   * its sub-agents and the CLI's auxiliary calls, across `--resume` — so its sum
+   * is the session-cumulative total of every agent (Core turns it into a delta).
+   * Also remembers each model's context window for the sub-agents.
+   */
+  private allAgents(modelUsage: Frame | undefined): TokenCounts | null {
+    const entries = Object.entries(modelUsage ?? {}).filter(([, value]) => value && typeof value === 'object') as Array<[string, Frame]>
+    if (entries.length === 0) return null
+    const totals = { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }
+    const seen = { inputTokens: false, cacheReadTokens: false, cacheWriteTokens: false, outputTokens: false }
+    const add = (key: keyof typeof totals, value: unknown) => {
+      const n = num(value)
+      if (n === undefined || n < 0) return
+      totals[key] += n
+      seen[key] = true
+    }
+    for (const [model, value] of entries) {
+      const window = num(value.contextWindow)
+      if (window !== undefined && window > 0) this.modelWindows.set(model, window)
+      add('inputTokens', value.inputTokens)
+      add('cacheReadTokens', value.cacheReadInputTokens)
+      add('cacheWriteTokens', value.cacheCreationInputTokens)
+      add('outputTokens', value.outputTokens)
+    }
+    if (!Object.values(seen).some(Boolean)) return null
+    return {
+      inputTokens: seen.inputTokens ? totals.inputTokens : null,
+      cacheReadTokens: seen.cacheReadTokens ? totals.cacheReadTokens : null,
+      cacheWriteTokens: seen.cacheWriteTokens ? totals.cacheWriteTokens : null,
+      outputTokens: seen.outputTokens ? totals.outputTokens : null,
+    }
   }
 
   private unknown(code: string): DriverEvent[] {

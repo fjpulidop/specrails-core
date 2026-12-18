@@ -118,6 +118,19 @@ describe('requirement-trace piece', () => {
     expect(result.output.requirements).toMatchObject({ tagged: 2, testsNotAnalysed: 2 })
   })
 
+  it('finds the tags of a suite in a language it has no name shape for: no gap, and it says it could not analyse them', async () => {
+    const w = workspace()
+    w.put('app/tests/suite.lua', '-- spec: search/page-size\nfunction test_page_size()\n  assert(#page() == 25)\nend\n\n-- spec: search/sort-order\nfunction test_sort_order()\n  assert(sorted())\nend\n')
+    const result = await trace(w)
+    expect(result.outcome).toBe('clean')
+    expect(result.output.requirements).toMatchObject({ touched: 2, tagged: 2, untested: [], testsNotAnalysed: 2 })
+    expect(result.output.summary).toContain('2/2 requirements')
+    // The script that runs the suite names no test file, so its passing run reaches the suite.
+    const receipt = await trace(w, { mode: 'receipt' }, { commands: [{ ...command(w, []), command: 'tools/test.sh', args: [] }] })
+    expect(receipt.output.demonstrated).toEqual([{ id: 'search/page-size', tests: 1 }, { id: 'search/sort-order', tests: 1 }])
+    expect(receipt.outcome).toBe('clean')
+  })
+
   it('reports a requirement a [human] task names separately and never as a gap', async () => {
     const w = workspace()
     w.put('src/search.test.ts', "// spec: search/sort-order\nit('sorts', () => { expect(sort()).toEqual([1, 2]) })\n")
@@ -170,6 +183,24 @@ describe('requirement-trace piece', () => {
     expect([...humanOnlyRequirements('- [ ] 1. [human] Check [spec:search/page-size] by eye\n', ids).keys()]).toEqual(['search/page-size'])
     expect([...humanOnlyRequirements('- [ ] [human] Check search/page.\n', ids).keys()]).toEqual(['search/page'])
     expect(humanOnlyRequirements('- [ ] 1. Check search/page-size by eye\n- [ ] 2. [human] Look at the page size\n', ids).size).toBe(0)
+  })
+
+  it('counts a stale tag against the change only when the change wrote it: one the base already carried is older, even in a file the change modified', async () => {
+    // A project that keeps its tests in one large file: two stale tags were there before this change.
+    const LEGACY = "it('[spec:search/gone] old', () => { expect(1).toBe(1) })\n// spec: search/also-gone\nit('older', () => { expect(1).toBe(1) })\n"
+    const w = workspace({ app: { 'src/search.test.ts': LEGACY } })
+    // The change adds its tagged test to that file and nothing else: the trace is clean, the old tags only reported.
+    w.put('src/search.test.ts', LEGACY + TAGGED)
+    const clean = await trace(w)
+    expect(clean.outcome).toBe('clean')
+    expect(clean.output.counts).toMatchObject({ unknownTags: 2, unknownTagsChanged: 0 })
+    expect(clean.output.unknownTags.map(tag => tag.changed)).toEqual([false, false])
+    // A typo the change itself writes is the change's, and so is one more copy of an old stale tag.
+    w.put('src/search.test.ts', LEGACY + TAGGED + "it('[spec:search/page-sise] typo', () => { expect(1).toBe(1) })\nit('[spec:search/gone] again', () => { expect(1).toBe(1) })\n")
+    const gaps = await trace(w)
+    expect(gaps.outcome).toBe('gaps')
+    expect(gaps.output.counts).toMatchObject({ unknownTags: 4, unknownTagsChanged: 2 })
+    expect(gaps.output.unknownTags.filter(tag => tag.changed === true).map(tag => tag.tag).sort()).toEqual(['search/gone', 'search/page-sise'])
   })
 
   it('flags a tag in a changed test that cites a requirement that does not exist, and only reports old ones', async () => {
@@ -360,7 +391,7 @@ describe('requirement-trace piece', () => {
 
 describe('isTestPath', () => {
   it('accepts test sources and rejects specs, fixtures and documents under test-like directories', () => {
-    for (const file of ['src/a.test.ts', 'tests/test_a.py', 'pkg/a_test.go', 'tests/paging.rs', 'src/__tests__/a.js', 'spec/a_spec.rb']) expect(isTestPath(file), file).toBe(true)
-    for (const file of ['openspec/specs/search/spec.md', 'tests/fixtures/data.json', 'docs/test.md', 'src/search.ts', 'openspec/specs/tests/helper.py']) expect(isTestPath(file), file).toBe(false)
+    for (const file of ['src/a.test.ts', 'tests/test_a.py', 'pkg/a_test.go', 'tests/paging.rs', 'src/__tests__/a.js', 'spec/a_spec.rb', 'app/tests/suite.lua', 'test/all.nim', 'tests/run.zig']) expect(isTestPath(file), file).toBe(true)
+    for (const file of ['openspec/specs/search/spec.md', 'tests/fixtures/data.json', 'docs/test.md', 'src/search.ts', 'openspec/specs/tests/helper.py', 'tests/expected.snap', 'tests/shot.png', 'tests/Makefile', 'tests/level.tscn']) expect(isTestPath(file), file).toBe(false)
   })
 })

@@ -13,6 +13,13 @@ export type TurnStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'inter
  * `interrupt`: cut the running turn and run this input next (like `queue` when idle).
  */
 export type InputDelivery = 'queue' | 'steer' | 'interrupt'
+/**
+ * `session.update { providerSession: 'fresh' }`: the next turn starts a new
+ * provider session, without resume and without the provider's history. It is
+ * a request, not configuration: hosts send it only when they want the reset.
+ */
+export type ProviderSessionRequest = 'fresh'
+export const FRESH_PROVIDER_SESSION: ProviderSessionRequest = 'fresh'
 export type InputState = 'accepted' | 'queued' | 'started' | 'completed' | 'rejected' | 'interrupted'
 export type SubagentKind = 'foreground' | 'background'
 export type SubagentPhase = 'running' | 'idle' | 'failed' | 'stopped' | 'killed' | 'interrupted'
@@ -31,7 +38,33 @@ export interface Usage {
   /** True when the cost was derived from a rate card instead of billed by the provider. */
   costEstimated: boolean
   model: string | null
+  /**
+   * Every request the provider process made during the turn — the main agent,
+   * its native sub-agents and the CLI's auxiliary calls — when the provider
+   * reports that total (contract 5.26; Claude: the delta of `result.modelUsage`).
+   * Absent when not reported, never estimated.
+   */
+  allAgents?: TokenCounts
 }
+
+/**
+ * Tokens by kind, in one meaning for every provider (contract 5.26):
+ * `inputTokens` is fresh input only (it never includes cache reads or cache
+ * writes); output includes reasoning. `null` means "not reported", never zero.
+ */
+export interface TokenCounts {
+  inputTokens: number | null
+  cacheReadTokens: number | null
+  cacheWriteTokens: number | null
+  outputTokens: number | null
+}
+
+export const EMPTY_TOKEN_COUNTS: TokenCounts = Object.freeze({
+  inputTokens: null,
+  cacheReadTokens: null,
+  cacheWriteTokens: null,
+  outputTokens: null,
+})
 
 export const EMPTY_USAGE: Usage = Object.freeze({
   inputTokens: null,
@@ -48,6 +81,18 @@ export const EMPTY_USAGE: Usage = Object.freeze({
  * How full the main agent's context window was at the end of a turn: a
  * snapshot, not a delta. `null` means "not reported", never zero.
  */
+/**
+ * Why a failed turn failed, when Core can tell from the provider CLI's own failure
+ * sentence (contract 5.25). `provider_unavailable`: the provider's service, or the
+ * network to it, failed for a moment and the CLI's own retries are spent; nothing
+ * about the work is wrong. `network` is true when the API could not be reached or
+ * the connection dropped, false when the service answered with an error (5xx, overloaded).
+ */
+export interface TurnFailure {
+  kind: 'provider_unavailable'
+  network: boolean
+}
+
 export interface ContextUsage {
   /** Tokens of the last main-agent request (prompt incl. cache, never output summed across requests). */
   usedTokens: number | null

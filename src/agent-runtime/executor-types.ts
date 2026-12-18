@@ -92,6 +92,12 @@ export interface ExecutorCapabilities {
   observedEffort: boolean
   /** Capability `schemaOnResume`: the Codex CLI accepts `--output-schema` on `exec resume`, so a resumed turn's final reply is schema-constrained too. */
   schemaOnResume?: boolean
+  /**
+   * What `usage.costUsd` of a RESUMED invocation means. `session-cumulative`: the session's total so
+   * far, every earlier invocation included (Claude `-p --resume`), so the caller that resumed it turns
+   * it into this invocation's own cost. Absent: the invocation's own cost.
+   */
+  costOnResume?: 'session-cumulative'
 }
 export type ReviewAspectName = 'type_correctness' | 'pattern_adherence' | 'test_coverage' | 'security' | 'architectural_alignment'
 export interface RuntimeConfig {

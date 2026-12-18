@@ -17,6 +17,7 @@ It adapts to each driver's declared capabilities.
 | Sub-agent effort (`subagentRuntime.effort`, native) | not available (`policy_unenforceable`) | `agents.default_subagent_reasoning_effort` | — |
 | Reaction when sub-agents finish | the provider continues on its own (`provider-native`) | Core asks the agent to collect results (`resume-agent`, bounded) | — |
 | Steer into a running turn | yes | yes (`turn/steer`) | no |
+| Fresh provider session (`session.update { providerSession: 'fresh' }`) | next process without `--resume` | next process with `thread/start` instead of `thread/resume` | next invocation without a resume id, system prompt sent again |
 | Interrupt delivery (`capabilities.interrupt`) | `native`: `control_request interrupt`, then the input with `priority: 'now'` | `native`: `turn/interrupt`, then `turn/start` once the turn completed (Core holds the input) | `emulated`: the invocation is aborted, the input runs next and resumes the provider session |
 | Tool filtering (`policy.tools`) | yes; `read-only` is `--tools Read,Grep,Glob,ToolSearch`, plus `Agent,Task` when native sub-agents are allowed, with `Write,Edit,MultiEdit,NotebookEdit,Bash` denied so sub-agents stay read-only | no (refused) | no (refused) |
 | Billed USD | per session, cumulative; Core records per-turn deltas | none (estimated only with a host rate card) | as reported |

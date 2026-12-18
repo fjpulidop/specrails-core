@@ -9,6 +9,8 @@
  * Version 5 adds the typed cause (`code`, `nodeId`, `attempt`, `retryable`, `actor`) and the
  * stop record of every stopped run, whatever its status (`classifyStop`, capability `stopRecord`).
  */
+import { PROVIDER_UNAVAILABLE_TEXT } from '../shared/provider-outage.js'
+
 export const FAILURE_KINDS = ['tests_failed', 'provider_limit', 'provider_unavailable', 'environment', 'blocked', 'timeout', 'tool_inactivity', 'crash', 'incomplete_tasks', 'spec_invalid', 'workflow_protocol', 'unknown'] as const
 export type FailureKind = (typeof FAILURE_KINDS)[number]
 export const FAILURE_CONFIDENCE = ['high', 'low'] as const
@@ -96,12 +98,14 @@ export function isProviderLimitError(code: string, message: string): boolean {
   return code === 'provider_limit' || (code === 'provider_execution_error' && PROVIDER_LIMIT.test(message))
 }
 /**
- * The provider's service, or the network to it, failed for a moment (contract 5.17):
- * Codex's account routing discovery, a dropped stream, a 5xx or an overloaded API.
- * Only the provider CLI's own failure sentence is read, never verification output.
- * Nothing about the work is wrong; the same step can run again after a short wait.
+ * The provider's service, or the network to it, failed for a moment (contract 5.17;
+ * an unreachable API since 5.25): Codex's account routing discovery, a dropped
+ * stream, a 5xx, an overloaded API, the CLI's own "can't reach the API server".
+ * Only the provider CLI's own failure sentence is read, never verification output
+ * (see `shared/provider-outage.ts`). Nothing about the work is wrong; the same step
+ * can run again after a short wait.
  */
-export const PROVIDER_UNAVAILABLE_TEXT = /\bworkspace routing discovery (?:failed|timed out|cancelled)\b|\bstream disconnected before completion\b|\berror sending request for url\b|\bexceeded retry limit, last status: 5\d\d\b|\b(?:500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Time-?out)\b|\boverloaded_error\b|\bAPI Error: 5\d\d\b|\bConnection (?:reset|closed) by (?:peer|remote)\b|\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i
+export { PROVIDER_UNAVAILABLE_TEXT }
 /** A provider CLI's failure the classifier and executor treat as a transient outage. */
 export function isProviderUnavailableError(code: string, message: string): boolean {
   if (code === 'provider_unavailable') return true

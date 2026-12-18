@@ -49,6 +49,36 @@ function of<T extends SessionEventBody['type']>(list: SessionEventBody[], type: 
   return list.filter((event): event is Extract<SessionEventBody, { type: T }> => event.type === type)
 }
 
+describe('SessionService — failed turns (contract 5.25)', () => {
+  function failedTurn(driver: ScriptedDriverSession, inputId: string, error: string) {
+    driver.emit(
+      { kind: 'input.receipt', inputId, state: 'started' },
+      { kind: 'turn.started', trigger: 'input', inputIds: [inputId] },
+      { kind: 'turn.completed', status: 'failed', text: error, error, usage: { costUsd: null, outputTokens: 10 } },
+    )
+  }
+
+  it('types a turn the provider CLI ended because it could not reach its API', async () => {
+    const ctx = setup()
+    const { sessionId, driver } = await openAndSend(ctx)
+    failedTurn(driver, 'u1', "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)")
+    await tick()
+    expect(of(ctx.events(sessionId), 'turn.completed')[0]).toMatchObject({ status: 'failed', failure: { kind: 'provider_unavailable', network: true } })
+  })
+
+  it('types an overloaded service as an outage that is not the network, and leaves every other failure untyped', async () => {
+    const ctx = setup()
+    const { sessionId, driver } = await openAndSend(ctx)
+    failedTurn(driver, 'u1', 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}')
+    await ctx.service.send(sessionId, { inputId: 'u2', text: 'again', delivery: 'queue' })
+    failedTurn(driver, 'u2', 'Error: connect ECONNREFUSED 127.0.0.1:4173')
+    await tick()
+    const [overloaded, local] = of(ctx.events(sessionId), 'turn.completed')
+    expect(overloaded).toMatchObject({ failure: { kind: 'provider_unavailable', network: false } })
+    expect(local!.failure).toBeUndefined()
+  })
+})
+
 describe('SessionService — resident turns', () => {
   it('runs consecutive turns on one provider process and records per-turn cost deltas', async () => {
     const ctx = setup()

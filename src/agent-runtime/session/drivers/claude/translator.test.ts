@@ -71,6 +71,15 @@ describe('Claude translator context usage', () => {
     expect(done.context).toEqual({ usedTokens: 20_005, windowTokens: 200_000, model: 'claude-sonnet-4-5-20250929' })
   })
 
+  it('names the main agent\'s model for the turn, not an auxiliary model listed first in modelUsage', () => {
+    const done = run([
+      init(),
+      assistant(usage(10, 8_334, 22_376, 400)),
+      result({ modelUsage: modelUsage({ 'claude-haiku-4-5-20251001': 200_000, 'claude-sonnet-4-5-20250929': 200_000 }) }),
+    ])
+    expect(done.usage.model).toBe('claude-sonnet-4-5-20250929')
+  })
+
   it('reports compaction after the last measured request as unknown usage', () => {
     const done = run([
       init(),
@@ -136,5 +145,17 @@ describe('Claude usage limits', () => {
     const translator = new ClaudeTranslator()
     const events = translator.translate({ type: 'rate_limit_event', session_id: 'sess-1', rate_limit_info: { status: 'rejected', resetsAt: 1791368400, rateLimitType: 'five_hour', unifiedWindows: { five_hour: { utilization: 1, resetsAt: 1791368400 } } } })
     expect(events).toEqual([{ kind: 'rate-limit', rateLimit: expect.objectContaining({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: new Date(1791368400_000).toISOString(), utilization: 1 }) }])
+  })
+})
+
+describe('provider request retries', () => {
+  it('reports each API retry of the CLI as provider.retrying, naming a missing response', () => {
+    const translator = new ClaudeTranslator()
+    translator.translate(init())
+    // Claude Code 2.1.x on a dropped network: no HTTP status, category unknown.
+    expect(translator.translate({ type: 'system', subtype: 'api_retry', attempt: 3, max_retries: 10, retry_delay_ms: 4800, error_status: null, error: 'unknown', session_id: 'sess-1' }))
+      .toEqual([{ kind: 'diagnostic', level: 'warning', code: 'provider.retrying', message: 'Provider API request failed (no HTTP response); retry 3 of 10 in 5 s' }])
+    expect(translator.translate({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, retry_delay_ms: 500, error_status: 529, error: 'overloaded' }))
+      .toEqual([{ kind: 'diagnostic', level: 'warning', code: 'provider.retrying', message: 'Provider API request failed (HTTP 529 overloaded); retry 1 of 10 in 1 s' }])
   })
 })

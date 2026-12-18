@@ -149,6 +149,78 @@ describe('Claude driver against recorded transcripts', () => {
   })
 })
 
+describe('Claude consumption by agent against recorded transcripts (contract 5.26)', () => {
+  it('journals each turn\'s all-agents delta and the sub-agent\'s own consumption and context', async () => {
+    const replayer = FixtureReplayer.fromFile(fixture('claude-bg-complete'))
+    const ctx = setup(replayer)
+    const { sessionId } = await ctx.service.open({ driver: 'claude', model: 'haiku', cwd: '/repo', policy: { subagents: 'enabled' } })
+    await ctx.service.send(sessionId, { inputId: 'in-1', text: 'Launch ONE background sub-agent', delivery: 'queue' })
+    await drain(replayer)
+
+    const turns = of(ctx.events(sessionId), 'turn.completed')
+    // A fresh session's first total is its own; later turns record only their delta.
+    expect(turns.map((turn) => turn.usage.allAgents)).toEqual([
+      { inputTokens: 18, cacheReadTokens: 53_117, cacheWriteTokens: 10_073, outputTokens: 360 },
+      { inputTokens: 36, cacheReadTokens: 75_105, cacheWriteTokens: 23_178, outputTokens: 773 },
+      { inputTokens: 28, cacheReadTokens: 78_703, cacheWriteTokens: 1_289, outputTokens: 368 },
+    ])
+    // Every agent together: the deltas add up to the session's last modelUsage sum.
+    const sum = turns.reduce((total, turn) => total + (turn.usage.allAgents!.cacheWriteTokens ?? 0), 0)
+    expect(sum).toBe(34_540)
+
+    const agent = ctx.service.snapshot(sessionId).subagents.ad79e3d096afc7b61!
+    expect(agent.consumed).toEqual({ inputTokens: 44, cacheReadTokens: 88_370, cacheWriteTokens: 23_336, outputTokens: null })
+    expect(agent.context).toEqual({ usedTokens: 23_482, windowTokens: 200_000, model: 'claude-haiku-4-5-20251001' })
+    const updates = of(ctx.events(sessionId), 'subagent.usage').filter((event) => event.subagentId === 'ad79e3d096afc7b61')
+    expect(updates.at(-1)?.consumed).toEqual(agent.consumed)
+  })
+
+  it('continues the all-agents baseline across --resume, like the cost', async () => {
+    const killed = FixtureReplayer.fromFile(fixture('claude-kill-bg'))
+    const resumed = FixtureReplayer.fromFile(fixture('claude-resume-after-kill'))
+    const ctx = setup(killed, resumed)
+    const { sessionId } = await ctx.service.open({ driver: 'claude', model: 'haiku', cwd: '/repo', policy: { subagents: 'enabled' } })
+    await ctx.service.send(sessionId, { inputId: 'in-1', text: 'Launch a long background agent', delivery: 'queue' })
+    await drain(killed)
+    await ctx.service.stopSubagents(sessionId)
+    await ctx.service.send(sessionId, { inputId: 'in-2', text: 'What is the status of the subagent you launched? One line.', delivery: 'queue' })
+    await drain(resumed)
+    const last = of(ctx.events(sessionId), 'turn.completed').at(-1)!
+    // modelUsage after the resume (56, 1058, 138762, 33634) minus before it (46, 840, 105864, 32760).
+    expect(last.usage.allAgents).toEqual({ inputTokens: 10, cacheReadTokens: 32_898, cacheWriteTokens: 874, outputTokens: 218 })
+  })
+})
+
+describe('Claude fresh provider session', () => {
+  it('resumes a retired process with --resume, and starts a fresh provider session without it', async () => {
+    const replayers = [0, 1, 2].map(() => FixtureReplayer.fromFile(fixture('claude-disallowed')))
+    const ctx = setup(...replayers)
+    const { sessionId } = await ctx.service.open({ driver: 'claude', model: 'haiku', cwd: '/repo', policy: { subagents: 'disabled' } })
+    const ask = async (inputId: string, replayer: FixtureReplayer) => {
+      await ctx.service.send(sessionId, { inputId, text: 'Try to use the Agent tool', delivery: 'queue' })
+      await drain(replayer)
+    }
+    await ask('in-1', replayers[0]!)
+    const ref = ctx.service.snapshot(sessionId).providerSessionRef!
+    expect(ref).toBeTruthy()
+    ctx.clock.advance(DEFAULT_LIMITS.idleMs)
+    await drain(replayers[0]!)
+    await ask('in-2', replayers[1]!)
+    const resumed = replayers[1]!.last.spec.args
+    expect(resumed.slice(resumed.indexOf('--resume'), resumed.indexOf('--resume') + 2)).toEqual(['--resume', ref])
+
+    expect(await ctx.service.update(sessionId, { providerSession: 'fresh' })).toEqual({ outcome: 'applied' })
+    expect(replayers[1]!.last.terminated).toBe(true)
+    await ask('in-3', replayers[2]!)
+    expect(replayers[2]!.last.spec.args).not.toContain('--resume')
+    const events = ctx.events(sessionId)
+    expect(of(events, 'session.process').filter((event) => event.state === 'retired').map((event) => event.reason)).toEqual(['idle', 'fresh_session'])
+    // The provider reported the session it runs; the replay reuses the recorded id.
+    expect(of(events, 'session.provider-ref')).toHaveLength(2)
+    expect(ctx.service.snapshot(sessionId).inputs['in-3']?.state).toBe('completed')
+  })
+})
+
 describe('Claude interrupt delivery (recorded on 2.1.299)', () => {
   it('stops the turn with control_request interrupt, runs the correction alone next with priority now, then the queued input', async () => {
     const replayer = FixtureReplayer.fromFile(fixture('claude-interrupt-now'))

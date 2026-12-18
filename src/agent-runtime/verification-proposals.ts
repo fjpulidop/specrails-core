@@ -21,6 +21,9 @@
 // subprocess (repository, resolved directory, executable, arguments,
 // environment); how the directory was spelled does not matter. A proposal that
 // names no environment also repeats a configured check that declares one.
+//
+// A proposal that runs a repository script with an interpreter other than the
+// one its shebang names is corrected to that interpreter (`shebangInterpreter`).
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { ACCEPTANCE_SCRIPT_TIMEOUT_MS, isHostOnlyVerificationKey, repositoryWorkingDirectory, type PipelineContext, type PipelineRepository, type VerificationCommand } from '../pipeline/pipeline-state.js'
@@ -119,6 +122,30 @@ export function runsToolchainCheck(repositoryRoot: string, command: Pick<Verific
   return args.some(arg => verbs.includes(arg)) && !args.some(arg => ['archive', 'install', 'publish', 'run', 'login', 'upload', 'exportArchive', 'clean'].includes(arg))
 }
 
+/** Interpreters a shebang may name and a proposal may be corrected to. */
+const SHEBANG_INTERPRETER = /^(?:sh|bash|zsh|dash|ksh|fish|python(?:\d+(?:\.\d+)?)?|node|ruby|php|perl)$/
+const interpreterFamily = (name: string): string => path.basename(name).replace(/^python[\d.]*$/, 'python')
+
+/**
+ * The interpreter a repository script names for itself, when a proposal runs it with another one.
+ *
+ * `bash tools/test.sh` on a script that starts `#!/bin/zsh` does not run the suite: the wrong shell
+ * stops at the first line it cannot parse, and can even exit 0 having run no test. The script says
+ * what runs it, so the proposal is corrected to that interpreter instead of failing (or passing) for
+ * a reason that has nothing to do with the change. Only a plain shebang is followed (`#!/bin/zsh`,
+ * `#!/usr/bin/env python3`); one with options, or one that names anything else, leaves the proposal as written.
+ */
+export function shebangInterpreter(repositoryRoot: string, command: Pick<VerificationCommand, 'command' | 'args' | 'cwd'>): string | undefined {
+  if (!SHEBANG_INTERPRETER.test(path.basename(command.command)) || !repositoryFile(repositoryRoot, command.cwd, command.args[0])) return undefined
+  let first: string
+  try { first = readFileSync(path.resolve(repositoryRoot, command.cwd ?? '.', command.args[0]!), 'utf8').slice(0, 256).split(/\r?\n/)[0] ?? '' } catch { return undefined }
+  const shebang = /^#!\s*(\S+)(?:\s+(\S+))?\s*$/.exec(first)
+  if (!shebang) return undefined
+  const named = path.basename(shebang[1]!) === 'env' ? shebang[2] : shebang[2] === undefined ? path.basename(shebang[1]!) : undefined
+  if (!named || !SHEBANG_INTERPRETER.test(named) || interpreterFamily(named) === interpreterFamily(command.command)) return undefined
+  return named
+}
+
 function declaresScript(directory: string, script: string): boolean {
   const file = path.join(directory, 'package.json')
   if (!existsSync(file)) return false
@@ -199,12 +226,15 @@ export function admitVerificationProposals(context: PipelineContext, planned: re
   for (const raw of proposals) {
     const repository = context.repositories.find(repo => repo.id === raw.repositoryId)
     if (!repository) continue
-    const command = normalize(raw)
-    if (namesHostVariable(command)) continue
+    const written = normalize(raw)
+    if (namesHostVariable(written)) continue
+    // Admission judges the proposal as written; what runs is the script with the interpreter it names.
+    const interpreter = shebangInterpreter(repository.path, written)
+    const command = interpreter ? { ...written, command: interpreter } : written
     if (configured.has(raw.repositoryId)) {
-      const script = packageScriptOf(command)
-      const packageScript = !!script && declaresScript(path.resolve(repository.path, command.cwd ?? '.'), script)
-      if (!packageScript && !runsRepositoryScript(repository.path, command) && !runsToolchainCheck(repository.path, command)) continue
+      const script = packageScriptOf(written)
+      const packageScript = !!script && declaresScript(path.resolve(repository.path, written.cwd ?? '.'), script)
+      if (!packageScript && !runsRepositoryScript(repository.path, written) && !runsToolchainCheck(repository.path, written)) continue
     }
     const key = planKey(repository, command)
     if (seen.has(key)) continue
@@ -212,7 +242,7 @@ export function admitVerificationProposals(context: PipelineContext, planned: re
     seen.add(key)
     // A repository script is an acceptance check (a container build, a restart): it gets the longer
     // limit. Tests and package scripts keep the ordinary default.
-    admitted.push(command.timeoutMs === undefined && runsRepositoryScript(repository.path, command) ? { ...command, timeoutMs: ACCEPTANCE_SCRIPT_TIMEOUT_MS } : command)
+    admitted.push(command.timeoutMs === undefined && runsRepositoryScript(repository.path, written) ? { ...command, timeoutMs: ACCEPTANCE_SCRIPT_TIMEOUT_MS } : command)
   }
   return admitted
 }
