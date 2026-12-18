@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { buildCliInvocation, CliExecutor, cliToolEvents, diedAtLaunch, failedBeforeWork, parseCliOutput, TRANSIENT_RETRY_DELAYS_MS } from './cli-executor.js'
+import { buildCliInvocation, CliExecutor, cliToolEvents, diedAtLaunch, failedBeforeWork, parseCliOutput, retainedStreamLine, TOOL_PAYLOAD_STRING_CHARS, TRANSIENT_RETRY_DELAYS_MS } from './cli-executor.js'
 import { AgentLimitError, limitStopOf } from './limit-stop.js'
 import { classifyStop, isProviderLimitError } from './failure-classification.js'
 import { agentProcessEnvironment, cliProcessEnvironment, runCliProcess, windowsKimiInvocation, type CliProcessRunner } from './cli-process.js'
@@ -719,4 +719,61 @@ describe('Codex structured output on a resumed turn (capability schemaOnResume)'
     expect(buildCliInvocation('codex', base, { codexSchemaFile: '/tmp/schema.json' }).args.slice(-4)).toEqual(['--output-schema', '/tmp/schema.json', 'thread-9', '-'])
     expect(buildCliInvocation('codex', base).args).not.toContain('--output-schema')
   })
+})
+
+describe('what the turn record keeps of a tool result', () => {
+  const big = 'A'.repeat(3 * 1024 * 1024)
+
+  it('cuts the bytes of a file the agent opened to their first characters and their size, and keeps what identifies the result', () => {
+    const line = JSON.stringify({ type: 'user', session_id: 's1', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', is_error: false, content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: big } }] }] } })
+    const kept = retainedStreamLine('claude', line)
+    expect(kept.length).toBeLessThan(2_000)
+    const event = JSON.parse(kept)
+    expect(event.session_id).toBe('s1')
+    expect(event.message.content[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'toolu_1', is_error: false })
+    expect(event.message.content[0].content[0].source.data).toMatch(new RegExp(`^A{256}… \\[${big.length} characters not kept in the turn record\\]$`))
+    // The parser reads the shortened record as it read the whole one.
+    expect(parseCliOutput('claude', kept).failed).toBe(false)
+  })
+
+  it('never touches the model\'s own words, the turn\'s result, a short line or a line it cannot read', () => {
+    for (const event of [
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: big }] } },
+      { type: 'result', subtype: 'success', result: big, structured_output: { design: big } },
+    ]) { const line = JSON.stringify(event); expect(retainedStreamLine('claude', line)).toBe(line) }
+    const short = JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't', content: 'x'.repeat(TOOL_PAYLOAD_STRING_CHARS * 2) }] } })
+    expect(retainedStreamLine('claude', short)).toBe(short)
+    expect(retainedStreamLine('claude', big)).toBe(big)
+  })
+
+  it('knows each provider\'s tool results', () => {
+    const codexTool = JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', id: 'i1', aggregated_output: big } })
+    expect(retainedStreamLine('codex', codexTool).length).toBeLessThan(1_000)
+    const codexWords = JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: big } })
+    expect(retainedStreamLine('codex', codexWords)).toBe(codexWords)
+    expect(retainedStreamLine('gemini', JSON.stringify({ type: 'tool_result', tool_id: 'g1', output: big })).length).toBeLessThan(1_000)
+    const geminiWords = JSON.stringify({ type: 'message', role: 'assistant', content: big })
+    expect(retainedStreamLine('gemini', geminiWords)).toBe(geminiWords)
+    expect(retainedStreamLine('kimi', JSON.stringify({ role: 'tool', content: big })).length).toBeLessThan(1_000)
+  })
+
+  it('lets a real turn that opened many large images complete, with its result and usage read as usual', async () => {
+    const script = `
+      const data = 'A'.repeat(3 * 1024 * 1024)
+      const out = event => new Promise(resolve => process.stdout.write(JSON.stringify(event) + '\\n', resolve))
+      ;(async () => {
+        await out({ type: 'system', subtype: 'init', session_id: 'session-1' })
+        for (let index = 0; index < 6; index++) {
+          await out({ type: 'assistant', message: { id: 'm' + index, content: [{ type: 'tool_use', id: 't' + index, name: 'Read', input: { file_path: 'art/' + index + '.png' } }], usage: { input_tokens: 10, output_tokens: 2 } } })
+          await out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't' + index, content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }] }] } })
+        }
+        await out({ type: 'assistant', message: { id: 'last', content: [{ type: 'text', text: 'derived' }], usage: { input_tokens: 10, output_tokens: 2 } } })
+        await out({ type: 'result', subtype: 'success', is_error: false, result: 'derived', session_id: 'session-1', usage: { input_tokens: 70, output_tokens: 14 } })
+      })()`
+    const runProcess: CliProcessRunner = (_invocation, options) => runCliProcess({ command: process.execPath, args: ['-e', script] }, options)
+    const tools: string[] = []
+    const result = await new CliExecutor('claude', { runProcess }).execute({ ...request(), onEvent: event => { if (event.kind === 'tool-start') tools.push(String(event.tool)) } })
+    expect(result.text).toBe('derived')
+    expect(tools).toHaveLength(6)
+  }, 60_000)
 })

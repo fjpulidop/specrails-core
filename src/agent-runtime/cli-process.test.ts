@@ -289,6 +289,44 @@ describe('runCliProcess output cap', () => {
   }, 60_000)
 })
 
+describe('runCliProcess with a caller that chooses what the result keeps', () => {
+  /** `count` tool results of about `mebibytes` each (the bytes of a file the agent opened), then the turn's result. */
+  const images = (count: number, mebibytes: number) => `
+    const data = 'A'.repeat(${mebibytes} * 1024 * 1024)
+    process.stdout.write(JSON.stringify({ type: 'init', session_id: 'session-1' }) + '\\n')
+    let index = 0
+    const pump = () => {
+      while (index < ${count}) { index++; if (!process.stdout.write(JSON.stringify({ type: 'user', index, data }) + '\\n')) { process.stdout.once('drain', pump); return } }
+      process.stdout.write(JSON.stringify({ type: 'result', structured: { status: 'done', index } }))
+    }
+    pump()`
+  const short = (line: string): string => line.length > 1024 ? JSON.stringify({ ...JSON.parse(line), data: '[not kept]' }) : line
+
+  it('counts what is kept against the cap, not what streamed: a turn that opened large files completes', async () => {
+    const seen: number[] = []
+    const result = await runCliProcess(node(images(6, 3)), { cwd: process.cwd(), timeoutMs: 0, retain: short, onLine: line => { seen.push(line.length) } })
+    // 18 MiB streamed, and the observer saw every line whole.
+    expect(seen.filter(length => length > 3 * 1024 * 1024)).toHaveLength(6)
+    const lines = result.stdout.split('\n')
+    expect(JSON.parse(lines[0]!)).toEqual({ type: 'init', session_id: 'session-1' })
+    expect(lines.slice(1, 7).map(line => JSON.parse(line))).toEqual([1, 2, 3, 4, 5, 6].map(index => ({ type: 'user', index, data: '[not kept]' })))
+    // The last line had no newline: kept too.
+    expect(JSON.parse(lines[7]!)).toEqual({ type: 'result', structured: { status: 'done', index: 6 } })
+    expect(result.stdoutTruncated).toBeUndefined()
+  }, 60_000)
+
+  it('still ends the turn when what is kept passes the cap', async () => {
+    const error = await runCliProcess(node(images(4, 3)), { cwd: process.cwd(), timeoutMs: 0, retain: line => line }).then(() => undefined, caught => caught as AgentLimitError)
+    expect(error).toBeInstanceOf(AgentLimitError)
+    expect(error!.message).toBe('CLI output exceeded 8 MiB')
+  }, 60_000)
+
+  it('ends the turn when the observer that chooses fails', async () => {
+    const error = await runCliProcess(node(images(1, 1)), { cwd: process.cwd(), timeoutMs: 0, retain: () => { throw new Error('cannot choose') } }).then(() => undefined, caught => caught as Error)
+    expect(error?.message).toBe('cannot choose')
+  }, 60_000)
+})
+
 describe('limitStopOf', () => {
   it('reads the typed limit from a limit error or a copy that kept it, and nothing else', () => {
     const limit = { reason: 'idle_timeout' as const, suspendedMs: 0, suspensions: 0 }

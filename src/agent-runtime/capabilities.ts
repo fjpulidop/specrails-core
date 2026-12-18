@@ -39,7 +39,8 @@ export async function cliCapabilities(provider: CliProvider, model: string | und
     }
     if (provider === 'claude') {
       // Claude Code 2.1.309 (recorded): an unknown ID fails before inference with "No conversation found"; it never starts cold.
-      if (/^\s*(?:-r, )?--resume\b/m.test(help.stdout)) result.continuation = 'supported'
+      // `total_cost_usd` of a resumed print-mode run is the session's total, not the turn's (verified against the real CLI).
+      if (/^\s*(?:-r, )?--resume\b/m.test(help.stdout)) { result.continuation = 'supported'; result.costOnResume = 'session-cumulative' }
       const section = /--effort\s+<[^>]+>([\s\S]*?)(?=\n\s+--|$)/.exec(help.stdout)?.[1]
       const levels = section?.match(/\(([^)]+)\)/)?.[1].split(',').map(value => value.trim())
       if (levels?.length && levels.every(value => /^[a-z][a-z0-9_-]{0,31}$/.test(value))) return { ...result, effortSupport: 'supported', supportedEfforts: levels }
