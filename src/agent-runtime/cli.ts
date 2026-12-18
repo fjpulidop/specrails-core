@@ -1,3 +1,4 @@
+import { runVerifyCommand } from './verification/cli.js'
 import { classifyFailure, stopField, type FailureClassification, type StopRecord } from './failure-classification.js'
 import { isDefinitionCommand, NODE_KINDS_VERSION, runDefinitionCommand } from './engine/cli.js'
 import { validationPieceRegistry } from './engine/pieces/index.js'
@@ -78,7 +79,7 @@ export function runtimeFailure(error: unknown) {
 }
 
 /** Machine operations are mirrored in integration-contract.json; help is presentation-only. */
-export const RUNTIME_CLI_OPERATIONS = ['api', 'validate', 'run', 'status', 'resume', 'prompts', 'capabilities', 'evidence', 'recovery', 'evaluate', 'workflows', 'fork', 'signal', 'cancel', 'pause', 'host', 'help'] as const
+export const RUNTIME_CLI_OPERATIONS = ['api', 'validate', 'run', 'status', 'resume', 'prompts', 'capabilities', 'evidence', 'recovery', 'evaluate', 'workflows', 'fork', 'signal', 'cancel', 'pause', 'host', 'verify', 'help'] as const
 
 function read(file: string): unknown { return JSON.parse(readFileSync(file, 'utf8')) }
 async function readStdin(): Promise<unknown> {
@@ -189,6 +190,7 @@ export async function runRuntimeCommand(flags: Record<string, string | boolean>,
       'specrails-core runtime prompts',
       'specrails-core runtime validate --config <json>',
       'specrails-core runtime validate --stdin',
+      'specrails-core runtime verify --stdin [--baseline]',
       'specrails-core runtime run --context <json> --config <json> --change <kebab-case>',
       'specrails-core runtime run --context <json> --config <json> --definition <json> [--change <kebab-case>]',
       'specrails-core runtime workflows list',
@@ -224,6 +226,7 @@ export async function runRuntimeCommand(flags: Record<string, string | boolean>,
     return 0
   }
   if (command === 'host') return runSessionHost(flags)
+  if (command === 'verify') return runVerifyCommand(flags, readStdin, emit)
   if (command === 'validate') {
     if (flags.stdin !== undefined && flags.stdin !== true) throw new Error('--stdin is a boolean flag')
     if (flags.stdin && flags.config !== undefined) throw new Error('Use --stdin or --config, not both')

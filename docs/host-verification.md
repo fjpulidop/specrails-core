@@ -7,6 +7,29 @@ Verification a host calls directly: no recipe, no engine. Import it from
 import { verifyOnHost, measureHostBaseline, hostCandidateHash } from 'specrails-core/agent-runtime/verification'
 ```
 
+## From another process
+
+A host that does not load Core in its own process calls the same function through
+the command line:
+
+```
+specrails-core runtime verify --stdin [--baseline]
+```
+
+The request is one JSON document on stdin: the `verifyOnHost` request without
+`signal`, `onProgress` or the `flakeHistory` port (`flakeHistory` is an object keyed
+by command instead). The answer is JSON lines on stdout:
+
+```
+{"type":"verification-progress","line":"…"}                          any number of them
+{"type":"verification-result","outcome":{…},"flakeHistory":{…}}     the last line
+```
+
+With `--baseline` the last line is `{"type":"verification-baseline","outcome":{…}}`.
+The exit code is 0 whenever the verification ran, whatever the checks said; a
+request that cannot be run exits non-zero. SIGTERM or SIGINT cancels it, and the
+outcome says so.
+
 ## What one call does
 
 `verifyOnHost(request)` runs, on the current content of the checkouts:
