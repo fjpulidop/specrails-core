@@ -188,6 +188,25 @@ describe('verifyOnHost', () => {
     expect(broken.result.checks[0]).toMatchObject({ class: 'not-run' })
   })
 
+  it('leaves out of the content what the host says it put in the checkout itself', async () => {
+    const f = fixture()
+    const plain = hostCandidateHash(f.workspace)
+    // What a host lays in a checkout for the work to run: an agent's local settings, a linked directory.
+    mkdirSync(path.join(f.root, '.agent', 'skills'), { recursive: true })
+    writeFileSync(path.join(f.root, '.agent', 'settings.local.json'), '{}\n')
+    writeFileSync(path.join(f.root, '.agent', 'skills', 'one.md'), 'one\n')
+    expect(hostCandidateHash(f.workspace)).not.toBe(plain)
+    const excluding: HostWorkspace = { ...f.workspace, repositories: [{ ...f.workspace.repositories[0]!, exclude: ['.agent/', './.agent', '../outside', '/etc'] }] }
+    expect(hostCandidateHash(excluding)).toBe(plain)
+    // One of them changing never makes a result stale; the work changing does.
+    const first = await verifyOnHost(quiet({ workspace: excluding, checks: [f.check('checks/pass.js')] }))
+    writeFileSync(path.join(f.root, '.agent', 'settings.local.json'), '{"hooks":{}}\n')
+    const again = await verifyOnHost(quiet({ workspace: excluding, checks: [f.check('checks/pass.js')], state: first.state }))
+    expect(again.result).toMatchObject({ reused: true, candidateHash: first.result.candidateHash })
+    writeFileSync(path.join(f.root, 'src', 'value.txt'), 'other\n')
+    expect(hostCandidateHash(excluding)).not.toBe(plain)
+  })
+
   it('refuses a proof without its criterion and a state root inside a repository', async () => {
     const f = fixture()
     await expect(verifyOnHost(quiet({ workspace: f.workspace, proofs: [f.check('checks/pass.js')] }))).rejects.toThrow(/criterion/)

@@ -75,6 +75,12 @@ The call returns `{ result, state }`. Store `state` and pass it back:
 Evidence, receipts and scratch files go under `workspace.stateRoot`, which must be
 outside every repository. Nothing is written inside a checkout.
 
+A host that puts things of its own inside a checkout for the work to run (linked
+dependencies, copied environment files, an agent's local settings) names them in
+that repository's `exclude`: paths relative to the checkout, a directory covering
+what is under it. They take no part in the identity of the content, so one of them
+changing never makes a result stale.
+
 ## The environment
 
 A failure that names a missing tool or dependency is repaired by the host first

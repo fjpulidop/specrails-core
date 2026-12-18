@@ -38,7 +38,16 @@ const AFTER_FAILURE_MS = 60_000
 const OUTPUT_PER_CHECK = 6_000
 const OUTPUT_TOTAL = 32_000
 
-export interface HostRepository { id: string; name: string; path: string; baseSha?: string; scope?: string[] }
+export interface HostRepository {
+  id: string; name: string; path: string; baseSha?: string; scope?: string[]
+  /**
+   * Paths inside the checkout, relative to it, that are not part of the work: what the host itself
+   * put there for the work to run (linked dependencies, copied environment files, an agent's local
+   * settings). They take no part in the identity of the content, so one of them changing never
+   * makes a result stale. A directory covers what is under it.
+   */
+  exclude?: string[]
+}
 export interface HostWorkspace {
   /** A stable id for this body of work: evidence and state are kept under it. */
   id: string
@@ -191,13 +200,24 @@ export function hostContext(workspace: HostWorkspace): PipelineContext {
   })
 }
 
-function scopeOf(context: PipelineContext): CandidateScope {
-  return { context, scopeHash: digest(context.repositories.map(repository => repository.id)), artifactExclusions: [] }
+/** A path a host may leave out: relative, inside the checkout, in one spelling. Anything else is dropped. */
+function excludedPath(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const normal = path.posix.normalize(value.trim().replace(/\\/g, '/')).replace(/\/+$/, '')
+  return !normal || normal === '.' || normal.startsWith('../') || normal === '..' || path.posix.isAbsolute(normal) || /^[a-zA-Z]:/.test(normal) ? null : normal
+}
+function scopeOf(context: PipelineContext, workspace: HostWorkspace): CandidateScope {
+  const repositoryExclusions: Record<string, string[]> = {}
+  for (const repository of workspace.repositories) {
+    const paths = [...new Set((repository.exclude ?? []).map(excludedPath).filter((item): item is string => item !== null))].sort()
+    if (paths.length) repositoryExclusions[repository.id] = paths
+  }
+  return { context, scopeHash: digest(context.repositories.map(repository => repository.id)), artifactExclusions: [], ...(Object.keys(repositoryExclusions).length ? { repositoryExclusions } : {}) }
 }
 
 /** The identity of the content a verification would run on, without running anything. */
 export function hostCandidateHash(workspace: HostWorkspace): string {
-  return candidateManifestHash(candidateManifest(scopeOf(hostContext(workspace))))
+  return candidateManifestHash(candidateManifest(scopeOf(hostContext(workspace), workspace)))
 }
 
 function plan(context: PipelineContext, request: HostVerificationRequest, includeChangeCommands: boolean): { commands: Planned[]; uncovered: string[] } {
@@ -335,7 +355,7 @@ async function withSlot<T>(session: Session, work: () => Promise<T>): Promise<T>
 
 function sessionOf(request: HostVerificationRequest): Session {
   const context = hostContext(request.workspace)
-  return { context, scope: scopeOf(context), progress: request.onProgress ?? (() => {}), signal: request.signal ?? new AbortController().signal, request }
+  return { context, scope: scopeOf(context, request.workspace), progress: request.onProgress ?? (() => {}), signal: request.signal ?? new AbortController().signal, request }
 }
 
 /** Setup prepares a checkout; it never judges the change. Runs once per workspace for a given list. */
