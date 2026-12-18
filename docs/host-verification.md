@@ -1,0 +1,67 @@
+# Host verification
+
+Verification a host calls directly: no recipe, no engine. Import it from
+`specrails-core/agent-runtime/verification`.
+
+```ts
+import { verifyOnHost, measureHostBaseline, hostCandidateHash } from 'specrails-core/agent-runtime/verification'
+```
+
+## What one call does
+
+`verifyOnHost(request)` runs, on the current content of the checkouts:
+
+1. the **proofs**: one command per acceptance criterion (`key` names the criterion);
+2. the project's own **checks**; a repository none of them covers falls back to its
+   standard check (the test script of its `package.json`, pytest, `go test`, `cargo test`);
+3. the checks an agent **proposed** for this change, admitted like any proposal.
+
+Every command gets its own result, even after another one failed, and a class:
+
+| Class | Meaning | Stops a delivery |
+|---|---|---|
+| `passed` | | no |
+| `new` | It fails because of the change | yes |
+| `preexisting` | It fails the same way on the unchanged code (needs `baseline`) | no |
+| `flaky` | It failed, passed when run again, and is not a test of the change | no |
+| `environment` | Something is missing on the machine and the host could not install it | yes |
+| `not-run` | It has no result | yes |
+
+`result.deliverable` is true only when the whole plan ran on this content, nothing is
+`new`, `environment` or `not-run`, and the content did not move meanwhile.
+
+## What the caller keeps
+
+The call returns `{ result, state }`. Store `state` and pass it back:
+
+- **Content that already passed with the same plan is not verified again.** The call
+  returns the earlier result at once, with `reused: true`.
+- **A failure that repeats on unchanged content is counted** in `result.repeats`
+  (`result.fingerprint` identifies the content and its failing commands).
+- A test the change owns that failed and then passes on the very same content is
+  reported as `new`: it is intermittent.
+- Setup commands run once per workspace for a given list.
+
+## Where it writes
+
+Evidence, receipts and scratch files go under `workspace.stateRoot`, which must be
+outside every repository. Nothing is written inside a checkout.
+
+## The environment
+
+A failure that names a missing tool or dependency is repaired by the host first
+(an install where the failing command runs), and the checks run again. What is still
+missing afterwards comes back as `environment`, with `result.environment.blocker`
+when the failure names what to do.
+
+## The baseline
+
+`measureHostBaseline(request)` states what the project's own checks say on the
+content as it is, meant for the unchanged code: every check gets its own fact and a
+red one runs twice. Proposed checks and proofs are never part of it. Pass its `facts`
+as `request.baseline` so a later failure can be classed `preexisting`.
+
+## Only part of the plan
+
+`request.only` lists the keys to run (a proof's criterion, or a check's key). Such a
+result is `scoped` and never deliverable.

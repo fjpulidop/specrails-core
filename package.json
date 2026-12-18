@@ -14,6 +14,11 @@
       "import": "./dist/agent-runtime/engine/index.js",
       "default": "./dist/agent-runtime/engine/index.js"
     },
+    "./agent-runtime/verification": {
+      "types": "./dist/agent-runtime/verification/index.d.ts",
+      "import": "./dist/agent-runtime/verification/index.js",
+      "default": "./dist/agent-runtime/verification/index.js"
+    },
     "./agent-runtime/session": {
       "types": "./dist/agent-runtime/session/index.d.ts",
       "import": "./dist/agent-runtime/session/index.js",

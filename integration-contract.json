@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "5.27",
+  "schemaVersion": "5.28",
   "providers": {
     "claude": {
       "cli": {
@@ -519,7 +519,13 @@
       "version": 1,
       "capability": "writeTurnRecovery",
       "field": "node retry.writes: 'continue', on a role-turn node whose role has write access (invalid_retry or invalid_role_access otherwise)",
-      "codes": ["provider_unavailable", "provider_execution_error", "incomplete_response", "idle_timeout", "provider_request_error"],
+      "codes": [
+        "provider_unavailable",
+        "provider_execution_error",
+        "incomplete_response",
+        "idle_timeout",
+        "provider_request_error"
+      ],
       "semantics": "A write turn cut off by one of codes (retry.retryOn narrows the list and may name no other code, invalid_retry) is followed by a new attempt of the same node visit on the tree as it is, up to retry.maxAttempts physical attempts (default 2; an attempt a usage limit refused does not count) after retry.backoffMs. The first attempt records a checkpoint (candidate hash plus a digest of the artifact paths the hash excludes); when nothing differs the same turn runs again, otherwise its prompt says the earlier attempt was interrupted, that its partial edits are in the worktree, to inspect them and finish, and never to assume they are complete. Never after a cancellation, a usage limit, a sign-in or configuration failure, the total time limit, an output or turn limit, an invalid reply, launch_failed, a provider_unavailable the executor already waited for, or when the run would not admit another attempt (budget, reservations of unknown usage included, or failFast); those, and the last attempt, end exactly as without the field. A process that dies mid-attempt still needs an authorized recovery. The failed attempt stays recorded with its usage and never certifies anything; every admission of the turn drops the verified state as any write does.",
       "events": "step_retrying when the attempt failed and another follows; step_continued {previousAttempt, code, treeChanged} when a later attempt of the visit starts (also after an authorized recovery or a usage-limit resume of an opted-in node)",
       "status": "state.continuations (only when there is one, the last 8): [{nodePath, scopeId, branch?, visit, attempt, previousAttempt, code, treeChanged, at}]; the matching state.recentFailures entry carries continued: true and is never the cause in the stop record",
@@ -1022,6 +1028,34 @@
       "verificationTurns": "Verification turns keep <home>/.specrails/verification-slots/slot-<n> and SPECRAILS_VERIFY_SLOTS; since this capability they are built on the same primitive and also queue first come, first served in its queue/ directory",
       "compatibility": "additive: a host writes class.json and puts its slot shim on PATH only when runtime capabilities advertise slots",
       "documentation": "docs/execution-slots.md"
+    },
+    "hostVerification": {
+      "version": 1,
+      "capability": "hostVerification",
+      "moduleExport": "./agent-runtime/verification",
+      "modulePath": "dist/agent-runtime/verification/index.js",
+      "typesPath": "dist/agent-runtime/verification/index.d.ts",
+      "functions": [
+        "verifyOnHost",
+        "measureHostBaseline",
+        "hostCandidateHash"
+      ],
+      "classes": [
+        "passed",
+        "new",
+        "preexisting",
+        "flaky",
+        "environment",
+        "not-run"
+      ],
+      "statuses": [
+        "passed",
+        "failed",
+        "environment",
+        "incomplete",
+        "cancelled"
+      ],
+      "description": "Verification a host calls directly, without a recipe or the engine: verifyOnHost(request) runs a project's checks (configured, or each repository's standard check), the checks an agent proposed and one proof per acceptance criterion on the current content of the checkouts, and classifies every command. The caller keeps the returned state and passes it back: content that already passed with the same plan is not verified again (reused: true), and a failure that repeats on unchanged content is counted (repeats). Evidence and scratch files are written under workspace.stateRoot, which must be outside every repository: nothing is written inside a checkout. measureHostBaseline(request) states what the project's own checks say on the unchanged code so a later failure can be told apart as preexisting."
     }
   },
   "execution": {

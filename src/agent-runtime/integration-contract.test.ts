@@ -33,7 +33,7 @@ const contract = JSON.parse(readFileSync(new URL('../../integration-contract.jso
 
 describe('Desktop integration contract', () => {
   it('matches the runtime identity and ordered implementation phases', () => {
-    expect(contract.schemaVersion).toBe('5.27')
+    expect(contract.schemaVersion).toBe('5.28')
     expect(contract.agentRuntime.apiVersion).toBe(RUNTIME_API_VERSION)
     expect(contract.agentRuntime.workflowVersion).toBe(CORE_WORKFLOW_VERSION)
     expect(contract.agentRuntime.instructionsVersion).toBe(String(ROLE_INSTRUCTIONS_VERSION))
@@ -77,7 +77,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents structured question options as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.27')
+    expect(contract.schemaVersion).toBe('5.28')
     expect(contract.agentRuntime.questionOptions).toMatchObject({ version: 1, capability: 'questionOptions' })
     expect(contract.agentRuntime.questionOptions.answer).toContain('--option')
     expect(contract.agentRuntime.questionOptions.reject).toContain('--reject')
@@ -97,7 +97,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents fork route overrides as an additive capability the runtime advertises (contract 5.17)', async () => {
-    expect(contract.schemaVersion).toBe('5.27')
+    expect(contract.schemaVersion).toBe('5.28')
     expect(contract.agentRuntime.forkRouteOverrides).toMatchObject({ version: 1, capability: 'forkRouteOverrides' })
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('runtime fork')
     expect(contract.agentRuntime.forkRouteOverrides.cli).toContain('--route-overrides')
@@ -109,7 +109,7 @@ describe('Desktop integration contract', () => {
   })
 
   it('documents effort mode as an additive capability the runtime advertises (contract 5.20)', async () => {
-    expect(contract.schemaVersion).toBe('5.27')
+    expect(contract.schemaVersion).toBe('5.28')
     expect(contract.agentRuntime.effortPreference).toMatchObject({ version: 1, capability: 'effortPreference' })
     expect(contract.agentRuntime.effortPreference.field).toContain("'preference' | 'required'")
     expect(contract.agentRuntime.effortPreference.evidence).toContain('appliedEffort')
@@ -203,6 +203,15 @@ describe('Desktop integration contract', () => {
     expect(listed.nodeKindsVersion).toBe(NODE_KINDS_VERSION)
     expect(listed.nodeKinds.map(piece => piece.kind)).toEqual(contract.agentRuntime.nodeKinds)
     expect(listed.builtins).toEqual(contract.agentRuntime.builtins)
+  })
+
+  it('describes host verification exactly as the code exports it', async () => {
+    const surface = contract.agentRuntime.hostVerification
+    const module = await import('./verification/index.js')
+    expect(surface).toMatchObject({ version: module.HOST_VERIFICATION_API_VERSION, capability: 'hostVerification', moduleExport: './agent-runtime/verification' })
+    for (const name of surface.functions) expect(typeof (module as Record<string, unknown>)[name]).toBe('function')
+    const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { exports: Record<string, { import: string; types: string }> }
+    expect(manifest.exports[surface.moduleExport]).toMatchObject({ import: './' + surface.modulePath, types: './' + surface.typesPath })
   })
 
   it('describes the agent session host exactly as the code implements it', () => {
