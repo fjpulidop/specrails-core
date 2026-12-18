@@ -13,7 +13,7 @@ A host that does not load Core in its own process calls the same function throug
 the command line:
 
 ```
-specrails-core runtime verify --stdin [--baseline]
+specrails-core runtime verify --stdin [--baseline | --identify]
 ```
 
 The request is one JSON document on stdin: the `verifyOnHost` request without
@@ -29,6 +29,11 @@ With `--baseline` the last line is `{"type":"verification-baseline","outcome":{â
 The exit code is 0 whenever the verification ran, whatever the checks said; a
 request that cannot be run exits non-zero. SIGTERM or SIGINT cancels it, and the
 outcome says so.
+
+With `--identify` nothing runs: the answer is
+`{"type":"verification-candidate","candidateHash":"â€¦"}`, the identity of the content a
+verification would run on. A caller uses it to tell whether a result it holds still
+describes the checkouts.
 
 ## What one call does
 

@@ -1058,8 +1058,8 @@
       ],
       "description": "Verification a host calls directly, without a recipe or the engine: verifyOnHost(request) runs a project's checks (configured, or each repository's standard check), the checks an agent proposed and one proof per acceptance criterion on the current content of the checkouts, and classifies every command. The caller keeps the returned state and passes it back: content that already passed with the same plan is not verified again (reused: true), and a failure that repeats on unchanged content is counted (repeats). Evidence and scratch files are written under workspace.stateRoot, which must be outside every repository: nothing is written inside a checkout. measureHostBaseline(request) states what the project's own checks say on the unchanged code so a later failure can be told apart as preexisting.",
       "cliOperation": "verify",
-      "cliCommand": "specrails-core runtime verify --stdin [--baseline]",
-      "transport": "One JSON request on stdin (the verifyOnHost request without signal, onProgress or the flakeHistory port; flakeHistory is an object keyed by command). JSON lines on stdout: {type: \"verification-progress\", line} any number of times, then {type: \"verification-result\", outcome, flakeHistory?} or, with --baseline, {type: \"verification-baseline\", outcome}. Exit 0 whenever the verification ran, whatever the checks said. SIGTERM or SIGINT cancels it."
+      "cliCommand": "specrails-core runtime verify --stdin [--baseline | --identify]",
+      "transport": "One JSON request on stdin (the verifyOnHost request without signal, onProgress or the flakeHistory port; flakeHistory is an object keyed by command). JSON lines on stdout: {type: \"verification-progress\", line} any number of times, then {type: \"verification-result\", outcome, flakeHistory?} or, with --baseline, {type: \"verification-baseline\", outcome}. Exit 0 whenever the verification ran, whatever the checks said. SIGTERM or SIGINT cancels it. With --identify nothing runs: the answer is {type: \"verification-candidate\", candidateHash}, the identity of the content a verification would run on."
     }
   },
   "execution": {

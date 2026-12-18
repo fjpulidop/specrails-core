@@ -60,6 +60,17 @@ describe('runtime verify', () => {
     await expect(run({ stdin: true }, { checks: [] })).rejects.toThrow(/workspace/)
     await expect(run({}, {})).rejects.toThrow(/--stdin/)
     await expect(run({ stdin: true, context: 'x' }, {})).rejects.toThrow(/--stdin and, optionally, --baseline/)
+    await expect(run({ stdin: true, baseline: true, identify: true }, {})).rejects.toThrow(/not both/)
+  })
+
+  it('names the content without running anything, and the name moves when the content does', async () => {
+    const f = fixture({ 'ok.js': 'process.exit(0)\n' })
+    const first = await run({ stdin: true, identify: true }, { workspace: f.workspace })
+    expect(first.lines).toEqual([{ type: 'verification-candidate', candidateHash: expect.stringMatching(/^[a-f0-9]{64}$/) }])
+    const verified = await run({ stdin: true }, { workspace: f.workspace, checks: [node('ok.js')], guardrails: { 'environment-repair': false } })
+    expect(verified.lines.at(-1)!.outcome.result.candidateHash).toBe(first.lines[0]!.candidateHash)
+    writeFileSync(path.join(f.root, 'new.txt'), 'x\n')
+    expect((await run({ stdin: true, identify: true }, { workspace: f.workspace })).lines[0]!.candidateHash).not.toBe(first.lines[0]!.candidateHash)
   })
 
   it('works as a real process: a request on stdin, JSON lines on stdout', async () => {
