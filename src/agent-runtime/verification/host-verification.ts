@@ -141,7 +141,7 @@ export interface HostVerificationRequest {
   checks?: VerificationCommand[]
   /** Checks an agent proposed for this change: admitted like any proposal, for repositories without a check of their own. */
   proposed?: VerificationCommand[]
-  /** One command per acceptance criterion that can be proved by running something. `key` is required and names the criterion. */
+  /** One command per acceptance criterion that can be proved by running something. `key` is required and names the criterion. Criteria that share a command share its run: one result entry each. */
   proofs?: VerificationCommand[]
   /** Commands that prepare a fresh checkout. They run once per workspace for a given list. */
   setup?: VerificationCommand[]
@@ -162,7 +162,13 @@ export interface HostVerificationRequest {
 export interface HostVerificationOutcome { result: HostVerificationResult; state: HostVerificationState }
 export interface HostBaselineOutcome { facts: BaselineFacts; candidateHash: string; planHash: string; environment?: HostEnvironmentReport; state: HostVerificationState }
 
-interface Planned { command: VerificationCommand; kind: HostCheckKind; key: string; planKey: string }
+interface Planned {
+  command: VerificationCommand; kind: HostCheckKind; key: string; planKey: string
+  /** The other criteria this same command proves: it runs once and answers for each of them. */
+  also: string[]
+}
+/** Every key a planned command answers for: its own, then the other criteria it proves. */
+const keysOf = (item: Planned): string[] => [item.key, ...item.also]
 interface Session {
   context: PipelineContext
   scope: CandidateScope
@@ -225,8 +231,13 @@ function plan(context: PipelineContext, request: HostVerificationRequest, includ
   const commands: Planned[] = []
   const add = (command: VerificationCommand, kind: HostCheckKind): void => {
     const planKey = commandKey(context, { ...command, cwd: command.cwd ?? '.' })
-    if (commands.some(item => item.planKey === planKey)) return
-    commands.push({ command, kind, key: command.key ?? planKey, planKey })
+    const planned = commands.find(item => item.planKey === planKey)
+    if (planned) {
+      // One command can prove several criteria (a whole test file, the project's test script).
+      if (kind === 'proof' && planned.kind === 'proof' && command.key && !keysOf(planned).includes(command.key)) planned.also.push(command.key)
+      return
+    }
+    commands.push({ command, kind, key: command.key ?? planKey, planKey, also: [] })
   }
   if (includeChangeCommands) {
     for (const proof of request.proofs ?? []) {
@@ -253,7 +264,7 @@ function plan(context: PipelineContext, request: HostVerificationRequest, includ
 }
 
 function planHashOf(commands: readonly Planned[]): string {
-  return digest(commands.map(item => ({ kind: item.kind, key: item.key, repositoryId: item.command.repositoryId, command: item.command.command, args: item.command.args, cwd: item.command.cwd ?? '.', env: item.command.env ?? {}, timeoutMs: item.command.timeoutMs ?? null })))
+  return digest(commands.map(item => ({ kind: item.kind, key: item.key, ...(item.also.length ? { also: item.also } : {}), repositoryId: item.command.repositoryId, command: item.command.command, args: item.command.args, cwd: item.command.cwd ?? '.', env: item.command.env ?? {}, timeoutMs: item.command.timeoutMs ?? null })))
 }
 
 function writeReceipt(context: PipelineContext, receipt: VerificationReceipt): void {
@@ -406,9 +417,12 @@ export async function verifyOnHost(request: HostVerificationRequest): Promise<Ho
   let state: HostVerificationState = request.state?.schemaVersion === 1 ? { ...request.state } : { schemaVersion: 1 }
   const full = plan(context, request, true)
   const only = request.only?.length ? new Set(request.only) : undefined
-  const commands = only ? full.commands.filter(item => only.has(item.key) || only.has(item.planKey)) : full.commands
+  // The keys a command answers for in this run: all of them, or the ones asked for.
+  const asked = (item: Planned): string[] => !only || only.has(item.planKey) ? keysOf(item) : keysOf(item).filter(key => only.has(key))
+  const commands = only ? full.commands.filter(item => asked(item).length > 0) : full.commands
   if (only && !commands.length) throw new Error('No verification command has the requested key')
-  const scoped = only !== undefined && commands.length < full.commands.length
+  const answers = (list: readonly Planned[], keys: (item: Planned) => string[]): number => list.reduce((count, item) => count + keys(item).length, 0)
+  const scoped = only !== undefined && answers(commands, asked) < answers(full.commands, keysOf)
   if (commands.length) validateVerificationRequest(context, { kind: 'scoped', commands: commands.map(item => item.command) })
   const planHash = planHashOf(commands)
   const startHash = candidateManifestHash(candidateManifest(scope))
@@ -425,6 +439,8 @@ export async function verifyOnHost(request: HostVerificationRequest): Promise<Ho
     return { apiVersion: HOST_VERIFICATION_API_VERSION, reused: false, scoped, planHash, completedAt: new Date().toISOString(), counts, summary: summarize(partial.checks), receiptId: partial.receiptId ?? randomUUID(), ...partial }
   }
   const notRun = (item: Planned, detail: string): HostCheckResult => ({ key: item.key, kind: item.kind, repositoryId: item.command.repositoryId, command: item.command.command, args: item.command.args, cwd: item.command.cwd ?? '.', class: 'not-run', detail, exitCode: null, durationMs: 0, output: '' })
+  /** One result per key the command answers for: the same run, said once for each criterion it proves. */
+  const perKey = (item: Planned, result: HostCheckResult): HostCheckResult[] => asked(item).map((key, index) => index === 0 && key === result.key ? result : { ...result, key, output: index === 0 ? result.output : '' })
 
   if (!commands.length) {
     return { state, result: finish({ status: 'incomplete', deliverable: false, candidateHash: startHash, checks: [], reason: 'No check covers this work: the project configures none, none could be detected and none was proposed.',
@@ -438,7 +454,7 @@ export async function verifyOnHost(request: HostVerificationRequest): Promise<Ho
       const fingerprint = digest({ candidateHash: startHash, failures: ['setup'] })
       const repeats = state.lastFailure?.fingerprint === fingerprint ? state.lastFailure.repeats + 1 : 1
       state = { ...state, lastFailure: { candidateHash: startHash, fingerprint, repeats, environment: true, commands: [] } }
-      return { state, result: finish({ status: 'environment', deliverable: false, candidateHash: startHash, checks: commands.map(item => notRun(item, 'The checkout could not be prepared.')),
+      return { state, result: finish({ status: 'environment', deliverable: false, candidateHash: startHash, checks: commands.flatMap(item => perKey(item, notRun(item, 'The checkout could not be prepared.'))),
         reason: prepared.blocker.reason, environment: { installs: [], blocker: prepared.blocker }, fingerprint, repeats }) }
     }
 
@@ -523,7 +539,8 @@ export async function verifyOnHost(request: HostVerificationRequest): Promise<Ho
     const earlier = state.lastFailure && state.lastFailure.candidateHash === candidateHash && !state.lastFailure.environment ? state.lastFailure.commands : []
     let blocker: HostBlocker | undefined = environment?.blocker
     const budget = { left: OUTPUT_TOTAL }
-    const checks: HostCheckResult[] = commands.map(item => {
+    const checks: HostCheckResult[] = commands.flatMap(item => perKey(item, checkOf(item)))
+    function checkOf(item: Planned): HostCheckResult {
       const result = results.get(item.planKey)
       if (!ran(result)) return notRun(item, durations[item.planKey] !== undefined && durations[item.planKey]! > AFTER_FAILURE_MS ? `It usually takes about ${Math.round(durations[item.planKey]! / 1000)} s, so it was left for the next verification after another check failed.` : 'It did not run.')
       const command = result.receipt
@@ -547,7 +564,7 @@ export async function verifyOnHost(request: HostVerificationRequest): Promise<Ho
       const comparison = compared.get(item.planKey)
       if (comparison && (comparison.classification === 'preexisting' || comparison.classification === 'unreliable-on-base')) return { ...base, class: 'preexisting' as const, exitCode: command.exitCode, output, detail: comparison.detail }
       return { ...base, class: 'new' as const, exitCode: command.exitCode, output, detail: command.exitCode === -1 ? command.terminationReason ?? 'It could not complete.' : comparison?.detail }
-    })
+    }
 
     const has = (kind: HostCheckClass): boolean => checks.some(check => check.class === kind)
     const cancelled = session.signal.aborted

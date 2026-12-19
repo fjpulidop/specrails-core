@@ -39,7 +39,9 @@ describes the checkouts.
 
 `verifyOnHost(request)` runs, on the current content of the checkouts:
 
-1. the **proofs**: one command per acceptance criterion (`key` names the criterion);
+1. the **proofs**: one command per acceptance criterion (`key` names the criterion).
+   Several criteria may carry the same command (a whole test file, the project's
+   test script): it runs once and the result has one entry per criterion;
 2. the project's own **checks**; a repository none of them covers falls back to its
    standard check (the test script of its `package.json`, pytest, `go test`, `cargo test`);
 3. the checks an agent **proposed** for this change, admitted like any proposal.
@@ -98,4 +100,5 @@ as `request.baseline` so a later failure can be classed `preexisting`.
 ## Only part of the plan
 
 `request.only` lists the keys to run (a proof's criterion, or a check's key). Such a
-result is `scoped` and never deliverable.
+result is `scoped` and never deliverable. Asking for one criterion whose command other
+criteria share runs that command and answers for the criterion asked for.

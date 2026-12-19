@@ -158,6 +158,33 @@ describe('verifyOnHost', () => {
     await expect(verifyOnHost({ ...request, only: ['C9'] })).rejects.toThrow(/requested key/)
   })
 
+  it('lets one command prove several criteria: it runs once and answers for each of them', async () => {
+    const f = fixture()
+    const mark = path.join(f.outside, 'shared-mark')
+    // What an agent does with one test file: the same command line as the proof of two criteria.
+    const shared = (key: string): VerificationCommand => f.check('checks/count.js', { key, env: { MARK: mark } })
+    const request = quiet({ workspace: f.workspace, checks: [f.check('checks/pass.js')], proofs: [shared('C1'), shared('C2'), f.check('checks/value.js', { key: 'C3' })] })
+    const { result } = await verifyOnHost(request)
+    expect(result).toMatchObject({ status: 'passed', deliverable: true, scoped: false, counts: { passed: 4 } })
+    expect(result.checks.map(check => [check.kind, check.kind === 'proof' ? check.key : 'check', check.class])).toEqual([['proof', 'C1', 'passed'], ['proof', 'C2', 'passed'], ['proof', 'C3', 'passed'], ['check', 'check', 'passed']])
+    expect(readFileSync(mark, 'utf8')).toBe('x')
+    // Asked for the second criterion alone, the shared command runs and answers for that one only.
+    rmSync(mark)
+    const scoped = await verifyOnHost({ ...request, only: ['C2'] })
+    expect(scoped.result).toMatchObject({ status: 'passed', scoped: true, deliverable: false })
+    expect(scoped.result.checks.map(check => check.key)).toEqual(['C2'])
+    expect(readFileSync(mark, 'utf8')).toBe('x')
+    // A criterion that gets a proof another already has changes the plan: an earlier pass is not taken for it.
+    const before = await verifyOnHost(quiet({ workspace: f.workspace, checks: [f.check('checks/pass.js')], proofs: [shared('C1')] }))
+    const after = await verifyOnHost(quiet({ workspace: f.workspace, checks: [f.check('checks/pass.js')], proofs: [shared('C1'), shared('C2')], state: before.state }))
+    expect(after.result.reused).toBe(false)
+    expect(after.result.checks.filter(check => check.kind === 'proof').map(check => check.key)).toEqual(['C1', 'C2'])
+    // A failure is said for every criterion the command was to prove.
+    const failing = (key: string): VerificationCommand => f.check('checks/fail.js', { key })
+    const failed = await verifyOnHost(quiet({ workspace: f.workspace, proofs: [failing('C1'), failing('C2')] }))
+    expect(failed.result.checks.map(check => [check.key, check.class])).toEqual([['C1', 'new'], ['C2', 'new']])
+  })
+
   it('keeps files the checks rewrote themselves and verifies once more on them', async () => {
     const f = fixture()
     const { result } = await verifyOnHost(quiet({ workspace: f.workspace, checks: [f.check('checks/format.js')] }))
