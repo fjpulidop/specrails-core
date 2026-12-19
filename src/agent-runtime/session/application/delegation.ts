@@ -12,7 +12,7 @@ export interface DelegationPort {
   ids: Ids
   /** The open parent session, activated if needed; throws when unknown or closed. */
   parent(sessionId: string): ActiveSession
-  open(params: { sessionId: string; driver: string; model: string; effort?: string; cwd: string; systemPrompt: string; policy: SessionPolicyInput; metadata: Record<string, unknown> }): Promise<unknown>
+  open(params: { sessionId: string; driver: string; model: string; effort?: string; cwd: string; systemPrompt: string; policy: SessionPolicyInput; metadata: Record<string, unknown>; env?: Record<string, string> }): Promise<unknown>
   send(sessionId: string, input: { inputId: string; text: string; delivery: 'queue' }): Promise<unknown>
   interrupt(sessionId: string): Promise<unknown>
   close(sessionId: string, reason: string): Promise<void>
@@ -76,7 +76,8 @@ export class DelegationCoordinator {
     }
     const description = params.description.trim().slice(0, 200) || 'Sub-agent'
     const childId = this.port.ids.session()
-    const cwd = this.port.journal.getSession(parentId)?.cwd
+    const parentRecord = this.port.journal.getSession(parentId)
+    const cwd = parentRecord?.cwd
     if (!cwd) throw new SessionError('internal', `Session ${parentId} has no working directory`)
     const child: Child = { childId, parentId, description, outcome: null, collected: false, waiters: new Set() }
     this.children.set(childId, child)
@@ -92,6 +93,8 @@ export class DelegationCoordinator {
         // Depth 1: a delegated sub-agent works alone, with the parent's permissions and MCP servers.
         policy: { subagents: 'disabled', permissions: policy.permissions, mcp: { servers: policy.mcp.servers, inheritUserScope: policy.mcp.inheritUserScope } },
         metadata: { parentSessionId: parentId, delegated: true, description },
+        // The child works in the parent's checkout, with its port block.
+        ...(parentRecord?.env ? { env: parentRecord.env } : {}),
       })
       await this.port.send(childId, { inputId: this.port.ids.input(), text: this.composePrompt(parentId, params), delivery: 'queue' })
     } catch (error) {

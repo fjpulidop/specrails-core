@@ -1,6 +1,6 @@
 # Host verification
 
-Verification a host calls directly: no recipe, no engine. Import it from
+Verification a host calls directly. Import it from
 `specrails-core/agent-runtime/verification`.
 
 ```ts

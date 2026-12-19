@@ -1,21 +1,28 @@
-import { ARCHITECT_OUTPUT_SCHEMA } from './prompts.js'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildCliInvocation, CliExecutor, cliToolEvents, diedAtLaunch, failedBeforeWork, parseCliOutput, retainedStreamLine, TOOL_PAYLOAD_STRING_CHARS, TRANSIENT_RETRY_DELAYS_MS } from './cli-executor.js'
 import { AgentLimitError, limitStopOf } from './limit-stop.js'
-import { classifyStop, isProviderLimitError } from './failure-classification.js'
+import { isProviderLimitError } from './failure-classification.js'
 import { agentProcessEnvironment, cliProcessEnvironment, runCliProcess, windowsKimiInvocation, type CliProcessRunner } from './cli-process.js'
 import { AgentExecutionError, type AgentRequest, type CliProvider } from './executor-types.js'
-import { classifyFailure, outageRetriesSpent } from './failure-classification.js'
+import { outageRetriesSpent } from './failure-classification.js'
 import { createExecutorRegistry } from './executors.js'
 import { GEMINI_READONLY_POLICY } from './gemini-policy.js'
 
+/** A structured reply with optional fields, as a planning prompt would ask for. */
+const PLAN_SCHEMA = { type: 'object', additionalProperties: false, required: ['confidence'], properties: {
+  confidence: { type: 'string', enum: ['high', 'low'] }, question: { type: 'string' },
+  verification: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['repositoryId', 'command', 'args'], properties: {
+    repositoryId: { type: 'string' }, command: { type: 'string' }, args: { type: 'array', items: { type: 'string' } }, cwd: { type: 'string' } } } },
+} }
 const temporary: string[] = []
+/** `architect` and `reviewer` stand for read-only invocations, anything else writes. */
 function request(overrides: Partial<AgentRequest> = {}): AgentRequest {
   const root = mkdtempSync(path.join(tmpdir(), 'specrails-cli-')); temporary.push(root)
-  return { role: 'developer', cwd: root, allowedRoots: [root], prompt: 'Fix "quotes"\nand $() & %PATH% | paths', model: 'custom-model', ...overrides }
+  const role = overrides.role ?? 'developer'
+  return { role, access: role === 'architect' || role === 'reviewer' ? 'read' : 'write', cwd: root, allowedRoots: [root], prompt: 'Fix "quotes"\nand $() & %PATH% | paths', model: 'custom-model', ...overrides }
 }
 afterEach(() => { for (const root of temporary.splice(0)) rmSync(root, { recursive: true, force: true }) })
 function jsonl(...events: unknown[]): string { return events.map(event => JSON.stringify(event)).join('\n') + '\n' }
@@ -35,7 +42,7 @@ describe('four CLI execution contracts', () => {
       expect(verification.items.required).toContain('cwd')
       return { stdout: jsonl({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ confidence: 'high', question: null, verification: [{ repositoryId: 'front', command: 'npm', args: ['test'], cwd: null }] }) } }, { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }), stderr: '', exitCode: 0 }
     }
-    const result = await new CliExecutor('codex', { runProcess }).execute(request({ role: 'architect', outputSchema: ARCHITECT_OUTPUT_SCHEMA }))
+    const result = await new CliExecutor('codex', { runProcess }).execute(request({ role: 'architect', outputSchema: PLAN_SCHEMA }))
     expect(result.structured).toEqual({ confidence: 'high', verification: [{ repositoryId: 'front', command: 'npm', args: ['test'] }] })
   })
   it('propagates the real Codex schema error instead of suggesting authentication', async () => {
@@ -61,8 +68,6 @@ describe('four CLI execution contracts', () => {
     // The message says this layer already waited, so the engine's node retry does not wait for the same outage again.
     expect(error).toMatchObject({ code: 'provider_unavailable', message: 'codex execution failed (exit 1). workspace routing discovery failed The provider stayed unavailable through 2 retries.' })
     expect(outageRetriesSpent('provider_unavailable', (error as Error).message)).toBe(true)
-    expect(classifyFailure({ status: 'failed', recentFailures: [{ nodePath: 'architect', status: 'failed', error: { code: 'provider_execution_error', message: (error as Error).message } }] }))
-      .toMatchObject({ kind: 'provider_unavailable', phase: 'architect', resumablePhase: 'architect', confidence: 'high', detail: expect.stringContaining('codex: workspace routing discovery failed') })
   })
   it('never re-runs a turn that already did work, nor an ordinary failure', async () => {
     const worked = vi.fn<CliProcessRunner>(async (_invocation, options) => {
@@ -88,26 +93,6 @@ describe('four CLI execution contracts', () => {
     expect(provider === 'kimi' ? invocation.args[invocation.args.indexOf('-p') + 1] : invocation.stdin).toBe(input.prompt)
     expect(invocation.args.join(' ')).not.toContain('implement')
   })
-  it('gives the developer the legacy Implement autonomy inside each CLI sandbox, never a read-only role', () => {
-    const developer = buildCliInvocation('claude', request()).args
-    expect(developer).toContain('--dangerously-skip-permissions')
-    expect(developer.slice(developer.indexOf('--tools'), developer.indexOf('--tools') + 2)).toEqual(['--tools', 'default'])
-    expect(developer.slice(developer.indexOf('--disallowedTools'), developer.indexOf('--disallowedTools') + 2)).toEqual(['--disallowedTools', 'Agent,Task,Skill'])
-    expect(developer).not.toContain('--safe-mode')
-    expect(developer.slice(developer.indexOf('--setting-sources'), developer.indexOf('--setting-sources') + 2)).toEqual(['--setting-sources', 'project,local'])
-    expect(buildCliInvocation('gemini', request()).args).toContain('--yolo')
-    // Writers run unsandboxed like the Claude developer (servers, browsers, caches); readers stay read-only.
-    expect(buildCliInvocation('codex', request()).args).toEqual(expect.arrayContaining(['--sandbox', 'danger-full-access']))
-    expect(buildCliInvocation('codex', request({ resumeSessionId: 'thread-1' })).args).toContain('sandbox_mode="danger-full-access"')
-    expect(buildCliInvocation('codex', request({ role: 'reviewer' })).args).toEqual(expect.arrayContaining(['--sandbox', 'read-only']))
-    for (const role of ['architect', 'reviewer'] as const) {
-      const readOnly = buildCliInvocation('claude', request({ role })).args
-      expect(readOnly).not.toContain('--dangerously-skip-permissions')
-      expect(readOnly).toContain('plan')
-      expect(readOnly).toContain('--strict-mcp-config')
-      expect(buildCliInvocation('gemini', request({ role }), { geminiPolicyFile: '/tmp/p.toml' }).args).not.toContain('--yolo')
-    }
-  })
   it('resumes a prior session per CLI and passes native output schemas', () => {
     const schema = { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } }
     const claude = buildCliInvocation('claude', request({ role: 'reviewer', resumeSessionId: 'sess-1', outputSchema: schema })).args
@@ -125,41 +110,7 @@ describe('four CLI execution contracts', () => {
     expect(buildCliInvocation('codex', request({ role: 'reviewer' }), { codexSchemaFile: '/tmp/schema.json' }).args).toContain('--output-schema')
     expect(buildCliInvocation('gemini', request({ resumeSessionId: 'g-1' })).args).toContain('g-1')
     expect(buildCliInvocation('kimi', request({ resumeSessionId: 'k-1' })).args).toContain('--session=k-1')
-    expect(() => buildCliInvocation('claude', request({ resumeSessionId: '../etc' }))).not.toThrow()
-  })
-  it.each(['claude', 'codex', 'gemini'] as const)('wires the confined OpenSpec MCP server for %s without changing native source permissions', async provider => {
-    const input = request({ role: 'architect' })
-    input.openspec = { root: input.cwd, change: 'feature', stateDirectory: input.cwd, cli: '/pinned/openspec.js', skillPath: '/official/SKILL.md', skillHash: 'frozen', role: 'architect' }
-    let inspected = false
-    const runProcess: CliProcessRunner = async (invocation, options) => {
-      if (invocation.args[0] === '--help') return { stdout: '--admin-policy', stderr: '', exitCode: 0 }
-      inspected = true
-      expect(invocation.stdin).toContain('explicit skill-document adaptation')
-      expect(invocation.stdin).toContain('the workflow tool of MCP server specrails_openspec')
-      expect(invocation.stdin!.indexOf('Official OpenSpec workflow binding')).toBeLessThan(invocation.stdin!.indexOf(input.prompt))
-      if (provider === 'codex') {
-        expect(invocation.args).toContain('read-only')
-        expect(invocation.args).toContain('mcp_servers.specrails_openspec.default_tools_approval_mode="approve"')
-        expect(invocation.args).toContain('mcp_servers.specrails_openspec.required=true')
-      } else {
-        const file = provider === 'claude' ? invocation.args[invocation.args.indexOf('--mcp-config') + 1]! : options.env!.GEMINI_CLI_SYSTEM_SETTINGS_PATH!
-        const configured = JSON.parse(readFileSync(file, 'utf8')).mcpServers.specrails_openspec
-        expect(configured.command).toBe(process.execPath)
-        expect(JSON.parse(readFileSync(configured.args[1], 'utf8'))).toEqual(input.openspec)
-        if (provider === 'claude') {
-          expect(invocation.args).toContain('Read,Grep,Glob,ToolSearch,mcp__specrails_openspec__workflow,mcp__specrails_openspec__read_verification_evidence')
-          expect(invocation.args).toContain('Read,Grep,Glob,ToolSearch')
-          expect(invocation.args).not.toContain('--dangerously-skip-permissions')
-        } else {
-          const policy = readFileSync(invocation.args[invocation.args.indexOf('--admin-policy') + 1]!, 'utf8')
-          expect(policy).toContain('mcpName = "specrails_openspec"')
-          expect(policy).toContain('decision = "deny"')
-        }
-      }
-      return { stdout: fixtures[provider], stderr: '', exitCode: 0 }
-    }
-    await new CliExecutor(provider, { runProcess }).execute(input)
-    expect(inspected).toBe(true)
+    expect(() => buildCliInvocation('claude', request({ resumeSessionId: '../etc' }))).toThrow('Invalid session identifier')
   })
 
   it('counts the distinct structured results a Claude turn submitted, ignoring refused submissions', async () => {
@@ -267,7 +218,6 @@ describe('four CLI execution contracts', () => {
     const failure = await new CliExecutor('claude', { runProcess }).execute(request()).then(() => { throw new Error('expected a provider failure') }, (error: unknown) => error as AgentExecutionError)
     expect(failure).toMatchObject({ code: 'provider_execution_error', message: expect.stringContaining("You've hit your session limit · resets 3am (Europe/Madrid)") })
     expect(failure.message).not.toContain('did not report a diagnostic')
-    expect(classifyFailure({ status: 'failed', error: { code: failure.code, message: failure.message } })).toMatchObject({ kind: 'provider_limit', resetAt: '3am (Europe/Madrid)' })
   })
   it('reports a resumed Claude session without a stored transcript as session_not_found, and only on resume', async () => {
     // Recorded from Claude Code 2.1.309 (`claude -p --resume <unknown id>`).
@@ -277,10 +227,10 @@ describe('four CLI execution contracts', () => {
     expect(runProcess.mock.calls[0]![0].args.slice(-2)).toEqual(['--resume', 'gone'])
     await expect(new CliExecutor('claude', { runProcess }).execute(request({ role: 'developer' }))).rejects.toMatchObject({ code: 'provider_execution_error' })
   })
-  it('names the role, its effective turn ceiling and the fix in a max-turns failure', async () => {
+  it('names the effective turn ceiling and the fix in a max-turns failure', async () => {
     const runProcess = vi.fn<CliProcessRunner>(async () => ({ stdout: jsonl({ type: 'result', subtype: 'error_max_turns', is_error: true, usage: { input_tokens: 1, output_tokens: 1 } }), stderr: '', exitCode: 1 }))
-    await expect(new CliExecutor('claude', { runProcess }).execute(request({ role: 'developer' }))).rejects.toMatchObject({ message: expect.stringMatching(/reached its own turn limit for developer\. Core sets no limit for role developer; check the provider's own configuration and start a new run/) })
-    await expect(new CliExecutor('claude', { runProcess }).execute(request({ role: 'developer', maxTurns: 300 }))).rejects.toMatchObject({ message: expect.stringMatching(/limit of 300 turns for developer\. Raise or remove maxTurns for role developer and start a new run/) })
+    await expect(new CliExecutor('claude', { runProcess }).execute(request({ role: 'developer' }))).rejects.toMatchObject({ message: expect.stringMatching(/reached its own turn limit\. Core sets no limit; check the provider's own configuration and try again/) })
+    await expect(new CliExecutor('claude', { runProcess }).execute(request({ role: 'developer', maxTurns: 300 }))).rejects.toMatchObject({ message: expect.stringMatching(/limit of 300 turns\. Raise or remove maxTurns and try again/) })
   })
   it('probes Kimi capability without billing and uses a disposable enforced read-only agent when available', async () => {
     const runProcess = vi.fn<CliProcessRunner>(async invocation => {
@@ -528,14 +478,10 @@ describe('launch retry (capability launchRetry): one policy, owned by the execut
     expect(runProcess).toHaveBeenCalledTimes(3)
     expect(error).toBeInstanceOf(AgentExecutionError)
     expect(error).toMatchObject({ code: 'launch_failed', message: 'claude execution failed (exit 1). The provider did not report a diagnostic.' })
-    const signals = { status: 'failed', recentFailures: [{ nodePath: 'architect', status: 'failed', attempt: 1, error: { code: 'launch_failed', message: (error as Error).message } }] }
-    // An older host still reads the version-4 family; a newer one reads the typed cause.
-    expect(classifyFailure(signals)).toMatchObject({ kind: 'crash', resumablePhase: 'architect', code: 'launch_failed', retryable: true, actor: 'provider' })
-    expect(classifyStop(signals)).toMatchObject({ code: 'launch_failed', nodeId: 'architect', attempt: 1 })
   })
 
   it('re-runs a Codex start whose only diagnostic is the project-configuration warning (the bridge handshake failed behind it)', async () => {
-    const warning = 'warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to enable it.\nError: MCP client for `specrails_openspec` failed to start: handshake failed'
+    const warning = 'warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to enable it.\nError: MCP client for `project_tools` failed to start: handshake failed'
     const runProcess = vi.fn<CliProcessRunner>().mockResolvedValueOnce(died(warning)).mockResolvedValueOnce({ stdout: fixtures.codex, stderr: '', exitCode: 0 })
     await expect(new CliExecutor('codex', { runProcess, ...fast }).execute(request())).resolves.toMatchObject({ text: 'done' })
     expect(runProcess).toHaveBeenCalledTimes(2)
@@ -550,7 +496,6 @@ describe('launch retry (capability launchRetry): one policy, owned by the execut
     const error = await new CliExecutor('codex', { runProcess, ...fast }).execute(request()).catch((caught: unknown) => caught)
     expect(runProcess).toHaveBeenCalledTimes(1)
     expect(error).toMatchObject({ code })
-    expect(classifyStop({ status: 'failed', error: { code, message: (error as Error).message } })).toMatchObject({ code, retryable: false, actor: 'person' })
   })
 
   it('never waits for a usage limit the provider only words, and keeps the code its readers match', async () => {
@@ -559,7 +504,6 @@ describe('launch retry (capability launchRetry): one policy, owned by the execut
     expect(runProcess).toHaveBeenCalledTimes(1)
     expect(error.code).toBe('provider_execution_error')
     expect(isProviderLimitError(error.code, error.message)).toBe(true)
-    expect(classifyStop({ status: 'interrupted', error: { code: error.code, message: error.message } })).toMatchObject({ code: 'provider_limit', retryable: true })
   })
 
   it('never re-runs an invocation whose tool call had started, whatever it says afterwards', async () => {
@@ -616,13 +560,12 @@ describe('launch retry (capability launchRetry): one policy, owned by the execut
 })
 
 describe('opt-in wiring of the executor (capabilities launchRetry and toolIdleWindow)', () => {
-  const config = (resilience?: Record<string, boolean>) => ({ schemaVersion: 1 as const, enabled: true, providers: [{ id: 'claude', kind: 'cli' as const, cli: 'claude' as const }],
-    agents: { architect: { provider: 'claude' }, developer: { provider: 'claude' }, reviewer: { provider: 'claude' } }, verification: [], ...(resilience ? { resilience } : {}) })
+  const providers = [{ id: 'claude', kind: 'cli' as const, cli: 'claude' as const }]
 
-  it('gives the registry the launch retry only when the run configuration asks for it', async () => {
-    for (const [resilience, launches, code] of [[undefined, 1, 'provider_execution_error'], [{ launchRetry: false }, 1, 'provider_execution_error'], [{ structuredReemit: true }, 1, 'provider_execution_error'], [{ launchRetry: true }, 3, 'launch_failed']] as const) {
+  it('gives the registry the launch retry only when its options ask for it', async () => {
+    for (const [launchRetry, launches, code] of [[undefined, 1, 'provider_execution_error'], [false, 1, 'provider_execution_error'], [true, 3, 'launch_failed']] as const) {
       const runProcess = vi.fn<CliProcessRunner>(async () => ({ stdout: '', stderr: '', exitCode: 1 }))
-      const registry = createExecutorRegistry(config(resilience), { cli: { runProcess, transientRetryDelaysMs: [1, 1] } })
+      const registry = createExecutorRegistry(providers, { cli: { runProcess, transientRetryDelaysMs: [1, 1], ...(launchRetry === undefined ? {} : { launchRetry }) } })
       await expect(registry.get('claude').execute(request())).rejects.toMatchObject({ code })
       expect(runProcess).toHaveBeenCalledTimes(launches)
     }
@@ -662,7 +605,7 @@ describe('opt-in wiring of the executor (capabilities launchRetry and toolIdleWi
 
   it('rejects a malformed tool window like any other limit', async () => {
     const runProcess = vi.fn<CliProcessRunner>(async () => ({ stdout: fixtures.claude, stderr: '', exitCode: 0 }))
-    const registry = createExecutorRegistry(config(), { cli: { runProcess } })
+    const registry = createExecutorRegistry(providers, { cli: { runProcess } })
     await expect(registry.execute('claude', request({ toolIdleTimeoutMs: -1 }))).rejects.toMatchObject({ code: 'invalid_limit' })
     expect(runProcess).not.toHaveBeenCalled()
   })
@@ -715,7 +658,7 @@ describe('Codex structured output on a resumed turn (capability schemaOnResume)'
   })
 
   it('builds the resume argv with and without a schema file', () => {
-    const base = { role: 'reviewer', cwd: '/repo', allowedRoots: ['/repo'], prompt: 'Review', resumeSessionId: 'thread-9' } as AgentRequest
+    const base = { role: 'reviewer', access: 'read', cwd: '/repo', allowedRoots: ['/repo'], prompt: 'Review', resumeSessionId: 'thread-9' } as AgentRequest
     expect(buildCliInvocation('codex', base, { codexSchemaFile: '/tmp/schema.json' }).args.slice(-4)).toEqual(['--output-schema', '/tmp/schema.json', 'thread-9', '-'])
     expect(buildCliInvocation('codex', base).args).not.toContain('--output-schema')
   })

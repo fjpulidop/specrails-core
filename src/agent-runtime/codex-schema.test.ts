@@ -1,7 +1,7 @@
 import { it, expect } from 'vitest'
 import { Ajv } from 'ajv'
 import { codexOutputSchema, restoreOptionalFields } from './codex-schema.js'
-import { ARCHITECT_OUTPUT_SCHEMA, DEVELOPER_OUTPUT_SCHEMA, REVIEW_OUTPUT_SCHEMA } from './prompts.js'
+import { ARCHITECT_OUTPUT_SCHEMA, DEVELOPER_OUTPUT_SCHEMA, REVIEW_OUTPUT_SCHEMA } from './__tests__/output-schemas.js'
 import { providerDiagnostic } from './provider-diagnostic.js'
 it.each([ARCHITECT_OUTPUT_SCHEMA, DEVELOPER_OUTPUT_SCHEMA, REVIEW_OUTPUT_SCHEMA])('makes every nested object compatible with strict Codex output', schema => {
   const original = structuredClone(schema)

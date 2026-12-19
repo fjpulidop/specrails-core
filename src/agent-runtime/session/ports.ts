@@ -23,6 +23,8 @@ export interface DriverOpenSpec {
   policy: SessionPolicy
   /** Provider session to resume (Claude session id, Codex thread id), if any. */
   providerSessionRef: string | null
+  /** Extra environment of the provider process (`session.open` env), over the inherited one. */
+  env?: Readonly<Record<string, string>>
 }
 
 export interface DriverInput {
@@ -113,6 +115,8 @@ export interface SessionRecord {
   cwd: string
   createdAt: string
   metadata: Record<string, unknown>
+  /** Extra provider environment the session was opened with; kept for its whole life. */
+  env?: Record<string, string>
 }
 
 export interface SessionSummary {

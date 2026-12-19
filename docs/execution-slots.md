@@ -99,7 +99,7 @@ try { await runWith(lease.childEnvironment()) } finally { lease.release() }
 
 ## Verification turns
 
-`acquireVerificationSlot` (the engine's `verify` piece) keeps its own root, `<home>/.specrails/verification-slots/slot-<n>`, and `SPECRAILS_VERIFY_SLOTS`. It is one anonymous class of this primitive:
+`acquireVerificationSlot` (host verification) keeps its own root, `<home>/.specrails/verification-slots/slot-<n>`, and `SPECRAILS_VERIFY_SLOTS`. It is one anonymous class of this primitive:
 
 - Waiters queue first come, first served under `queue/`.
 - Older Cores that share the machine still read and reclaim its `slot-<n>/owner.json`.

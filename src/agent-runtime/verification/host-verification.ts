@@ -1,5 +1,5 @@
 /**
- * Verification as a plain function a host calls: no recipe, no engine, no node.
+ * Verification as a plain function a host calls.
  *
  * One call runs a project's checks and the proofs of a body of work on the
  * current content of its checkouts, and says where every command stands:
@@ -19,17 +19,16 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
-import { candidateManifest, candidateManifestHash, executeVerification, persistCheckEvidence, pipelineStateDirectory, validatePipelineContext, validateVerificationRequest,
-  type CandidateFileChange, type CandidateScope, type CommandReceipt, type PipelineContext, type VerificationCommand, type VerificationEvidencePort, type VerificationReceipt } from '../../pipeline/pipeline-state.js'
-import { withScopeDefault } from '../change-scope.js'
-import { describeDrift, detectCheckCommand, isEnvironmentFailure } from '../compact/environment.js'
-import { guardrailEnabled, type GuardrailSettings } from '../guardrails.js'
-import { baselineCommandFact, baselineFacts, compareWithBaseline, type BaselineFacts } from '../verification-baseline.js'
-import { verificationFailureSummary } from '../verification-diagnostics.js'
-import { changeOwnership, commandKey, describeFlaky, flakeEligibility, flakeExecution, recordConfirmation, type ChangeOwnership, type FlakeHistory, type FlakyRecord } from '../verification-flake.js'
-import { admitVerificationProposals } from '../verification-proposals.js'
-import { checkoutRelative, environmentFailure, preconditionBlock, repairEnvironment, type HostBlocker } from '../verification-repair.js'
-import { acquireVerificationSlot, type ReleaseSlot } from '../verification-slots.js'
+import { candidateManifest, candidateManifestHash, executeVerification, persistCheckEvidence, pipelineStateDirectory, validatePipelineContext, validateVerificationRequest, type CandidateFileChange, type CandidateScope, type CommandReceipt, type PipelineContext, type VerificationCommand, type VerificationEvidencePort, type VerificationReceipt } from './checks.js'
+import { withScopeDefault } from './change-scope.js'
+import { describeDrift, detectCheckCommand, isEnvironmentFailure } from './environment.js'
+import { guardrailEnabled, type GuardrailSettings } from './guardrails.js'
+import { baselineCommandFact, baselineFacts, compareWithBaseline, type BaselineFacts } from './baseline.js'
+import { verificationFailureSummary } from './diagnostics.js'
+import { changeOwnership, commandKey, describeFlaky, flakeEligibility, flakeExecution, recordConfirmation, type ChangeOwnership, type FlakeHistory, type FlakyRecord } from './flake.js'
+import { admitVerificationProposals } from './proposals.js'
+import { checkoutRelative, environmentFailure, preconditionBlock, repairEnvironment, type HostBlocker } from './repair.js'
+import { acquireVerificationSlot, type ReleaseSlot } from './slots.js'
 
 export const HOST_VERIFICATION_API_VERSION = 1
 
@@ -189,7 +188,7 @@ function inside(parent: string, child: string): boolean {
 }
 function label(command: Pick<VerificationCommand, 'command' | 'args'>): string { return [command.command, ...command.args].join(' ') }
 
-/** The engine-free context the command runner validates: this workspace, and one synthetic entry for its work. */
+/** The context the command runner validates: this workspace, and one synthetic entry for its work. */
 export function hostContext(workspace: HostWorkspace): PipelineContext {
   if (!workspace.repositories.length) throw new Error('A workspace needs at least one repository')
   const stateRoot = path.resolve(workspace.stateRoot)

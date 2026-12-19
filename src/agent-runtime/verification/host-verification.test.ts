@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { hostCandidateHash, measureHostBaseline, verifyOnHost, type HostVerificationRequest, type HostWorkspace } from './index.js'
-import type { VerificationCommand } from '../../pipeline/pipeline-state.js'
+import type { VerificationCommand } from './checks.js'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })

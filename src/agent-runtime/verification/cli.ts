@@ -13,7 +13,7 @@
  * A failing check is an outcome, not an error: the exit code is 0 whenever the
  * verification ran. SIGTERM or SIGINT cancels it and the outcome says so.
  */
-import type { FlakeHistory } from '../verification-flake.js'
+import type { FlakeHistory } from './flake.js'
 import { hostCandidateHash, measureHostBaseline, verifyOnHost, type HostVerificationRequest } from './host-verification.js'
 
 type WireRequest = Omit<HostVerificationRequest, 'signal' | 'onProgress' | 'flakeHistory'> & { flakeHistory?: Record<string, FlakeHistory> }

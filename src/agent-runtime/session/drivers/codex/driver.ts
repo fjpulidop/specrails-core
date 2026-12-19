@@ -132,7 +132,7 @@ export class CodexDriverFactory implements DriverFactory {
     let peer: JsonRpcPeer | null = null
     const spawner = this.options.spawner ?? spawnResidentProcess
     const child = spawner(
-      { command: this.options.binary ?? 'codex', args: codexArgs(spec.policy, declared), cwd: spec.cwd, env },
+      { command: this.options.binary ?? 'codex', args: codexArgs(spec.policy, declared), cwd: spec.cwd, env, ...(spec.env ? { extraEnv: spec.env } : {}) },
       {
         onLine: (line) => {
           if (ended) return

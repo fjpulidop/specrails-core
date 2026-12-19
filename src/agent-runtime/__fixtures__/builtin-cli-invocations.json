@@ -7,6 +7,7 @@
       "provider": "claude",
       "request": {
         "role": "architect",
+        "access": "read",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -45,6 +46,7 @@
       "provider": "claude",
       "request": {
         "role": "developer",
+        "access": "write",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -80,6 +82,7 @@
       "provider": "claude",
       "request": {
         "role": "reviewer",
+        "access": "read",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -118,6 +121,7 @@
       "provider": "codex",
       "request": {
         "role": "architect",
+        "access": "read",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -153,6 +157,7 @@
       "provider": "codex",
       "request": {
         "role": "developer",
+        "access": "write",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -185,6 +190,7 @@
       "provider": "codex",
       "request": {
         "role": "reviewer",
+        "access": "read",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -220,6 +226,7 @@
       "provider": "gemini",
       "request": {
         "role": "architect",
+        "access": "read",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -255,6 +262,7 @@
       "provider": "gemini",
       "request": {
         "role": "developer",
+        "access": "write",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -284,6 +292,7 @@
       "provider": "gemini",
       "request": {
         "role": "reviewer",
+        "access": "read",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -319,6 +328,7 @@
       "provider": "kimi",
       "request": {
         "role": "architect",
+        "access": "read",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -351,6 +361,7 @@
       "provider": "kimi",
       "request": {
         "role": "developer",
+        "access": "write",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",
@@ -378,6 +389,7 @@
       "provider": "kimi",
       "request": {
         "role": "reviewer",
+        "access": "read",
         "cwd": "/workspace",
         "allowedRoots": [
           "/workspace",

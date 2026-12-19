@@ -1,13 +1,11 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { PipelineContext } from '../pipeline/pipeline-state.js'
 import { unknownUsage, type AgentExecutor, type AgentRequest } from './executor-types.js'
-import { roleInstructions } from './prompts.js'
 import {
   RULES_FILE, applyClassification, classificationPrompt, collectRuleStatements, discoverGates, parseJsonc, parseRuleStatements,
-  projectRulesContext, readRulesInventory, ruleId, runRulesCommand, runRulesInventory, workflowRunCommands, type ProjectRule,
+  readRulesInventory, ruleId, runRulesCommand, runRulesInventory, workflowRunCommands, type ProjectRule,
 } from './project-rules.js'
 
 const roots: string[] = []
@@ -21,7 +19,6 @@ function tree(files: Record<string, string>): string {
   }
   return root
 }
-const CONFIG = JSON.stringify({ schemaVersion: 1, enabled: true, providers: [{ id: 'claude', kind: 'cli', cli: 'claude' }], agents: { architect: { provider: 'claude', model: 'opus' }, developer: { provider: 'claude' }, reviewer: { provider: 'claude' } }, verification: [] })
 const AGENTS = [
   '# Working here',
   '',
@@ -180,79 +177,75 @@ describe('runRulesInventory', () => {
     expect((await runRulesInventory({ root: tree({}) })).inventory.classification.status).toBe('empty')
   })
 
-  it('classifies once through the architect provider, caches by rule id and re-classifies only changed rules', async () => {
-    const root = tree({ 'AGENTS.md': AGENTS, '.specrails/agent-runtime.json': CONFIG })
+  it('classifies once through the given provider, caches by rule id and re-classifies only changed rules', async () => {
+    const root = tree({ 'AGENTS.md': AGENTS })
     const calls: AgentRequest[] = []
     const status = ['enforcedBy', 'automatable', 'humanOnly', 'humanOnly']
     const executor = fakeExecutor(request => ({ rules: idsIn(request).map((id, index) => ({ id, status: status[index % 4], enforcedBy: 'route-order test', proposedCheck: 'lint rule' })) }), calls)
-    const first = await runRulesInventory({ root, executors: { claude: executor } })
+    const options = { root, classifier: { provider: 'claude', model: 'opus' }, executors: { claude: executor } }
+    const first = await runRulesInventory(options)
     expect(calls).toHaveLength(1)
-    expect(calls[0]).toMatchObject({ role: 'prompt', instructions: 'none', access: 'read', artifacts: 'none', model: 'opus', cwd: root, allowedRoots: [root] })
+    expect(calls[0]).toMatchObject({ role: 'prompt', access: 'read', model: 'opus', cwd: root, allowedRoots: [root] })
     expect(first.inventory.classification).toMatchObject({ status: 'classified', provider: 'claude', model: 'opus', usage: { costUsd: 0.01 } })
     expect(first.inventory.rules.map(rule => rule.status)).toEqual(['enforcedBy', 'automatable', 'humanOnly', 'humanOnly'])
     expect(first.inventory.rules[0]).toMatchObject({ enforcedBy: 'route-order test' })
     expect(first.inventory.rules[1]).toMatchObject({ proposedCheck: 'lint rule' })
 
-    const again = await runRulesInventory({ root, executors: { claude: executor } })
+    const again = await runRulesInventory(options)
     expect(calls).toHaveLength(1)
     expect(again.inventory.classification.status).toBe('cached')
     expect(again.inventory.rules).toEqual(first.inventory.rules)
 
     writeFileSync(path.join(root, 'AGENTS.md'), '\n\n' + AGENTS.replace('getApiBase()', 'apiBase()'))
-    const changed = await runRulesInventory({ root, executors: { claude: executor } })
+    const changed = await runRulesInventory(options)
     expect(calls).toHaveLength(2)
     expect(idsIn(calls[1]!)).toHaveLength(1)
     expect(changed.inventory.rules[2]).toMatchObject({ source: 'AGENTS.md:12', status: 'humanOnly' })
 
-    await runRulesInventory({ root, executors: { claude: executor }, reclassify: true })
+    await runRulesInventory({ ...options, reclassify: true })
     expect(idsIn(calls[2]!)).toHaveLength(4)
     const offline = await runRulesInventory({ root, classify: false })
     expect(offline.inventory.rules.filter(rule => rule.status !== 'unclassified')).toHaveLength(4)
   })
 
-  it('classifies with the architect effort in its mode: a preference never fails the classification, an unconfirmed required level does', async () => {
-    const config = (architect: Record<string, unknown>) => JSON.stringify({ ...JSON.parse(CONFIG), agents: { architect: { provider: 'claude', model: 'opus', ...architect }, developer: { provider: 'claude' }, reviewer: { provider: 'claude' } } })
-    const classify = async (architect: Record<string, unknown>, executor: Partial<AgentExecutor> = {}) => {
+  it('classifies with the given effort as a preference unless the caller requires it', async () => {
+    const classify = async (classifier: { effort?: string; effortMode?: 'preference' | 'required' }, executor: Partial<AgentExecutor> = {}) => {
       const calls: AgentRequest[] = []
-      const root = tree({ 'AGENTS.md': AGENTS, '.specrails/agent-runtime.json': config(architect) })
-      const result = await runRulesInventory({ root, executors: { claude: { ...fakeExecutor(request => ({ rules: idsIn(request).map(id => ({ id, status: 'humanOnly' })) }), calls), ...executor } } })
+      const root = tree({ 'AGENTS.md': AGENTS })
+      const result = await runRulesInventory({ root, classifier: { provider: 'claude', model: 'opus', ...classifier }, executors: { claude: { ...fakeExecutor(request => ({ rules: idsIn(request).map(id => ({ id, status: 'humanOnly' })) }), calls), ...executor } } })
       return { calls, classification: result.inventory.classification, rules: result.inventory.rules }
     }
     // The fake transport reports nothing about effort: a preference runs at the provider default.
-    const preferred = await classify({ effort: 'high', effortMode: 'preference' })
+    const preferred = await classify({ effort: 'high' })
     expect(preferred.classification.status).toBe('classified')
     expect(preferred.calls).toHaveLength(1)
     expect(preferred.calls[0]!.effort).toBeUndefined()
     expect(preferred.rules.every(rule => rule.status === 'humanOnly')).toBe(true)
-    // A confirmed preference is sent.
-    const confirmed = await classify({ effort: 'high', effortMode: 'preference' }, { capabilities: () => ({ transport: 'claude-cli', continuation: 'unsupported', observedModel: false, observedEffort: false, effortSupport: 'supported', supportedEfforts: ['high'] }) })
+    // A confirmed level is sent.
+    const confirmed = await classify({ effort: 'high' }, { capabilities: () => ({ transport: 'claude-cli', continuation: 'unsupported', observedModel: false, observedEffort: false, effortSupport: 'supported', supportedEfforts: ['high'] }) })
     expect(confirmed.calls[0]!.effort).toBe('high')
-    // An explicit level nobody admitted keeps the strict contract: nothing is spent and the reason is recorded.
-    const required = await classify({ effort: 'high' })
+    // A required level nobody confirmed keeps the strict contract: nothing is spent and the reason is recorded.
+    const required = await classify({ effort: 'high', effortMode: 'required' })
     expect(required.calls).toHaveLength(0)
     expect(required.classification).toMatchObject({ status: 'failed', reason: expect.stringContaining("effort 'high' is not confirmed") })
   })
 
-  it('keeps rules unclassified without configuration, with an invalid one, on a failed call or a non-JSON reply', async () => {
+  it('keeps rules unclassified without a provider, on a failed call or a non-JSON reply', async () => {
     const root = tree({ 'AGENTS.md': AGENTS })
-    expect((await runRulesInventory({ root })).inventory.classification).toMatchObject({ status: 'unavailable', reason: expect.stringContaining('.specrails/agent-runtime.json') })
-    writeFileSync(path.join(root, 'bad.json'), '')
-    mkdirSync(path.join(root, '.specrails'), { recursive: true })
-    writeFileSync(path.join(root, '.specrails/agent-runtime.json'), '{"schemaVersion": 9}')
-    expect((await runRulesInventory({ root })).inventory.classification.status).toBe('unavailable')
-    writeFileSync(path.join(root, '.specrails/agent-runtime.json'), CONFIG)
+    expect((await runRulesInventory({ root })).inventory.classification).toMatchObject({ status: 'unavailable', reason: expect.stringContaining('No provider given (--provider)') })
     const failing: AgentExecutor = { async execute() { throw new Error('provider down') } }
-    const failed = await runRulesInventory({ root, executors: { claude: failing } })
+    const classifier = { provider: 'claude' }
+    const failed = await runRulesInventory({ root, classifier, executors: { claude: failing } })
     expect(failed.inventory.classification).toMatchObject({ status: 'failed', reason: 'provider down' })
     expect(failed.inventory.rules.every(rule => rule.status === 'unclassified')).toBe(true)
-    const prose = await runRulesInventory({ root, executors: { claude: fakeExecutor(() => 'no json here') } })
+    const prose = await runRulesInventory({ root, classifier, executors: { claude: fakeExecutor(() => 'no json here') } })
     expect(prose.inventory.classification).toMatchObject({ status: 'failed', reason: expect.stringContaining('JSON') })
-    const fenced = await runRulesInventory({ root, executors: { claude: fakeExecutor(request => '```json\n' + JSON.stringify({ rules: [{ id: idsIn(request)[0], status: 'humanOnly' }] }) + '\n```') } })
+    const fenced = await runRulesInventory({ root, classifier, executors: { claude: fakeExecutor(request => '```json\n' + JSON.stringify({ rules: [{ id: idsIn(request)[0], status: 'humanOnly' }] }) + '\n```') } })
     expect(fenced.inventory.classification).toMatchObject({ status: 'classified', reason: expect.stringContaining('3 rule(s)') })
   })
 })
 
-describe('rules CLI and runtime context', () => {
+describe('rules CLI', () => {
   it('validates arguments and prints a summary or JSON', async () => {
     const root = tree({ 'AGENTS.md': AGENTS, 'package.json': '{"scripts":{"lint":"eslint ."}}' })
     const out: string[] = []
@@ -268,30 +261,23 @@ describe('rules CLI and runtime context', () => {
     expect(JSON.parse(out.at(-1)!)).toMatchObject({ type: 'rules-inventory', file: path.join(root, RULES_FILE), classification: { status: 'offline' } })
   })
 
-  it('hands the reviewer the human-only rules and the architect the gates when nothing is configured', async () => {
-    const backlog = tree({})
-    const repo = tree({ 'AGENTS.md': AGENTS, 'package.json': '{"scripts":{"test":"node --test"}}', '.specrails/agent-runtime.json': CONFIG })
-    const context = { backlogRoot: backlog, artifactRoot: repo, artifactRepositoryId: 'app', repositories: [{ id: 'app', name: 'App', path: repo }], specs: [] } as unknown as PipelineContext
-    expect(projectRulesContext(context)).toBeUndefined()
-    await runRulesInventory({ root: repo, executors: { claude: fakeExecutor(request => ({ rules: idsIn(request).map(id => ({ id, status: 'humanOnly' })) })) } })
-    const rules = projectRulesContext(context)!
-    expect(rules.gates).toEqual([{ id: 'test', kind: 'test', command: 'npm test' }])
-    expect(rules.humanOnly[0]).toEqual({ text: 'Frontend API calls use getApiBase() for every request', source: 'AGENTS.md:7' })
-    // The backlog's own inventory wins over the repository's.
-    mkdirSync(path.join(backlog, '.specrails'))
-    writeFileSync(path.join(backlog, RULES_FILE), JSON.stringify({ schemaVersion: 1, generatedAt: 'x', gates: [], rules: [{ id: 'r-1', text: 'Backlog rule', source: 'X:1', status: 'humanOnly' }], classification: { status: 'classified' } }))
-    expect(projectRulesContext(context)!.humanOnly).toEqual([{ text: 'Backlog rule', source: 'X:1' }])
-    writeFileSync(path.join(backlog, RULES_FILE), '{not json')
-    expect(projectRulesContext(context)!.gates).toHaveLength(1)
-
-    const reviewer = roleInstructions('reviewer', context, 'demo', { projectRules: rules })
-    expect(reviewer).toContain('## Project rules that need a human')
-    expect(reviewer).toContain('- Frontend API calls use getApiBase() for every request (AGENTS.md:7)')
-    const architect = roleInstructions('architect', context, 'demo', { projectRules: rules, verification: [] })
-    expect(architect).toContain('## Project gates (default verification)')
-    expect(architect).toContain('- `test` (test): `npm test`')
-    expect(roleInstructions('architect', context, 'demo', { projectRules: rules, verification: [{ repositoryId: 'app', command: 'npm', args: ['test'] }] })).not.toContain('## Project gates')
-    expect(roleInstructions('reviewer', context, 'demo', {})).not.toContain('## Project rules that need a human')
-    expect(readFileSync(path.join(repo, RULES_FILE), 'utf8')).toContain('"humanOnly"')
+  it('takes the classifier from --provider, --model and --effort, and says when there is none', async () => {
+    const root = tree({ 'AGENTS.md': AGENTS })
+    const out: string[] = []
+    const err: string[] = []
+    const io = { stdout: (text: string) => out.push(text), stderr: (text: string) => err.push(text) }
+    expect(await runRulesCommand({ root, json: true }, ['inventory'], io)).toBe(0)
+    expect(JSON.parse(out.at(-1)!).classification).toMatchObject({ status: 'unavailable', reason: expect.stringContaining('--provider') })
+    expect(await runRulesCommand({ root, model: 'opus' }, ['inventory'], io)).toBe(1)
+    expect(await runRulesCommand({ root, provider: 'somewhere' }, ['inventory'], io)).toBe(1)
+    expect(await runRulesCommand({ root, config: 'x.json' }, ['inventory'], io)).toBe(1)
+    expect(err.join('')).toContain('--model and --effort need --provider')
+    expect(err.join('')).toContain('--provider must be one of claude, codex, gemini, kimi')
+    expect(err.join('')).toContain('Unknown option --config')
+    const calls: AgentRequest[] = []
+    const executors = { codex: fakeExecutor(request => ({ rules: idsIn(request).map(id => ({ id, status: 'humanOnly' })) }), calls) }
+    expect(await runRulesCommand({ root, provider: 'codex', model: 'gpt-x', effort: 'high', json: true }, ['inventory'], { ...io, executors })).toBe(0)
+    expect(calls[0]).toMatchObject({ model: 'gpt-x' })
+    expect(JSON.parse(out.at(-1)!).classification).toMatchObject({ status: 'classified', provider: 'codex', model: 'gpt-x' })
   })
 })

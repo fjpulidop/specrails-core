@@ -10,6 +10,8 @@ export interface ProcessSpec {
   args: string[]
   cwd: string
   env: NodeJS.ProcessEnv
+  /** Applied after the agent environment is prepared: these values win over inherited ones (`session.open` env). */
+  extraEnv?: Readonly<Record<string, string>>
 }
 
 export interface ProcessHandlers {
@@ -45,7 +47,7 @@ export const MAX_LINE_BYTES = 16 * 1024 * 1024
 
 /** Production spawner: cross-spawn, own process group on POSIX, tree-kill on every platform. */
 export const spawnResidentProcess: ProcessSpawner = (spec, handlers) => {
-  const env = agentProcessEnvironment(spec.env)
+  const env = { ...agentProcessEnvironment(spec.env), ...spec.extraEnv }
   const child = crossSpawn(spec.command, spec.args, {
     cwd: spec.cwd,
     env,

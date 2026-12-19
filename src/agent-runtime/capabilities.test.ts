@@ -2,9 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { assertEffortSupported, cliCapabilities, configuredCapabilities, effortInvocationFacts, effortSettlementNote, memoizedCliCapabilities, resetCliCapabilityMemo, resolveEffortSupport, settleEffort, settleRequestEffort, unknownCapabilities, type EffortSettlement } from './capabilities.js'
+import { assertEffortSupported, cliCapabilities, effortInvocationFacts, effortSettlementNote, memoizedCliCapabilities, resetCliCapabilityMemo, resolveEffortSupport, settleEffort, settleRequestEffort, unknownCapabilities, type EffortSettlement } from './capabilities.js'
 import { ExecutorRegistry } from './executors.js'
-import { unknownUsage, type AgentRequest, type ExecutorCapabilities, type RuntimeConfig } from './executor-types.js'
+import { unknownUsage, type AgentRequest, type ExecutorCapabilities } from './executor-types.js'
 import { buildCliInvocation, CliExecutor } from './cli-executor.js'
 import { OpenAICompatibleExecutor } from './openai-executor.js'
 
@@ -38,7 +38,7 @@ describe('installed transport capability introspection', () => {
     expect(await cliCapabilities('codex', 'test-model', options)).toMatchObject({ effortSupport: 'unknown' })
     cache.client_version = '0.153.4'; cache.fetched_at = '2020-01-01'; save()
     expect(await cliCapabilities('codex', 'test-model', options)).toMatchObject({ effortSupport: 'unknown' })
-    const invocation = buildCliInvocation('codex', { role: 'developer', prompt: 'task', model: 'test-model', effort: 'medium', cwd: root, allowedRoots: [root] })
+    const invocation = buildCliInvocation('codex', { role: 'developer', access: 'write', prompt: 'task', model: 'test-model', effort: 'medium', cwd: root, allowedRoots: [root] })
     expect(invocation.args).toContain('model_reasoning_effort="medium"')
   })
   it("prefers the installed Codex client's own catalog over a cache another client rewrote", async () => {
@@ -63,17 +63,10 @@ describe('installed transport capability introspection', () => {
     expect(await cliCapabilities('kimi', 'k3', { runProcess })).toMatchObject({ transport: 'kimi-acp', continuation: 'unsupported', supportedEfforts: [] })
     expect(runProcess).not.toHaveBeenCalled()
   })
-  it('queries base and escalation models separately', async () => {
-    const capabilities = vi.fn(async (model?: string) => ({ transport: 'fixture', continuation: 'supported' as const, effortSupport: 'supported' as const, supportedEfforts: model === 'base' ? ['low'] : ['high'], observedEffort: false, observedModel: false }))
-    const registry = new ExecutorRegistry().register('fixture', { execute: async () => ({ text: 'ok', usage: unknownUsage() }), capabilities })
-    const config: RuntimeConfig = { schemaVersion: 1, enabled: true, providers: [], agents: { architect: { provider: 'fixture', model: 'base', escalation: { model: 'higher' } }, developer: { provider: 'fixture', model: 'base' }, reviewer: { provider: 'fixture', model: 'base' } }, verification: [] }
-    const result = await configuredCapabilities(config, registry)
-    expect(result.roles[1]).toMatchObject({ role: 'architect', tier: 'escalation', model: 'higher', supportedEfforts: ['high'] })
-  })
   it('rejects an unsupported API effort before any HTTP request', async () => {
     const fetch = vi.fn()
     const executor = new OpenAICompatibleExecutor({ id: 'api', kind: 'openai-compatible', baseUrl: 'http://localhost:1' }, { fetch })
-    await expect(executor.execute({ role: 'developer', model: 'model', effort: 'medium', prompt: 'task', cwd: '/', allowedRoots: ['/'] })).rejects.toMatchObject({ code: 'provider_capability_unsupported' })
+    await expect(executor.execute({ role: 'developer', access: 'write', model: 'model', effort: 'medium', prompt: 'task', cwd: '/', allowedRoots: ['/'] })).rejects.toMatchObject({ code: 'provider_capability_unsupported' })
     expect(fetch).not.toHaveBeenCalled()
   })
   it('reports an unconfirmed effort as a typed outcome without throwing', () => {
@@ -272,7 +265,7 @@ describe('effort mode: a preference never refuses, a required level refuses only
     const registry = new ExecutorRegistry().register('fixture', { capabilities: evidence, execute: async request => { received.push(request); return { text: 'ok', usage: unknownUsage() } } })
     return { registry, received }
   }
-  const turn = (extra: Partial<AgentRequest>): AgentRequest => ({ role: 'developer', prompt: 'task', cwd: '/', allowedRoots: ['/'], ...extra })
+  const turn = (extra: Partial<AgentRequest>): AgentRequest => ({ role: 'developer', access: 'write', prompt: 'task', cwd: '/', allowedRoots: ['/'], ...extra })
 
   it('the registry runs a preference at the provider default and keeps the strict refusal for a required level', async () => {
     const { registry, received } = registryWith(() => unknown)
@@ -323,10 +316,10 @@ describe('effort mode: a preference never refuses, a required level refuses only
 
   it('executors used directly honour the mode too', async () => {
     const fetch = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }), { status: 200, headers: { 'content-type': 'application/json' } }))
-    const executor = new OpenAICompatibleExecutor({ id: 'api', kind: 'openai-compatible', baseUrl: 'http://localhost:1', agentLoop: 'free' }, { fetch: fetch as unknown as typeof globalThis.fetch })
+    const executor = new OpenAICompatibleExecutor({ id: 'api', kind: 'openai-compatible', baseUrl: 'http://localhost:1' }, { fetch: fetch as unknown as typeof globalThis.fetch })
     const settlements: EffortSettlement[] = []
     const root = mkdtempSync(path.join(tmpdir(), 'effort-')); scratch.push(root)
-    await executor.execute({ role: 'reviewer', model: 'model', effort: 'medium', effortMode: 'preference', onEffortSettled: settlement => { settlements.push(settlement) }, prompt: 'task', cwd: root, allowedRoots: [root] }).catch(() => undefined)
+    await executor.execute({ role: 'reviewer', access: 'read', model: 'model', effort: 'medium', effortMode: 'preference', onEffortSettled: settlement => { settlements.push(settlement) }, prompt: 'task', cwd: root, allowedRoots: [root] }).catch(() => undefined)
     // The request was not refused for its effort: it reached the endpoint, without reasoning_effort.
     expect(settlements).toEqual([expect.objectContaining({ outcome: 'provider-default', reason: 'unsupported' })])
     expect(fetch).toHaveBeenCalled()
@@ -335,7 +328,7 @@ describe('effort mode: a preference never refuses, a required level refuses only
     const runProcess = vi.fn(async () => help)
     const cli = new CliExecutor('claude', { runProcess })
     // Required stays strict on a direct call; the refusal happens before the provider is invoked.
-    await expect(cli.execute({ role: 'developer', prompt: 'task', effort: 'high', cwd: root, allowedRoots: [root] })).rejects.toMatchObject({ code: 'provider_capability_unsupported' })
+    await expect(cli.execute({ role: 'developer', access: 'write', prompt: 'task', effort: 'high', cwd: root, allowedRoots: [root] })).rejects.toMatchObject({ code: 'provider_capability_unsupported' })
     expect(runProcess.mock.calls.every(call => (call as unknown as [{ args: string[] }])[0].args.includes('--help'))).toBe(true)
     resetCliCapabilityMemo({ runProcess })
   })

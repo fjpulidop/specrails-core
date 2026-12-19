@@ -30,7 +30,7 @@ A scope has at most one live host. A second host for the same scope fails
 | Method | Params | Result |
 | --- | --- | --- |
 | `initialize` | `{ protocolVersions: number[], host: { name, version }, scope }` | `{ protocolVersion, runtime: RuntimeIdentity, capabilities, drivers: DriverDescriptor[] }` |
-| `session.open` | `{ sessionId?, resume?: { sessionId }, driver, model, effort?, cwd, systemPrompt?, policy: SessionPolicy, metadata? }` | `{ sessionId, snapshot: SessionSnapshot }` |
+| `session.open` | `{ sessionId?, resume?: { sessionId }, driver, model, effort?, cwd, systemPrompt?, policy: SessionPolicy, metadata?, env? }` | `{ sessionId, snapshot: SessionSnapshot }` |
 | `session.send` | `{ sessionId, input: { inputId, text, attachments?, delivery: 'queue' \| 'steer' \| 'interrupt' } }` | `{ inputId, state }` (idempotent by `inputId`) |
 | `session.interrupt` | `{ sessionId }` | `{ turnId \| null }` |
 | `session.stopSubagents` | `{ sessionId, subagentIds? }` | `{ stopped: string[] }` (native and delegated) |
@@ -44,7 +44,7 @@ A scope has at most one live host. A second host for the same scope fails
 | `host.ping` | `{}` | `{ uptimeMs, sessions, residentProcesses }` |
 | `host.shutdown` | `{ graceMs? }` | `{}` (sent before the process exits) |
 
-`initialize` returns `capabilities: { sessions: 1, delegation: 1, flowSessions: 1, sessionBackgroundLimits: 1, sessionFreshProvider: 1 }`.
+`initialize` returns `capabilities: { sessions: 1, delegation: 1, flowSessions: 1, sessionBackgroundLimits: 1, sessionFreshProvider: 1, sessionEnv: 1 }`.
 Each driver descriptor in `drivers` may carry `capabilities.interrupt:
 'native' | 'emulated'`; treat its absence as "interrupt delivery unsupported"
 (an older Core). `capabilities.deferredMcpTools: true` means the driver defers
@@ -90,6 +90,21 @@ were inside the dead provider's own queue are recorded `interrupted`
 (reason `user_interrupt`) and reported by the next interruption notice. After a
 host restart an interrupted turn is never re-run, and an interrupting input that
 had not started is recorded `interrupted` (reason `restart`), like any input.
+
+### Session environment
+
+`session.open { …, env: { PORT: '4100', SPECRAILS_RUN_PORT_RANGE_START: '4100', … } }` (with
+`sessionEnv`; an older Core rejects the field) gives the provider process extra environment
+variables, merged over the environment it inherits after Core prepares it: the given values win.
+A host uses it to hand a session the port block and browser tool of the checkout it works in.
+
+- Accepted keys: `PORT`, `SPECRAILS_RUN_PORT`, `SPECRAILS_RUN_PORT_RANGE_START`,
+  `SPECRAILS_RUN_PORT_RANGE_END`, `SPECRAILS_BROWSE`, `SPECRAILS_BROWSE_EVIDENCE`. Any other key
+  fails the open with `invalid_params` naming it (`detail.path: 'env.<KEY>'`).
+- Values are strings of at most 4096 characters, without NUL or line breaks.
+- The env belongs to the session, like its `cwd`: it is journaled when the session opens and every
+  later provider process of the session gets it (a fresh provider session, a resume after a host
+  restart, a delegated sub-agent). `session.update` does not change it.
 
 ### Configuration updates
 
@@ -456,7 +471,7 @@ process resumes the provider session.
 With `policy.subagentRuntime.mode = 'delegated'` (initialize advertises
 `capabilities.delegation: 1`), Core launches sub-agents itself:
 
-- `session.delegate` opens a **child session** on the runtime's driver, model and effort. The child has the parent's cwd, permissions and MCP servers, and its sub-agents are disabled. It returns the sub-agent id at once. The parent journals `subagent.started` with `delegated: { driver, model }`.
+- `session.delegate` opens a **child session** on the runtime's driver, model and effort. The child has the parent's cwd, env, permissions and MCP servers, and its sub-agents are disabled. It returns the sub-agent id at once. The parent journals `subagent.started` with `delegated: { driver, model }`.
 - The child's text and tools appear in the parent as `subagent.output`. Its final answer becomes `subagent.result`, its spend `subagent.usage` with `billing: 'separate'` (native sub-agents report `'included'`). The child session then closes.
 - `session.waitSubagents` returns finished results; those are never sent to the agent again. Results nobody waited for are delivered to the parent in a `system` turn once its sub-agents settle, for every driver, bounded by `limits.maxSettleHandoffs`.
 - Delegated children outlive the parent's provider process. They end with their own session, an explicit `session.stopSubagents`, or the parent's `session.close`. After a host restart they are recorded as interrupted and their child sessions are closed.
