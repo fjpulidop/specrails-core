@@ -7,10 +7,11 @@ import { describe, expect, it } from 'vitest'
 /**
  * Dependency direction between the source modules:
  *
- *   shared   ← pipeline ← agent-runtime ← installer (lazily, for `runtime`)
+ *   shared ← agent-runtime ← cli.ts (the package bin's dispatcher)
  *
- * `pipeline/pipeline-state.ts` is copied on its own into every project as
- * `.specrails/runtime/pipeline-state.mjs`, so it may import Node built-ins only.
+ * Inside agent-runtime, the session runtime, host verification and the executors
+ * are separate surfaces; the only place that wires them together is the runtime
+ * command line (`agent-runtime/cli.ts`).
  */
 const SRC = path.dirname(fileURLToPath(import.meta.url))
 
@@ -30,16 +31,21 @@ function resolved(file: string, specifier: string): string {
 }
 
 describe('source architecture', () => {
+  it('has only the kept top-level modules', () => {
+    const entries = readdirSync(SRC, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
+    expect(entries).toEqual(['agent-runtime', 'shared'])
+    for (const removed of ['agent-runtime/engine', 'agent-runtime/graph', 'agent-runtime/compact', 'pipeline', 'installer']) expect(existsSync(path.join(SRC, removed))).toBe(false)
+  })
+
   it.each([
-    ['shared', ['pipeline/', 'agent-runtime/', 'installer/']],
-    ['pipeline', ['shared/', 'agent-runtime/', 'installer/']],
-    ['agent-runtime', ['installer/']],
+    ['shared', ['agent-runtime/', 'cli.ts']],
+    ['agent-runtime', ['cli.ts']],
   ])('%s never imports %j', (module, forbidden) => {
     const violations = sources(module).flatMap((file) =>
       imports(file)
         .filter((specifier) => specifier.startsWith('.'))
         .map((specifier) => resolved(file, specifier))
-        .filter((target) => forbidden.some((prefix) => target.startsWith(prefix)))
+        .filter((target) => forbidden.some((prefix) => target === prefix.replace(/\.ts$/, '.js') || target.startsWith(prefix)))
         .map((target) => `${file} → ${target}`),
     )
     expect(violations).toEqual([])
@@ -113,8 +119,21 @@ describe('source architecture', () => {
     })
   })
 
-  it.each(['pipeline-state.ts', 'spec-trace.ts'])('keeps the copied pipeline runtime %s free of package dependencies', (file) => {
-    const external = imports(path.join('pipeline', file)).filter((specifier) => !specifier.startsWith('node:'))
-    expect(external).toEqual([])
+  it('keeps host verification free of the session runtime and the executors', () => {
+    const allowed = ['agent-runtime/verification/', 'agent-runtime/command-environment.js', 'agent-runtime/liveness-clock.js', 'agent-runtime/execution-slots.js', 'shared/']
+    const violations = sources('agent-runtime/verification').flatMap((file) =>
+      imports(file).filter((specifier) => specifier.startsWith('.')).map((specifier) => resolved(file, specifier))
+        .filter((target) => !allowed.some((prefix) => target === prefix || target.startsWith(prefix)))
+        .map((target) => `${file} → ${target}`))
+    expect(violations).toEqual([])
+  })
+
+  it('lets the session runtime reach the executors only through the executor-backed driver and the shared process helpers', () => {
+    const SESSION = 'agent-runtime/session/'
+    const outsideSession = (file: string) => imports(file).filter((specifier) => specifier.startsWith('.')).map((specifier) => resolved(file, specifier))
+      .filter((target) => target.startsWith('agent-runtime/') && !target.startsWith(SESSION))
+    const allowed = new Set(['agent-runtime/executor-types.js', 'agent-runtime/cli-process.js', 'agent-runtime/provider-rate-limits.js'])
+    const violations = sources(SESSION.slice(0, -1)).flatMap((file) => outsideSession(file).filter((target) => !allowed.has(target)).map((target) => `${file} → ${target}`))
+    expect(violations).toEqual([])
   })
 })

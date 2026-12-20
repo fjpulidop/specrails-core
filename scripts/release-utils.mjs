@@ -44,7 +44,19 @@ export function validateRelease(root, tag, expectedSha) {
   git('merge-base', '--is-ancestor', sha, 'refs/remotes/origin/main')
   const json = (name) => JSON.parse(readFileSync(path.join(root, name), 'utf8'))
   validateVersions(version, json('package.json'), json('package-lock.json'), json('.release-please-manifest.json'))
+  validateDesktopLevel(json('package.json'), json('package-lock.json'))
   return { version, sha }
+}
+// The lowest Desktop level this Core works with, published in package.json
+// `engines` so Desktop can choose a Core from registry metadata alone (npm checks
+// only the node and npm engines). Desktop installs the newest Core whose level it
+// meets: raise it only when this Core relies on something older Desktops lack.
+export const DESKTOP_LEVEL_ENGINE = 'specrails-desktop-level'
+export function validateDesktopLevel(pkg, lock) {
+  const level = pkg.engines?.[DESKTOP_LEVEL_ENGINE]
+  if (typeof level !== 'string' || !/^>=[1-9]\d*$/.test(level)) throw new Error(`package.json engines["${DESKTOP_LEVEL_ENGINE}"] must be ">=N" (N the lowest Desktop level this Core works with)`)
+  if (lock && lock.packages?.['']?.engines?.[DESKTOP_LEVEL_ENGINE] !== level) throw new Error(`package-lock.json must carry the same engines["${DESKTOP_LEVEL_ENGINE}"] as package.json`)
+  return Number(level.slice(2))
 }
 export function validateArtifact(manifest, bytes, expected) {
   if (manifest.schemaVersion !== 1 || manifest.name !== 'specrails-core' || manifest.version !== expected.version || manifest.sha !== expected.sha) throw new Error('Package artifact identity differs from release')
@@ -54,7 +66,7 @@ export function validateArtifact(manifest, bytes, expected) {
 }
 export function validatePackFiles(files) {
   const names = new Set(files.map((file) => file.path))
-  for (const required of ['package.json', 'bin/specrails-core.mjs', 'dist/installer/cli.js', 'dist/pipeline/pipeline-state.js', 'integration-contract.json', 'pinned-versions.json', 'schemas/agent-runtime.schema.json', 'templates/commands/specrails/implement.md']) {
+  for (const required of ['package.json', 'bin/specrails-core.mjs', 'dist/cli.js', 'dist/agent-runtime/cli.js', 'dist/agent-runtime/index.js', 'dist/agent-runtime/session/index.js', 'dist/agent-runtime/verification/index.js', 'integration-contract.json']) {
     if (!names.has(required)) throw new Error(`Published package is missing ${required}`)
   }
   for (const name of names) {

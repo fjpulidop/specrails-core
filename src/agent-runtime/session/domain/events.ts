@@ -9,6 +9,8 @@ import type {
   SessionPolicy,
   SubagentKind,
   SubagentPhase,
+  TokenCounts,
+  TurnFailure,
   TurnOrigin,
   Usage,
 } from './types.js'
@@ -44,6 +46,9 @@ export type SessionEventBody =
    * A configuration change. `deferred` is always followed, for the pending change
    * as a whole, by exactly one `applied`, `superseded` (a later update made it a
    * no-op) or `dropped` (`reason`, e.g. the session closed first).
+   * `changes.providerSession: 'fresh'` applied = the provider session to resume
+   * is forgotten; the next turn starts a new one, prefixed with `changes.freshSeed`
+   * when there is one (`notice.seed` records the input that carried it).
    */
   | { type: 'session.updated'; changes: Record<string, unknown>; outcome: UpdateOutcome; reason?: string }
   | { type: 'session.closed'; reason: string }
@@ -54,15 +59,23 @@ export type SessionEventBody =
   | ({ type: 'turn.tool'; turnId: string } & ToolActivity)
   /** An image the provider generated during the turn, saved by the provider at `path` (absolute, local). */
   | { type: 'turn.image'; turnId: string; imageId: string; path: string; mimeType: string; prompt?: string }
-  | { type: 'turn.completed'; turnId: string; status: 'completed' | 'failed' | 'stopped' | 'interrupted'; text: string; error?: string; usage: Usage; context?: ContextUsage }
+  /** `failure` (contract 5.25, failed turns only) types the cause when the provider CLI's own error names an outage. */
+  | { type: 'turn.completed'; turnId: string; status: 'completed' | 'failed' | 'stopped' | 'interrupted'; text: string; error?: string; failure?: TurnFailure; usage: Usage; context?: ContextUsage }
   | { type: 'subagent.started'; subagentId: string; parentId: string | null; kind: SubagentKind; agentType?: string; description: string; prompt?: string; delegated?: { driver: string; model: string } }
   | { type: 'subagent.phase'; subagentId: string; phase: SubagentPhase; reason?: string }
   | { type: 'subagent.output'; subagentId: string; channel: 'text' | 'tool'; delta?: string; tool?: ToolActivity }
-  | { type: 'subagent.usage'; subagentId: string; usage: Usage; toolUses?: number; durationMs?: number; billing?: 'included' | 'separate' }
+  /**
+   * `usage`: what the provider reported in this update (Claude: progress totals; Codex: thread totals).
+   * `consumed` (5.26): cumulative tokens the sub-agent itself processed, by kind, as far as the provider
+   * itemizes them. `context` (5.26): how full the sub-agent's own context window is.
+   */
+  | { type: 'subagent.usage'; subagentId: string; usage: Usage; toolUses?: number; durationMs?: number; billing?: 'included' | 'separate'; consumed?: TokenCounts; context?: ContextUsage }
   | { type: 'subagent.result'; subagentId: string; summary: string }
   | { type: 'subagents.settled'; settled: boolean; live: number }
   | { type: 'output.truncated'; scope: { turnId: string } | { subagentId: string }; droppedEvents: number; droppedBytes: number }
   | { type: 'notice.interruption'; subagentIds: string[]; inputIds: string[] }
+  /** The fresh provider session's seed (`session.update.freshSeed`, `chars` long) was prefixed to this input, the one that starts its first turn. */
+  | { type: 'notice.seed'; inputId: string; chars: number }
   | { type: 'provider.diagnostic'; level: 'info' | 'warning'; code: string; message: string }
   /** The provider account's usage-limit state, as last reported (replaces the previous one). */
   | { type: 'provider.rate-limit'; rateLimit: RateLimitInfo }
@@ -101,6 +114,7 @@ export const SESSION_EVENT_TYPES = Object.freeze([
   'subagents.settled',
   'output.truncated',
   'notice.interruption',
+  'notice.seed',
   'provider.diagnostic',
   'provider.rate-limit',
 ] as const satisfies readonly SessionEventType[])

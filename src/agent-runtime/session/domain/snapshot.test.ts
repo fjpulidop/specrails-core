@@ -182,6 +182,38 @@ describe('session snapshot', () => {
     }
   })
 
+  it('forgets the provider session to resume, and the notice about its lost work, when a fresh provider session applies', () => {
+    const base: SessionEventBody[] = [
+      ...backgroundRun.slice(0, 1),
+      { type: 'session.provider-ref', providerSessionRef: 'prov-1' },
+      { type: 'input.accepted', inputId: 'u1', delivery: 'queue', text: 'hi' },
+      { type: 'input.state', inputId: 'u1', state: 'interrupted', reason: 'crashed' },
+    ]
+    const deferred = fold([...base, { type: 'session.updated', changes: { providerSession: 'fresh' }, outcome: 'deferred' }])
+    expect(deferred).toMatchObject({ providerSessionRef: 'prov-1', pendingUpdate: { providerSession: 'fresh' }, pendingInterruptions: { inputIds: ['u1'] } })
+    const applied = fold([...base, { type: 'session.updated', changes: { providerSession: 'fresh' }, outcome: 'deferred' }, { type: 'session.updated', changes: { model: 'sonnet', providerSession: 'fresh' }, outcome: 'applied' }])
+    expect(applied).toMatchObject({ providerSessionRef: null, model: 'sonnet', pendingInterruptions: { subagentIds: [], inputIds: [] } })
+    expect(applied).not.toHaveProperty('pendingUpdate')
+    // Settled without applying (superseded, dropped): the provider session is still the one to resume.
+    for (const outcome of ['superseded', 'dropped'] as const) {
+      expect(fold([...base, { type: 'session.updated', changes: { providerSession: 'fresh' }, outcome, reason: 'x' }]).providerSessionRef).toBe('prov-1')
+    }
+    // The next provider session reports its own reference.
+    expect(fold([...base, { type: 'session.updated', changes: { providerSession: 'fresh' }, outcome: 'applied' }, { type: 'session.provider-ref', providerSessionRef: 'prov-2' }]).providerSessionRef).toBe('prov-2')
+  })
+
+  it('arms a fresh provider session\'s seed until notice.seed delivers it; the latest request decides', () => {
+    const base = backgroundRun.slice(0, 1)
+    const seeded: SessionEventBody = { type: 'session.updated', changes: { providerSession: 'fresh', freshSeed: 'S1' }, outcome: 'applied' }
+    expect(fold([...base, { type: 'session.updated', changes: { providerSession: 'fresh', freshSeed: 'S1' }, outcome: 'deferred' }])).toMatchObject({ pendingUpdate: { freshSeed: 'S1' } })
+    expect(fold([...base, seeded]).freshSeed).toBe('S1')
+    // A configuration change keeps it; another fresh request replaces or clears it.
+    expect(fold([...base, seeded, { type: 'session.updated', changes: { model: 'sonnet' }, outcome: 'applied' }]).freshSeed).toBe('S1')
+    expect(fold([...base, seeded, { type: 'session.updated', changes: { providerSession: 'fresh', freshSeed: 'S2' }, outcome: 'applied' }]).freshSeed).toBe('S2')
+    expect(fold([...base, seeded, { type: 'session.updated', changes: { providerSession: 'fresh' }, outcome: 'applied' }])).not.toHaveProperty('freshSeed')
+    expect(fold([...base, seeded, { type: 'input.accepted', inputId: 'h1', delivery: 'queue', text: 'go' }, { type: 'notice.seed', inputId: 'h1', chars: 2 }])).not.toHaveProperty('freshSeed')
+  })
+
   describe('finished sub-agent history', () => {
     const at = (second: number) => new Date(Date.UTC(2026, 9, 7, 10, 0, second)).toISOString()
     const opened = (history: number): SessionEventBody => ({ type: 'session.opened', driver: 'claude', model: 'm', policy: { ...policy, limits: { ...DEFAULT_LIMITS, subagentHistory: history } }, resumed: false, providerSessionRef: null })

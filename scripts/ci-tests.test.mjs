@@ -73,19 +73,6 @@ test('a failed general or isolated recovery run fails the partition', () => {
     assert.equal(calls, failedInvocation, 'Do not continue after a failed suite')
   }
 })
-test('the full offline definition corpus runs in parallel with retained failure evidence', () => {
-  const ci = yaml(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'))
-  const job = ci.jobs['definition-evaluation']
-  const ids = ['implementation', 'implementation-component'].map(name =>
-    JSON.parse(readFileSync(new URL(`../src/agent-runtime/engine/__fixtures__/${name}.json`, import.meta.url), 'utf8')).id)
-  assert.deepEqual(job.strategy.matrix.definition, ids)
-  assert.equal(job.strategy['fail-fast'], false)
-  assert.equal(job.steps.some(step => step.run === 'npm run build'), true)
-  assert.equal(job.steps.some(step => step.run?.startsWith('node scripts/evaluate-definition-corpus.mjs')), true)
-  const artifact = job.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'))
-  assert.equal(artifact.if, 'always()')
-  assert.equal(artifact.with['if-no-files-found'], 'error')
-})
 test('sharded general partitions exclude runtime and recovery suites; recovery runs alone and serially', () => {
   const [general] = record('general-2/3')
   const exclusions = general.filter((_, index) => general[index - 1] === '--exclude')

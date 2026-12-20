@@ -1,14 +1,15 @@
 # Agent session runtime architecture
 
-The agent session runtime makes Core the single engine for interactive agent
+The agent session runtime makes Core the one runtime for interactive agent
 work: missions, explore chats, refinements and any future conversational
 surface. A host application, such as Specrails Desktop, starts one long-lived
 session host per scope and drives it over the [session protocol](protocol.md).
 The host owns product rules and presentation; Core owns provider processes,
 sub-agents, usage semantics and durable session state.
 
-The batch runtime (`runtime run|resume`, engine v1/v2, `ExecutorRegistry`) is
-a separate subsystem and is unchanged by this one.
+Providers without a resident process (Gemini, Kimi, OpenAI-compatible endpoints)
+run through the batch executors (`ExecutorRegistry`, `drivers/executor/`), one
+invocation per turn.
 
 ## Layers
 
@@ -79,6 +80,7 @@ Extension is a reviewed Core change.
 - Events are committed before any notification. A provider write happens only after its input is committed, so a crash in between yields `input.interrupted`, never a replay.
 - A restarted host marks running turns, inputs and sub-agents `interrupted` (reason `restart`). It starts no provider process until a client opens the session.
 - A deferred configuration change is owned by the session until it is settled: it applies at the first point a process restart would cut nothing (idle, after any retirement or crash, at host startup, before the next input), or ends `superseded` / `dropped`. It is never left pending.
+- A fresh provider session (`session.update { providerSession: 'fresh' }`) is a deferred change with a stricter safe point (no sub-agent at all, the session settled). Until it applies Core writes nothing new to the old provider session: inputs are held for the fresh process and Core starts no turn of its own there. Its optional seed is prefixed to whichever input starts the fresh session's first turn. Drivers only see `providerSessionRef: null` at open, so every provider gets it without driver code.
 - Background caps (`backgroundMaxMs`, `backgroundBudgetUsd`) are application policy, the same for every driver: they retire a process only between turns, or between tool calls once `limitGraceMs` has passed, and the retirement says why so a host can resume. Hang guards (`stallMs`, inactivity limits) are separate.
 - One host owns a scope's journal through an epoch-fenced lease. Stale owners are fenced.
 

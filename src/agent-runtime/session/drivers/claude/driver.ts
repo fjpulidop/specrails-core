@@ -121,7 +121,7 @@ export class ClaudeDriverFactory implements DriverFactory {
     let closed = false
     const spawner = this.options.spawner ?? spawnResidentProcess
     const child = spawner(
-      { command: this.options.binary ?? 'claude', args: claudeArgs(spec, systemPromptFile ? { systemPromptFile } : {}), cwd: spec.cwd, env: claudeEnv(spec.policy, this.options.env ?? process.env) },
+      { command: this.options.binary ?? 'claude', args: claudeArgs(spec, systemPromptFile ? { systemPromptFile } : {}), cwd: spec.cwd, env: claudeEnv(spec.policy, this.options.env ?? process.env), ...(spec.env ? { extraEnv: spec.env } : {}) },
       {
         onLine: (line) => {
           if (closed) return

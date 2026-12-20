@@ -7,7 +7,7 @@
  */
 import type { SessionEvent, SessionEventEnvelope, ToolActivity } from './domain/events.js'
 import type { SessionSnapshot } from './domain/snapshot.js'
-import type { Attachment, ContextUsage, DriverDescriptor, InputDelivery, OutputChannel, RateLimitInfo, SessionPolicy, SubagentKind, SubagentPhase } from './domain/types.js'
+import type { Attachment, ContextUsage, DriverDescriptor, InputDelivery, OutputChannel, RateLimitInfo, SessionPolicy, SubagentKind, SubagentPhase, TokenCounts } from './domain/types.js'
 import type { ReportedUsage, UsageBaseline } from './domain/usage.js'
 
 // ── Drivers ─────────────────────────────────────────────────────────────────
@@ -23,6 +23,8 @@ export interface DriverOpenSpec {
   policy: SessionPolicy
   /** Provider session to resume (Claude session id, Codex thread id), if any. */
   providerSessionRef: string | null
+  /** Extra environment of the provider process (`session.open` env), over the inherited one. */
+  env?: Readonly<Record<string, string>>
 }
 
 export interface DriverInput {
@@ -45,6 +47,8 @@ export type CloseReason =
   | 'user_stop'
   | 'host_request'
   | 'config_change'
+  /** `session.update { providerSession: 'fresh' }`: the next process starts a new provider session. */
+  | 'fresh_session'
   | 'evicted'
   | 'shutdown'
   | 'session_closed'
@@ -69,7 +73,7 @@ export type DriverEvent =
   | { kind: 'subagent.phase'; subagentId: string; phase: SubagentPhase; reason?: string }
   | { kind: 'subagent.output'; subagentId: string; channel: 'text' | 'tool'; delta?: string; tool?: ToolActivity }
   /** Cumulative per-sub-agent usage as reported (the application derives deltas when needed). */
-  | { kind: 'subagent.usage'; subagentId: string; usage: ReportedUsage; toolUses?: number; durationMs?: number }
+  | { kind: 'subagent.usage'; subagentId: string; usage: ReportedUsage; toolUses?: number; durationMs?: number; consumed?: TokenCounts; context?: ContextUsage }
   | { kind: 'subagent.result'; subagentId: string; summary: string }
   /** The provider's authoritative list of live sub-agent ids, when it reports one. */
   | { kind: 'roster'; liveSubagentIds: string[] }
@@ -111,6 +115,8 @@ export interface SessionRecord {
   cwd: string
   createdAt: string
   metadata: Record<string, unknown>
+  /** Extra provider environment the session was opened with; kept for its whole life. */
+  env?: Record<string, string>
 }
 
 export interface SessionSummary {

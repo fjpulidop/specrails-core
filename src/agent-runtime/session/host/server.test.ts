@@ -112,6 +112,28 @@ describe('SessionHost protocol', () => {
     expect(((await client.call('host.ping')).result as Json)).toMatchObject({ sessions: 1, residentProcesses: 1 })
   })
 
+  it('starts a fresh provider session on request over the wire', async () => {
+    const { client, factory } = await boot()
+    const init = (await client.call('initialize', { protocolVersions: [1], host: { name: 't', version: '1' } })).result as Json
+    expect((init.capabilities as Json).sessionFreshProvider).toBe(1)
+    const sessionId = String(((await client.call('session.open', { driver: 'scripted', model: 'm', cwd: '/r', policy })).result as Json).sessionId)
+    await client.call('session.send', { sessionId, input: { inputId: 'u1', text: 'hi', delivery: 'queue' } })
+    const first = factory.last
+    first.emit(
+      { kind: 'provider.ref', providerSessionRef: 'prov-1' },
+      { kind: 'input.receipt', inputId: 'u1', state: 'started' },
+      { kind: 'turn.started', trigger: 'input', inputIds: ['u1'] },
+    )
+    expect(((await client.call('session.update', { sessionId, providerSession: 'stale' })).error as Json).data).toMatchObject({ code: 'invalid_params' })
+    expect((await client.call('session.update', { sessionId, providerSession: 'fresh' })).result).toEqual({ outcome: 'deferred' })
+    first.emit({ kind: 'turn.completed', status: 'completed', text: 'hello', usage: {} })
+    await tick(); await tick()
+    const updated = client.notifications('session.event').map((params) => params.event as Json).filter((event) => event.type === 'session.updated')
+    expect(updated).toMatchObject([{ changes: { providerSession: 'fresh' }, outcome: 'deferred' }, { changes: { providerSession: 'fresh' }, outcome: 'applied' }])
+    expect(first.closed).toBe('fresh_session')
+    expect(((await client.call('session.snapshot', { sessionId })).result as Json).providerSessionRef).toBeNull()
+  })
+
   it('redacts secrets in the journal, the live feed, replay and snapshots, but delivers raw input to the provider', async () => {
     const { client, factory, runtime } = await boot()
     const secret = 'ghp_' + 'M4n5B6v7C8'.repeat(4)

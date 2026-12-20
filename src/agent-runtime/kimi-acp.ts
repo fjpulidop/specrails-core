@@ -6,12 +6,12 @@ import { parseStructuredText } from './openai-executor.js'
 import { WorkspaceTools } from './workspace-tools.js'
 
 function record(value: unknown): Record<string, unknown> { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {} }
-/** Native ACP v1 keeps Kimi 0.27 read-only roles usable without a platform skill or a model call during capability negotiation. */
-export async function executeKimiReadonlyAcp(request: AgentRequest, options: { runProcess?: CliProcessRunner; env?: NodeJS.ProcessEnv; openspecBridge?: { command: string; args: string[] } } = {}): Promise<AgentResult> {
+/** Native ACP v1 keeps Kimi 0.27 read-only invocations usable without a platform skill or a model call during capability negotiation. */
+export async function executeKimiReadonlyAcp(request: AgentRequest, options: { runProcess?: CliProcessRunner; env?: NodeJS.ProcessEnv } = {}): Promise<AgentResult> {
   request = normalizeAgentRequest(request)
-  if (request.access === 'write' && !options.openspecBridge) throw new AgentExecutionError('Read-only ACP transport cannot execute developer roles', 'invalid_request')
+  if (request.access === 'write') throw new AgentExecutionError('The read-only ACP transport cannot run a writing invocation', 'invalid_request')
   if (request.maxCostUsd !== undefined) throw new AgentExecutionError('Kimi cannot enforce a strict USD cap', 'cost_limit_unsupported')
-  if (request.maxTokens !== undefined) throw new AgentExecutionError('Kimi 0.27 ACP does not report authoritative token usage. Remove the token cap or choose another provider for this role.', 'usage_unavailable')
+  if (request.maxTokens !== undefined) throw new AgentExecutionError('Kimi 0.27 ACP does not report authoritative token usage. Remove the token cap or choose another provider.', 'usage_unavailable')
   const readOnly = request.access === 'read'
   const mode = readOnly ? 'plan' : 'auto'
   const tools = new WorkspaceTools(request.cwd, request.allowedRoots, request.access!)
@@ -25,7 +25,7 @@ export async function executeKimiReadonlyAcp(request: AgentRequest, options: { r
   const prompt = (): void => {
     send('session/prompt', { sessionId, prompt: [{ type: 'text', text: request.prompt }] }, result => {
       if (result.stopReason !== 'end_turn' || !text.trim()) throw new AgentExecutionError('Kimi ACP did not return a complete final result', 'incomplete_response')
-      if (permissionDenied) throw new AgentExecutionError('Kimi requested a forbidden operation during a read-only role', 'tool_policy_violation')
+      if (permissionDenied) throw new AgentExecutionError('Kimi requested a forbidden operation during a read-only invocation', 'tool_policy_violation')
       completed = true
       transport!.complete()
     })
@@ -68,7 +68,7 @@ export async function executeKimiReadonlyAcp(request: AgentRequest, options: { r
       const respond = (result: Record<string, unknown>): void => transport!.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }))
       const deny = (): void => {
         permissionDenied = true
-        transport!.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Operation unavailable in a read-only Specrails role' } }))
+        transport!.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Operation unavailable in a read-only Specrails invocation' } }))
       }
       if (!sessionId || params.sessionId !== sessionId) { deny(); return }
       if (message.method === 'fs/read_text_file') {
@@ -91,9 +91,6 @@ export async function executeKimiReadonlyAcp(request: AgentRequest, options: { r
         const file = input.path ?? input.file_path
         const choices = Array.isArray(params.options) ? params.options.map(record) : []
         const allow = choices.find(option => option.kind === 'allow_once')
-        if (options.openspecBridge && ['mcp__specrails_openspec__workflow', 'mcp__specrails_openspec__read_verification_evidence'].includes(typeof tool.title === 'string' ? tool.title : '') && typeof allow?.optionId === 'string') {
-          respond({ outcome: { outcome: 'selected', optionId: allow.optionId } }); return
-        }
         if (!readOnly && typeof allow?.optionId === 'string') {
           respond({ outcome: { outcome: 'selected', optionId: allow.optionId } }); return
         }
@@ -104,7 +101,7 @@ export async function executeKimiReadonlyAcp(request: AgentRequest, options: { r
             return
           } catch { /* reject an unscoped or unsupported read */ }
         }
-        // No pre-existing provider permission can authorize a write/shell/mode switch for this role.
+        // No pre-existing provider permission can authorize a write/shell/mode switch for this invocation.
         permissionDenied = true
         respond({ outcome: { outcome: 'cancelled' } })
         return
@@ -122,27 +119,27 @@ export async function executeKimiReadonlyAcp(request: AgentRequest, options: { r
   }
   const result = await (options.runProcess ?? runCliProcess)({ command: 'kimi', args: ['acp'] }, {
     cwd: tools.cwd, signal: request.signal, // No total time limit unless the request sets one; the idle timeout still applies.
-    timeoutMs: request.timeoutMs ?? 0, idleTimeoutMs: request.idleTimeoutMs, env: options.env, onLine: onMessage,
+    timeoutMs: request.timeoutMs ?? 0, idleTimeoutMs: request.idleTimeoutMs, env: request.env && Object.keys(request.env).length ? { ...(options.env ?? process.env), ...request.env } : options.env, onLine: onMessage,
     duplex: control => {
       transport = control
       send('initialize', { protocolVersion: 1, clientInfo: { name: 'specrails-core', version: '1' }, clientCapabilities: { fs: { readTextFile: readOnly, writeTextFile: readOnly }, terminal: readOnly } }, initialized => {
         if (initialized.protocolVersion !== 1) throw new AgentExecutionError('Kimi ACP protocol version is unsupported', 'provider_capability_unsupported')
         const capabilities = record(record(initialized.agentCapabilities).sessionCapabilities)
-        if (tools.roots.length > 1 && capabilities.additionalDirectories === undefined) throw new AgentExecutionError('This Kimi ACP version cannot expose multiple repositories. Upgrade Kimi or use another provider for this read-only role.', 'provider_capability_unsupported')
-        send('session/new', { cwd: tools.cwd, mcpServers: options.openspecBridge ? [{ name: 'specrails_openspec', ...options.openspecBridge, env: [] }] : [], ...(tools.roots.length > 1 ? { additionalDirectories: tools.roots.filter(root => root !== tools.cwd) } : {}) }, session => {
+        if (tools.roots.length > 1 && capabilities.additionalDirectories === undefined) throw new AgentExecutionError('This Kimi ACP version cannot expose multiple repositories. Upgrade Kimi or use another provider for this read-only invocation.', 'provider_capability_unsupported')
+        send('session/new', { cwd: tools.cwd, mcpServers: [], ...(tools.roots.length > 1 ? { additionalDirectories: tools.roots.filter(root => root !== tools.cwd) } : {}) }, session => {
           if (typeof session.sessionId !== 'string' || !session.sessionId) throw new AgentExecutionError('Kimi ACP returned no session id', 'invalid_response')
           sessionId = session.sessionId
           const modes = record(session.modes)
           const modeOption = Array.isArray(session.configOptions) ? session.configOptions.map(record).find(option => option.id === 'mode') : undefined
           const available = Array.isArray(modes.availableModes) ? modes.availableModes.map(record) : []
           const modeValues = Array.isArray(modeOption?.options) ? modeOption.options.map(record) : []
-          if (!available.some(item => item.id === mode) && !modeValues.some(item => item.value === mode)) throw new AgentExecutionError('Kimi ACP does not expose enforced plan mode; upgrade Kimi Code before using a read-only role', 'provider_capability_unsupported')
+          if (!available.some(item => item.id === mode) && !modeValues.some(item => item.value === mode)) throw new AgentExecutionError('Kimi ACP does not expose enforced plan mode; upgrade Kimi Code before using a read-only invocation', 'provider_capability_unsupported')
           selectMode()
         })
       })
     },
   })
-  if (result.exitCode !== 0 || !completed) throw new AgentExecutionError('Kimi ACP exited before completing the role', 'incomplete_response')
+  if (result.exitCode !== 0 || !completed) throw new AgentExecutionError('Kimi ACP exited before completing the invocation', 'incomplete_response')
   const usage = unknownUsage()
   request.onEvent?.({ kind: 'usage', usage })
   return { text, usage, sessionId, structured: parseStructuredText(text) }

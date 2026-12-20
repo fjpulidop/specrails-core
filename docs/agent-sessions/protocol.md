@@ -6,9 +6,11 @@ JSON-RPC 2.0. Each message is one JSON object on one line (NDJSON) of at most
 
 `runtime api` advertises `capabilities.sessions = 1` when this protocol is
 available, `capabilities.flowSessions = 1` when `session.send` accepts
-`delivery: 'interrupt'`, and `capabilities.sessionBackgroundLimits = 1` when
+`delivery: 'interrupt'`, `capabilities.sessionBackgroundLimits = 1` when
 policies accept the [background limits](#background-limits) and
-`session.updated` can report `superseded` or `dropped`. `integration-contract.json` → `agentRuntime.sessions`
+`session.updated` can report `superseded` or `dropped`, and
+`capabilities.sessionFreshProvider = 1` when `session.update` accepts
+[`providerSession: 'fresh'` and `freshSeed`](#fresh-provider-session). `integration-contract.json` → `agentRuntime.sessions`
 lists the protocol versions, the CLI operation, the journal root, the event
 types, the `initialize` capabilities and the deliveries; a contract test keeps
 them in sync with the code.
@@ -28,13 +30,13 @@ A scope has at most one live host. A second host for the same scope fails
 | Method | Params | Result |
 | --- | --- | --- |
 | `initialize` | `{ protocolVersions: number[], host: { name, version }, scope }` | `{ protocolVersion, runtime: RuntimeIdentity, capabilities, drivers: DriverDescriptor[] }` |
-| `session.open` | `{ sessionId?, resume?: { sessionId }, driver, model, effort?, cwd, systemPrompt?, policy: SessionPolicy, metadata? }` | `{ sessionId, snapshot: SessionSnapshot }` |
+| `session.open` | `{ sessionId?, resume?: { sessionId }, driver, model, effort?, cwd, systemPrompt?, policy: SessionPolicy, metadata?, env? }` | `{ sessionId, snapshot: SessionSnapshot }` |
 | `session.send` | `{ sessionId, input: { inputId, text, attachments?, delivery: 'queue' \| 'steer' \| 'interrupt' } }` | `{ inputId, state }` (idempotent by `inputId`) |
 | `session.interrupt` | `{ sessionId }` | `{ turnId \| null }` |
 | `session.stopSubagents` | `{ sessionId, subagentIds? }` | `{ stopped: string[] }` (native and delegated) |
 | `session.delegate` | `{ sessionId, description, prompt, agentType?, contextTurns? }` | `{ subagentId }`, or `limit_reached` |
 | `session.waitSubagents` | `{ sessionId, subagentIds?, timeoutMs }` | `{ results: [{ subagentId, description, status, result }], running: string[] }` |
-| `session.update` | `{ sessionId, model?, effort?, systemPrompt?, policy? }` | `{ outcome: 'applied' \| 'deferred' }` |
+| `session.update` | `{ sessionId, model?, effort?, systemPrompt?, policy?, providerSession?: 'fresh', freshSeed?: string }` | `{ outcome: 'applied' \| 'deferred' }` |
 | `session.close` | `{ sessionId, reason }` | `{}` |
 | `session.snapshot` | `{ sessionId }` | `SessionSnapshot` |
 | `session.events` | `{ sessionId, afterSeq, limit? }` | `{ events: SessionEvent[], nextSeq, hasMore }` |
@@ -42,7 +44,7 @@ A scope has at most one live host. A second host for the same scope fails
 | `host.ping` | `{}` | `{ uptimeMs, sessions, residentProcesses }` |
 | `host.shutdown` | `{ graceMs? }` | `{}` (sent before the process exits) |
 
-`initialize` returns `capabilities: { sessions: 1, delegation: 1, flowSessions: 1, sessionBackgroundLimits: 1 }`.
+`initialize` returns `capabilities: { sessions: 1, delegation: 1, flowSessions: 1, sessionBackgroundLimits: 1, sessionFreshProvider: 1, sessionEnv: 1 }`.
 Each driver descriptor in `drivers` may carry `capabilities.interrupt:
 'native' | 'emulated'`; treat its absence as "interrupt delivery unsupported"
 (an older Core). `capabilities.deferredMcpTools: true` means the driver defers
@@ -89,6 +91,21 @@ were inside the dead provider's own queue are recorded `interrupted`
 host restart an interrupted turn is never re-run, and an interrupting input that
 had not started is recorded `interrupted` (reason `restart`), like any input.
 
+### Session environment
+
+`session.open { …, env: { PORT: '4100', SPECRAILS_RUN_PORT_RANGE_START: '4100', … } }` (with
+`sessionEnv`; an older Core rejects the field) gives the provider process extra environment
+variables, merged over the environment it inherits after Core prepares it: the given values win.
+A host uses it to hand a session the port block and browser tool of the checkout it works in.
+
+- Accepted keys: `PORT`, `SPECRAILS_RUN_PORT`, `SPECRAILS_RUN_PORT_RANGE_START`,
+  `SPECRAILS_RUN_PORT_RANGE_END`, `SPECRAILS_BROWSE`, `SPECRAILS_BROWSE_EVIDENCE`. Any other key
+  fails the open with `invalid_params` naming it (`detail.path: 'env.<KEY>'`).
+- Values are strings of at most 4096 characters, without NUL or line breaks.
+- The env belongs to the session, like its `cwd`: it is journaled when the session opens and every
+  later provider process of the session gets it (a fresh provider session, a resume after a host
+  restart, a delegated sub-agent). `session.update` does not change it.
+
 ### Configuration updates
 
 `session.update` replaces the fields it carries; `policy` is resolved as a whole, so send the complete policy. An update that leaves the effective configuration unchanged is a no-op: nothing is journaled and the resident process keeps running. Hosts may re-send their configuration before every turn. A real change retires the process, because provider flags are fixed at spawn, so it applies at once only when that would cut nothing. It is `deferred` while any of these runs:
@@ -108,6 +125,55 @@ Every `deferred` is followed, for the pending change as a whole, by exactly one 
 | `dropped` | It was never applied; `reason` says why (`session_closed`: the session closed first). |
 
 A host that holds user input until a deferred change applies waits for the next `session.updated` whose outcome is not `deferred`.
+
+### Fresh provider session
+
+`session.update { sessionId, providerSession: 'fresh', freshSeed? }` (with `sessionFreshProvider`; an older Core rejects both fields) asks for the next turn to start a new provider session: no resume and no provider history. A host uses it to renew a long conversation at a step boundary with its own handoff, without closing the Core session. It works the same for every driver: the next process opens without a provider session to resume (Claude without `--resume`, Codex `thread/start`, executor-backed drivers without a resume id and with the system prompt again).
+
+It is a request, not configuration: send it only when you want the reset. It applies at the first point where nothing would be cut, which is stricter than for a configuration change:
+
+- no turn, and no interrupt waiting for its turn;
+- no input sent before the request still on its way (held by Core, or written to the provider and not started);
+- no sub-agent running, delegated ones included (their results belong to this conversation), and the session settled (`subagents.settled`).
+
+When it applies, Core journals `session.updated { changes: { providerSession: 'fresh' }, outcome: 'applied' }`, which clears `snapshot.providerSessionRef` and the pending interruption notice (it described the old provider session's work). A live process then retires with `session.process { state: 'retired', reason: 'fresh_session' }`; nothing that process still reports is journaled. The next turn journals a new `session.provider-ref`, and its usage starts from zero.
+
+When the session is busy the call returns `deferred` and journals `session.updated { changes: { providerSession: 'fresh' }, outcome: 'deferred' }`. The pending request follows the deferred-change rules above: it is never stranded (it applies when the session settles, after any retirement or crash, at host startup through `snapshot.pendingUpdate`, before the next `session.send` and on the next `session.update`) and gets exactly one terminal outcome: `applied`, `superseded` (`reason: 'unchanged'`: no provider history was left to drop) or `dropped` (`reason: 'session_closed'`).
+
+While it is pending, nothing new reaches the old provider session:
+
+| What | Happens |
+| --- | --- |
+| `session.send` (any delivery) | Accepted and held by Core (`input.state` stays `accepted`). Once the request applies, held inputs go to the fresh process in order, as queued inputs; the first one starts its first turn. The journal keeps the delivery the host sent. |
+| `delivery: 'interrupt'` | Also stops the running turn (it ends `interrupted`, partial text kept) and goes ahead of the held inputs that are not interrupts. If the provider ignores the stop for the interrupt grace (5 s), the process retires (`user_stop`, running native sub-agents end `interrupted`) and the request applies once nothing else blocks it. |
+| Inputs sent before the request | Run in the old provider session first, in order; the request applies after them. |
+| Sub-agent results | Core starts no turn of its own in the old provider session (`resume-agent` collection, delegated results). Delegated results still owed are delivered after the first turn of the fresh session, so the host's handoff comes first. |
+| A turn the provider starts on its own | A continuation the provider starts itself while the request waits (Claude, after a background sub-agent finishes) belongs to the work that is running: it ends before the request applies. |
+| Endings | A provider crash, stall or any other retirement is a safe point: the request applies and the held inputs go to the fresh process. `session.close` drops the request and interrupts the held inputs. A host shutdown applies the request without starting a process; held inputs end `interrupted` (`shutdown`). After a host restart the request applies at startup; held inputs, which lived in the old host, are recorded `interrupted` (`restart`). |
+
+Repeated requests coalesce: while one is pending, another returns `deferred` and journals nothing; a session with no provider history to drop (no provider session reference and no process) answers `applied` and journals nothing. Configuration changes sent in the same update, or still pending from an earlier one, apply together with it in one `applied` outcome; the process retires once, with reason `fresh_session`.
+
+#### Seed
+
+`freshSeed` (1 to 1,048,576 characters, only together with `providerSession: 'fresh'`) is the context the fresh provider session starts with, typically the host's structured handoff. `sessionFreshProvider: 1` includes it. Core prefixes it, followed by a blank line, to the first input the new provider session receives, whatever starts that first turn:
+
+- a host input (sent before or after the request applied);
+- a turn Core starts itself with delegated sub-agent results. Without a seed such a turn waits for the host's first turn; with a seed it may start the fresh session, unless a host input is waiting (the input goes first and carries the seed).
+
+A provider cannot start a turn on its own in a session that has had none, so every first turn starts from one of these inputs.
+
+- **Persistence.** The seed travels in `session.updated.changes` (deferred and applied; host-supplied, so not redacted, like `systemPrompt`). A pending seed is in `snapshot.pendingUpdate.freshSeed`; an applied one waits in `snapshot.freshSeed` until it is delivered. Both survive a host restart.
+- **Coalescing.** The latest seed wins: a request with a different seed journals a new `deferred`; one without a seed keeps the pending seed. On a session that is already fresh (no turn yet), a different seed is journaled as `applied` and replaces the armed one; the same seed is a no-op.
+- **Delivery.** `notice.seed { inputId, chars }` is journaled just before that input is written (`chars` is the seed length) and clears `snapshot.freshSeed`. `input.accepted` keeps the host's own text. If the write fails, the next input carries the seed and gets its own `notice.seed`.
+
+Event order for a request made during a turn, with a handoff sent right after it:
+
+1. `session.updated { changes: { providerSession: 'fresh' }, outcome: 'deferred' }`
+2. `input.accepted { inputId: <handoff> }` (held)
+3. `turn.completed` for the running turn (never cut)
+4. `session.updated { changes: { providerSession: 'fresh' }, outcome: 'applied' }`
+5. `session.process { state: 'retired', reason: 'fresh_session' }`
+6. `session.process { state: 'started' }`, then `notice.seed` when the request carried a seed, the handoff's `input.state` and `turn.started`, and a new `session.provider-ref`
 
 `resume` reopens a closed, retired or interrupted session from the journal.
 The provider session is resumed (Claude `--resume`, Codex `thread/resume`)
@@ -135,8 +201,8 @@ Every event has `{ type, at }`, where `at` is an ISO-8601 commit time.
 | --- | --- |
 | `session.opened` | `driver, model, effort?, policy, resumed, providerSessionRef \| null` |
 | `session.phase` | `phase: 'idle' \| 'turn' \| 'background'` |
-| `session.process` | `state: 'started' \| 'retired' \| 'exited', generation, reason?, exitCode?, limit?: LimitRetirement` (`limit` only when a [background limit](#background-limits) retired the process, `reason: 'limit'`) |
-| `session.provider-ref` | `providerSessionRef` (provider session/thread id, learned after the first turn) |
+| `session.process` | `state: 'started' \| 'retired' \| 'exited', generation, reason?, exitCode?, limit?: LimitRetirement` (`limit` only when a [background limit](#background-limits) retired the process, `reason: 'limit'`; `reason: 'fresh_session'` when a [fresh provider session](#fresh-provider-session) replaced it) |
+| `session.provider-ref` | `providerSessionRef` (provider session/thread id, learned after the first turn, and again after a [fresh provider session](#fresh-provider-session)) |
 | `session.updated` | `changes, outcome: 'applied' \| 'deferred' \| 'superseded' \| 'dropped', reason?` (see [configuration updates](#configuration-updates)) |
 | `session.closed` | `reason` |
 | `input.accepted` | `inputId, delivery, text, attachments?` |
@@ -145,15 +211,16 @@ Every event has `{ type, at }`, where `at` is an ISO-8601 commit time.
 | `turn.output` | `turnId, channel: 'text' \| 'thinking', delta` |
 | `turn.tool` | `turnId, toolUseId, name, phase: 'started' \| 'completed', input?, output?, isError?` |
 | `turn.image` | `turnId, imageId, path, mimeType, prompt?` — an image the provider generated in the turn, saved by the provider at the absolute local `path` (Codex `imageGeneration`). Image bytes never enter the journal; the host copies the file if it keeps it |
-| `turn.completed` | `turnId, status: 'completed' \| 'failed' \| 'stopped' \| 'interrupted', text, error?, usage: Usage, context?: ContextUsage` |
+| `turn.completed` | `turnId, status: 'completed' \| 'failed' \| 'stopped' \| 'interrupted', text, error?, failure?: TurnFailure, usage: Usage, context?: ContextUsage` |
 | `subagent.started` | `subagentId, parentId \| null, kind: 'foreground' \| 'background', agentType?, description, prompt?` |
 | `subagent.phase` | `subagentId, phase: 'running' \| 'idle' \| 'failed' \| 'stopped' \| 'killed' \| 'interrupted', reason?` |
 | `subagent.output` | `subagentId, channel: 'text' \| 'tool', delta?, tool?: { toolUseId, name, phase, input?, output?, isError? }` |
-| `subagent.usage` | `subagentId, usage: Usage, toolUses?, durationMs?` |
+| `subagent.usage` | `subagentId, usage: Usage, toolUses?, durationMs?, billing?, consumed?: TokenCounts, context?: ContextUsage` |
 | `subagent.result` | `subagentId, summary` |
 | `subagents.settled` | `settled: boolean, live: number` |
 | `output.truncated` | `scope: { turnId } \| { subagentId }, droppedEvents, droppedBytes` |
 | `notice.interruption` | `subagentIds, inputIds` (the notice was prefixed to the next input) |
+| `notice.seed` | `inputId, chars` (a [fresh provider session](#fresh-provider-session)'s `freshSeed`, `chars` long, was prefixed to this input, which starts its first turn) |
 | `provider.diagnostic` | `level: 'info' \| 'warning', code, message` |
 | `provider.rate-limit` | `rateLimit: RateLimitInfo` — the account's usage-limit state as last reported (see [Usage limits](#usage-limits)) |
 
@@ -178,10 +245,64 @@ interface Usage {
   costUsd: number | null      // per-turn delta; never added on top of by sub-agent usage
   costEstimated: boolean      // true when derived from a rate card, not billed by the provider
   model: string | null
+  allAgents?: TokenCounts     // 5.26: every request of the provider process in the turn
+}
+
+interface TokenCounts {       // 5.26: one meaning for every provider
+  inputTokens: number | null       // fresh input only: never cache reads or writes
+  cacheReadTokens: number | null
+  cacheWriteTokens: number | null
+  outputTokens: number | null      // includes reasoning
 }
 ```
 
-A missing provider value is `null`, never `0`.
+A missing provider value is `null`, never `0`. `Usage`'s own token fields keep the
+provider's meaning (Codex counts cached input inside `inputTokens`); `TokenCounts`
+never does.
+
+### Consumption by agent (contract 5.26)
+
+Context (below) says how full one window is; consumption says how many tokens
+each agent processed. Both are reported, never estimated.
+
+- `turn.completed.usage.allAgents`: the tokens of every request the provider
+  process made during the turn — the main agent, its native sub-agents and the
+  CLI's auxiliary calls (titles, summaries). Claude: the delta of
+  `result.modelUsage` summed over its models, which is session-cumulative across
+  `--resume` like the cost; the last totals are kept in the usage baseline, so a
+  turn whose baseline is unknown (a session resumed from history Core never saw,
+  or a baseline stored before 5.26) omits it. Codex reports each thread apart, so
+  it does not send it: the main thread's `usage` plus the children's `consumed` is
+  the total. Absent for executor-backed drivers.
+- `subagent.usage.consumed` (also on the snapshot's `subagents[].consumed`): the
+  cumulative tokens the sub-agent itself processed, as far as the provider
+  itemizes them. Claude: the prompt side of each streamed sub-agent request,
+  counted once per message id (the CLI repeats a message per content block);
+  `outputTokens` is `null` because streamed messages carry a partial output
+  count, and a foreground sub-agent's last answer may not be streamed at all.
+  The difference with `allAgents` is what the provider did not itemize. Codex:
+  the child thread's `tokenUsage.total`, with cached input taken out of
+  `inputTokens`.
+- `subagent.usage.context` (also on `subagents[].context`): how full the
+  sub-agent's own window is. Claude: `usedTokens` is the progress frame's
+  `total_tokens` (the size of its conversation so far), `windowTokens` the
+  window `result.modelUsage` reported for its model (`null` until a result
+  names that model), `model` its message model (`null` before its first
+  request). Codex: the child's `tokenUsage.last.totalTokens` and
+  `modelContextWindow`.
+
+`turn.completed.failure` (contract 5.25) types why a `failed` turn failed when the
+provider CLI's own failure sentence says so. Today the only kind is
+`{ kind: 'provider_unavailable', network }`: the provider's service, or the network
+to it, failed for a moment and the CLI's own retries are spent. `network` is true when
+the API could not be reached or the connection dropped (Claude Code's "API Error: Can't
+reach the API server … (ENOTFOUND)", "Connection error", "Request timed out"), false
+when the service answered with an error (5xx, overloaded). The rule is shared with the
+run failure classifier (`src/shared/provider-outage.ts`) and is the same for every
+driver. Network codes in tool or verification output (a local test server, a package
+registry) never produce it. A host may run the turn again once the provider is
+reachable; nothing about the work is wrong. Claude Code's own request retries appear as
+`provider.diagnostic { level: 'warning', code: 'provider.retrying' }`.
 
 `turn.completed.context` (also kept on the snapshot's `turns[].context`) is how
 full the main agent's context window was when the turn ended. It is a snapshot,
@@ -350,7 +471,7 @@ process resumes the provider session.
 With `policy.subagentRuntime.mode = 'delegated'` (initialize advertises
 `capabilities.delegation: 1`), Core launches sub-agents itself:
 
-- `session.delegate` opens a **child session** on the runtime's driver, model and effort. The child has the parent's cwd, permissions and MCP servers, and its sub-agents are disabled. It returns the sub-agent id at once. The parent journals `subagent.started` with `delegated: { driver, model }`.
+- `session.delegate` opens a **child session** on the runtime's driver, model and effort. The child has the parent's cwd, env, permissions and MCP servers, and its sub-agents are disabled. It returns the sub-agent id at once. The parent journals `subagent.started` with `delegated: { driver, model }`.
 - The child's text and tools appear in the parent as `subagent.output`. Its final answer becomes `subagent.result`, its spend `subagent.usage` with `billing: 'separate'` (native sub-agents report `'included'`). The child session then closes.
 - `session.waitSubagents` returns finished results; those are never sent to the agent again. Results nobody waited for are delivered to the parent in a `system` turn once its sub-agents settle, for every driver, bounded by `limits.maxSettleHandoffs`.
 - Delegated children outlive the parent's provider process. They end with their own session, an explicit `session.stopSubagents`, or the parent's `session.close`. After a host restart they are recorded as interrupted and their child sessions are closed.

@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-import { headlessEnvironment, projectCommandEnvironment, type LoginShellPathProbe } from '../pipeline/pipeline-state.js'
+import { headlessEnvironment, projectCommandEnvironment, type LoginShellPathProbe } from './command-environment.js'
 import { AgentExecutionError } from './executor-types.js'
 import { AwakeWatch, suspendNote, type LivenessClock } from './liveness-clock.js'
 import { AgentLimitError } from './limit-stop.js'
@@ -42,6 +42,14 @@ export interface CliProcessOptions {
    * Only for callers that take totals from `onLine`, since the middle is gone.
    */
   outputOverflow?: 'fail' | 'truncate'
+  /**
+   * What the result keeps of each complete line of stdout; `onLine` still receives the line whole.
+   * For streams whose lines can carry payloads nobody reads back from the result (a tool result with
+   * the bytes of an image the agent opened): the cap then counts what is kept, not what streamed, so a
+   * turn that only looked at large files does not end with `output_limit`. A single line is still
+   * bounded (`CLI_LINE_LIMIT_BYTES`) and so is the whole stream (`CLI_STREAM_LIMIT_BYTES`).
+   */
+  retain?: (line: string) => string
   /** Time source of the limits; tests and sleep fixtures drive a manual one. */
   clock?: LivenessClock
 }
@@ -55,6 +63,8 @@ export interface CliProcessResult {
 export type CliProcessRunner = (invocation: CliInvocation, options: CliProcessOptions) => Promise<CliProcessResult>
 /** Bytes of stdout a turn may buffer. */
 export const CLI_OUTPUT_LIMIT_BYTES = 8 * 1024 * 1024
+/** Bytes one line of stdout may hold while a caller's `retain` decides what to keep of it. */
+export const CLI_LINE_LIMIT_BYTES = 64 * 1024 * 1024
 /** First bytes of stdout a truncating turn always keeps (session and init lines). */
 export const CLI_OUTPUT_HEAD_BYTES = 1024 * 1024
 /** Bytes of stdout a truncating turn may stream in all before it is stopped as runaway output. */
@@ -160,6 +170,7 @@ export const runCliProcess: CliProcessRunner = async (raw, options) => {
   // A tool window only ever extends the idle limit, within the hard ceiling.
   const toolLimitMs = idleLimitMs > 0 ? Math.max(idleLimitMs, Math.min(options.toolIdleTimeoutMs ?? 0, MAX_TOOL_IDLE_TIMEOUT_MS)) : 0
   const truncating = options.outputOverflow === 'truncate'
+  const retain = options.retain
   return new Promise<CliProcessResult>((resolve, reject) => {
     const child = crossSpawn(invocation.command, invocation.args, { cwd: options.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true, detached: process.platform !== 'win32' })
     let stdout = '', stderr = '', pending = '', failure: Error | undefined, completed = false
@@ -227,6 +238,18 @@ export const runCliProcess: CliProcessRunner = async (raw, options) => {
       stdoutBytes = headBytes + tailBytes
       return stdoutBytes <= CLI_OUTPUT_LIMIT_BYTES
     }
+    /** Adds what the caller keeps of a complete line to the result. False: the kept output passed the cap. */
+    const keep = (line: string, rawLine: string): boolean => {
+      let kept: string
+      try { kept = retain!(line) } catch (error) { fail(error instanceof Error ? error : new Error('CLI stream observer failed')); return false }
+      // An untouched line keeps its own line ending; a shortened one gets a plain newline.
+      const text = kept === line ? rawLine : kept + '\n'
+      stdout += text; stdoutBytes += Buffer.byteLength(text)
+      if (stdoutBytes <= CLI_OUTPUT_LIMIT_BYTES) return true
+      if (!truncating) { outputLimit('output_limit', 'CLI output exceeded 8 MiB', CLI_OUTPUT_LIMIT_BYTES); return false }
+      if (!truncate()) { outputLimit('output_limit', 'CLI output exceeded 8 MiB in a single line', CLI_OUTPUT_LIMIT_BYTES); return false }
+      return true
+    }
     watch.start()
     options.signal?.addEventListener('abort', abort, { once: true })
     if (options.signal?.aborted) abort()
@@ -234,8 +257,14 @@ export const runCliProcess: CliProcessRunner = async (raw, options) => {
       if (failure) return
       activity()
       const text = decoder.write(chunk)
-      stdout += text; pending += text
-      stdoutBytes += chunk.length; streamedBytes += chunk.length
+      pending += text
+      streamedBytes += chunk.length
+      // With `retain` the result is built line by line below, from what the caller keeps of each.
+      if (!retain) { stdout += text; stdoutBytes += chunk.length }
+      else {
+        if (streamedBytes > CLI_STREAM_LIMIT_BYTES) { outputLimit('stream_limit', `CLI output exceeded ${CLI_STREAM_LIMIT_BYTES / (1024 * 1024)} MiB in one turn and was stopped`, CLI_STREAM_LIMIT_BYTES); return }
+        if (pending.length > CLI_LINE_LIMIT_BYTES) { outputLimit('output_limit', `CLI output exceeded ${CLI_LINE_LIMIT_BYTES / (1024 * 1024)} MiB in a single line`, CLI_LINE_LIMIT_BYTES); return }
+      }
       if (stdoutBytes > CLI_OUTPUT_LIMIT_BYTES) {
         if (!truncating) { outputLimit('output_limit', 'CLI output exceeded 8 MiB', CLI_OUTPUT_LIMIT_BYTES); return }
         if (streamedBytes > CLI_STREAM_LIMIT_BYTES) { outputLimit('stream_limit', `CLI output exceeded ${CLI_STREAM_LIMIT_BYTES / (1024 * 1024)} MiB in one turn and was stopped`, CLI_STREAM_LIMIT_BYTES); return }
@@ -244,7 +273,9 @@ export const runCliProcess: CliProcessRunner = async (raw, options) => {
       for (;;) {
         const newline = pending.indexOf('\n')
         if (newline < 0) break
+        const rawLine = pending.slice(0, newline + 1)
         const line = pending.slice(0, newline).replace(/\r$/, ''); pending = pending.slice(newline + 1)
+        if (retain && !keep(line, rawLine)) return
         // Any line after a tool start means the tool returned or the model moved on.
         if (line) setTool(false)
         try { options.onLine?.(line) } catch (error) { fail(error instanceof Error ? error : new Error('CLI stream observer failed')) }
@@ -258,6 +289,8 @@ export const runCliProcess: CliProcessRunner = async (raw, options) => {
       watch.stop(); options.signal?.removeEventListener('abort', abort)
       void (termination ?? Promise.resolve()).then(() => {
         if (failure) { reject(failure); return }
+        // A last line with no newline: kept as the caller keeps any other.
+        if (retain && pending) { try { stdout += retain(pending) } catch { stdout += pending } }
         try { if (pending) options.onLine?.(pending) } catch (error) { reject(error); return }
         resolve({
           stdout: head + stdout, stderr, exitCode: completed ? 0 : code ?? -1,

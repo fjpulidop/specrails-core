@@ -80,3 +80,39 @@ describe('estimated cost', () => {
     expect(total.costEstimated).toBe(true)
   })
 })
+
+describe('all-agents totals (contract 5.26)', () => {
+  const claude = { costUsd: 'session-cumulative', tokens: 'per-turn' } as const
+  const counts = (inputTokens: number, cacheReadTokens: number, cacheWriteTokens: number, outputTokens: number) => ({ inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens })
+
+  it('is a delta of the session-cumulative totals, from a fresh session\'s zero', () => {
+    const first = computeTurnUsage(claude, FRESH_BASELINE, { allAgents: counts(18, 53_117, 10_073, 360) })
+    expect(first.usage.allAgents).toEqual(counts(18, 53_117, 10_073, 360))
+    const second = computeTurnUsage(claude, first.baseline, { allAgents: counts(54, 128_222, 33_251, 1_133) })
+    expect(second.usage.allAgents).toEqual(counts(36, 75_105, 23_178, 773))
+    expect(second.baseline.allAgents).toEqual(counts(54, 128_222, 33_251, 1_133))
+  })
+
+  it('stays unknown against an unknown baseline (a resumed session never observed, or a baseline stored before 5.26)', () => {
+    const resumed = computeTurnUsage(claude, UNKNOWN_BASELINE, { allAgents: counts(56, 138_762, 33_634, 1_058) })
+    expect(resumed.usage.allAgents).toBeUndefined()
+    expect(resumed.baseline.allAgents).toEqual(counts(56, 138_762, 33_634, 1_058))
+    const stored = { costUsd: 1, inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null }
+    expect(computeTurnUsage(claude, stored, { allAgents: counts(1, 1, 1, 1) }).usage.allAgents).toBeUndefined()
+  })
+
+  it('keeps the baseline when a turn reports no totals, and restarts from the value on a provider reset', () => {
+    const first = computeTurnUsage(claude, FRESH_BASELINE, { allAgents: counts(10, 100, 10, 5) })
+    const silent = computeTurnUsage(claude, first.baseline, { costUsd: 0.1 })
+    expect(silent.usage.allAgents).toBeUndefined()
+    expect(silent.baseline.allAgents).toEqual(counts(10, 100, 10, 5))
+    const reset = computeTurnUsage(claude, silent.baseline, { allAgents: counts(4, 50, 10, 6) })
+    expect(reset.usage.allAgents).toEqual(counts(4, 50, 0, 1))
+    expect(reset.resets).toEqual(['allAgents.inputTokens', 'allAgents.cacheReadTokens'])
+  })
+
+  it('keeps a kind the provider does not report unknown', () => {
+    const first = computeTurnUsage(claude, FRESH_BASELINE, { allAgents: { inputTokens: 5, cacheReadTokens: null, cacheWriteTokens: null, outputTokens: 2 } })
+    expect(first.usage.allAgents).toEqual({ inputTokens: 5, cacheReadTokens: null, cacheWriteTokens: null, outputTokens: 2 })
+  })
+})

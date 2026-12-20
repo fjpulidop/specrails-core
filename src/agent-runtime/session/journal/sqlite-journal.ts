@@ -3,7 +3,7 @@ import path from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 
 import { sessionsRoot } from '../../../shared/specrails-home.js'
-import { PersistenceError, privateSqlitePath } from '../../engine/storage/private-path.js'
+import { PersistenceError, privateSqlitePath } from './private-path.js'
 import { SessionError } from '../domain/errors.js'
 import type { SessionEvent, SessionEventEnvelope } from '../domain/events.js'
 import { capSessionEvent } from '../domain/payload-caps.js'
@@ -95,14 +95,14 @@ export class SqliteSessionJournal implements SessionJournal {
         throw new SessionError('invalid_params', `Session ${record.sessionId} already exists`, { path: 'sessionId' })
       }
       const snapshot = emptySnapshot(record.sessionId)
-      this.db.prepare('INSERT INTO sessions(session_id,driver,cwd,metadata_json,status,last_seq,snapshot_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)')
-        .run(record.sessionId, record.driver, record.cwd, JSON.stringify(record.metadata ?? {}), 'open', 0, JSON.stringify(snapshot), record.createdAt, record.createdAt)
+      this.db.prepare('INSERT INTO sessions(session_id,driver,cwd,metadata_json,env_json,status,last_seq,snapshot_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+        .run(record.sessionId, record.driver, record.cwd, JSON.stringify(record.metadata ?? {}), JSON.stringify(record.env ?? {}), 'open', 0, JSON.stringify(snapshot), record.createdAt, record.createdAt)
       this.cache.set(record.sessionId, snapshot)
     })
   }
 
   getSession(sessionId: string): SessionRecord | null {
-    const row = this.db.prepare('SELECT session_id,driver,cwd,metadata_json,created_at FROM sessions WHERE session_id=?').get(sessionId)
+    const row = this.db.prepare('SELECT session_id,driver,cwd,metadata_json,env_json,created_at FROM sessions WHERE session_id=?').get(sessionId)
     return row ? toRecord(row) : null
   }
 
@@ -313,5 +313,6 @@ function toRecord(row: Row): SessionRecord {
     cwd: String(row.cwd),
     createdAt: String(row.created_at),
     metadata: JSON.parse(String(row.metadata_json)) as Record<string, unknown>,
+    ...(row.env_json !== undefined && row.env_json !== '{}' ? { env: JSON.parse(String(row.env_json)) as Record<string, string> } : {}),
   }
 }

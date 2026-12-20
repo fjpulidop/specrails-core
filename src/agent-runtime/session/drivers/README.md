@@ -45,6 +45,7 @@ driver must pass:
 - unenforceable policies refused;
 - ordered receipts and terminal turns;
 - usage reported per its declared semantics;
+- a fresh provider session on request: the next process opens without a provider session to resume and reports a new reference;
 - idempotent close with no events afterwards.
 
 `conformance.test.ts` runs them against every driver. Claude and Codex run

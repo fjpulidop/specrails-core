@@ -5,11 +5,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { isMain } from './release-utils.mjs'
 
-export const RUNTIME_FILES = ['src/agent-runtime/core-host-roles.test.ts', 'src/agent-runtime/core-host-archive.test.ts',
-  'src/agent-runtime/core-host-planning.test.ts', 'src/agent-runtime/core-host-recovery.test.ts', 'src/agent-runtime/compact-runtime.test.ts',
-  'src/agent-runtime/engine/fork.test.ts', 'src/agent-runtime/engine/implementation-compiler.test.ts']
+/** The process-heavy suites (real checks, real CLIs, real host processes), split by test line. */
+export const RUNTIME_FILES = ['src/agent-runtime/verification/host-verification.test.ts', 'src/agent-runtime/slot-cli.test.ts', 'src/agent-runtime/session/host/server.test.ts']
 export const RUNTIME_PARTS = 3
-export const RECOVERY_FILE = 'src/agent-runtime/engine/robustness.test.ts'
+/** The journal suite takes the real lease and crash-worker paths: run it alone and serially. */
+export const RECOVERY_FILE = 'src/agent-runtime/session/journal/sqlite-journal.test.ts'
 const RECOVERY_ARGS = ['--maxWorkers', '1', '--maxConcurrency', '1']
 
 /**
@@ -116,10 +116,8 @@ function runSinglePartition(partition, { listOnly = false, spawnProcess = spawnS
   const run = args => invoke(['run', ...args, ...(blobDir ? coverage() : [])])
   const excluded = files => files.flatMap(file => ['--exclude', file])
   if (spec.kind !== 'runtime') assert.ok(!listOnly, '--list-only is for runtime partitions')
-  // Each recovery case drives thirty real CLI nodes and waits for the
-  // production lease TTL. Isolate them from other process-heavy suites
-  // and serialize their CLI trees on Windows; retain every crash phase,
-  // the real lease deadline and the test's bounded recovery assertions.
+  // The recovery suite crashes real journal holders and waits for the lease:
+  // isolate it from other process-heavy suites and run it serially.
   const recovery = () => run([RECOVERY_FILE, ...RECOVERY_ARGS])
   if (spec.kind === 'full') return run([])
   if (spec.kind === 'recovery') return recovery()

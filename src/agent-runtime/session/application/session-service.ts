@@ -1,8 +1,9 @@
 import { SessionError } from '../domain/errors.js'
 import type { SessionEventEnvelope } from '../domain/events.js'
+import { validateSessionEnv } from '../domain/env.js'
 import { resolvePolicy, type SessionPolicyInput } from '../domain/policy.js'
 import { liveSubagents, type SessionSnapshot } from '../domain/snapshot.js'
-import type { Attachment, DriverDescriptor, InputDelivery } from '../domain/types.js'
+import type { Attachment, DriverDescriptor, InputDelivery, ProviderSessionRequest } from '../domain/types.js'
 import type { RateCard } from '../domain/usage.js'
 import type { Clock, DriverCatalog, Ids, SessionJournal, SessionSummary } from '../ports.js'
 import { ActiveSession, type SessionConfig } from './active-session.js'
@@ -35,6 +36,8 @@ export interface OpenParams {
   /** Continue an existing provider conversation (e.g. a session created before Core sessions existed). */
   providerSessionRef?: string
   metadata?: Record<string, unknown>
+  /** Extra provider environment, only the keys of `SESSION_ENV_KEYS`; kept by every later provider process of the session. */
+  env?: Record<string, string>
 }
 
 export interface SendParams {
@@ -111,9 +114,10 @@ export class SessionService {
     const factory = this.options.drivers.get(params.driver)
     if (!factory) throw new SessionError('driver_unavailable', `Driver "${params.driver}" is not registered`, { driver: params.driver })
     const policy = resolvePolicy(params.policy, factory.descriptor)
+    const env = validateSessionEnv(params.env)
     const sessionId = params.sessionId ?? this.options.ids.session()
     if (this.options.journal.getSession(sessionId)) throw new SessionError('invalid_params', `Session ${sessionId} already exists; use resume`, { path: 'sessionId' })
-    this.options.journal.createSession({ sessionId, driver: params.driver, cwd: params.cwd, createdAt: this.options.clock.iso(), metadata: { ...(params.metadata ?? {}) } })
+    this.options.journal.createSession({ sessionId, driver: params.driver, cwd: params.cwd, createdAt: this.options.clock.iso(), metadata: { ...(params.metadata ?? {}) }, ...(Object.keys(env).length ? { env } : {}) })
     const envelopes = this.options.journal.append(sessionId, [{
       type: 'session.opened',
       driver: params.driver,
@@ -159,7 +163,12 @@ export class SessionService {
     return this.delegation.wait(sessionId, subagentIds, timeoutMs)
   }
 
-  async update(sessionId: string, changes: { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicyInput }): Promise<{ outcome: 'applied' | 'deferred' }> {
+  /**
+   * Change the configuration, or ask for a fresh provider session
+   * (`providerSession: 'fresh'`, optionally seeding its first turn with
+   * `freshSeed`), at the first point nothing would be cut.
+   */
+  async update(sessionId: string, changes: { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicyInput; providerSession?: ProviderSessionRequest; freshSeed?: string }): Promise<{ outcome: 'applied' | 'deferred' }> {
     return this.exclusive(sessionId, async () => {
       const session = this.session(sessionId)
       const factory = this.requireFactory(session.state.driver)
@@ -240,7 +249,7 @@ export class SessionService {
   private configFrom(snapshot: SessionSnapshot): SessionConfig {
     const record = this.options.journal.getSession(snapshot.sessionId)
     if (!snapshot.policy || !record) throw new SessionError('internal', `Session ${snapshot.sessionId} has no opening record`)
-    return { cwd: record.cwd, model: snapshot.model, effort: snapshot.effort, systemPrompt: snapshot.systemPrompt, policy: snapshot.policy }
+    return { cwd: record.cwd, model: snapshot.model, effort: snapshot.effort, systemPrompt: snapshot.systemPrompt, policy: snapshot.policy, ...(record.env ? { env: record.env } : {}) }
   }
 
   private deps(factory: NonNullable<ReturnType<DriverCatalog['get']>>) {

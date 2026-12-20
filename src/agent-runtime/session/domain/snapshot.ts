@@ -10,6 +10,7 @@ import {
   assertTransition,
   isLiveSubagentPhase,
 } from './state-machines.js'
+import { FRESH_PROVIDER_SESSION } from './types.js'
 import type {
   ContextUsage,
   InputDelivery,
@@ -20,6 +21,7 @@ import type {
   SessionStatus,
   SubagentKind,
   SubagentPhase,
+  TokenCounts,
   TurnOrigin,
   TurnStatus,
   Usage,
@@ -67,6 +69,10 @@ export interface SubagentNode {
   startedAt: string
   endedAt: string | null
   usage: Usage | null
+  /** Cumulative tokens it processed, by kind, as far as the provider itemizes them (5.26). */
+  consumed?: TokenCounts
+  /** How full its own context window is, when the provider reports it (5.26). */
+  context?: ContextUsage
   toolUses: number | null
   durationMs: number | null
   resultSummary: string | null
@@ -107,6 +113,11 @@ export interface SessionSnapshot {
    * settled yet (merged in order); absent when none. Restored after a restart.
    */
   pendingUpdate?: Record<string, unknown>
+  /**
+   * Text a fresh provider session's first turn starts with (`session.update.freshSeed`),
+   * armed when the request applied and cleared by the `notice.seed` that delivered it.
+   */
+  freshSeed?: string
 }
 
 export function emptySnapshot(sessionId: string): SessionSnapshot {
@@ -184,13 +195,19 @@ export function applyEvent(state: SessionSnapshot, event: SessionEvent): Session
       // Every other outcome settles whatever was pending (an applied change includes it).
       const { pendingUpdate: _settled, ...rest } = state
       if (event.outcome !== 'applied') return rest
-      const changes = event.changes as { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicy }
+      const changes = event.changes as { model?: string; effort?: string; systemPrompt?: string; policy?: SessionPolicy; providerSession?: string; freshSeed?: unknown }
+      const fresh = changes.providerSession === FRESH_PROVIDER_SESSION
+      // A fresh provider session replaces any seed still waiting for its first turn.
+      const { freshSeed: _replaced, ...base } = rest
       return {
-        ...rest,
+        ...(fresh ? base : rest),
         model: changes.model ?? state.model,
         effort: changes.effort ?? state.effort,
         systemPrompt: changes.systemPrompt ?? state.systemPrompt,
         policy: changes.policy ? normalizePolicy(changes.policy) : state.policy,
+        // A fresh provider session forgets the one to resume, and the notice about work the old one lost.
+        ...(fresh ? { providerSessionRef: null, pendingInterruptions: { subagentIds: [], inputIds: [] } } : {}),
+        ...(fresh && typeof changes.freshSeed === 'string' ? { freshSeed: changes.freshSeed } : {}),
       }
     }
     case 'session.closed':
@@ -287,7 +304,7 @@ export function applyEvent(state: SessionSnapshot, event: SessionEvent): Session
       return state
     case 'subagent.usage': {
       const node = requireSubagent(state, event.subagentId)
-      return withSubagent(state, { ...node, usage: event.usage, toolUses: event.toolUses ?? node.toolUses, durationMs: event.durationMs ?? node.durationMs })
+      return withSubagent(state, { ...node, usage: event.usage, ...(event.consumed ? { consumed: event.consumed } : {}), ...(event.context ? { context: event.context } : {}), toolUses: event.toolUses ?? node.toolUses, durationMs: event.durationMs ?? node.durationMs })
     }
     case 'subagent.result': {
       const node = requireSubagent(state, event.subagentId)
@@ -304,6 +321,10 @@ export function applyEvent(state: SessionSnapshot, event: SessionEvent): Session
           inputIds: state.pendingInterruptions.inputIds.filter((id) => !event.inputIds.includes(id)),
         },
       }
+    case 'notice.seed': {
+      const { freshSeed: _delivered, ...rest } = state
+      return rest
+    }
     case 'provider.rate-limit':
       return { ...state, rateLimit: event.rateLimit }
     case 'output.truncated':
