@@ -1,14 +1,15 @@
 # Agent session runtime architecture
 
-The agent session runtime makes Core the single engine for interactive agent
+The agent session runtime makes Core the one runtime for interactive agent
 work: missions, explore chats, refinements and any future conversational
 surface. A host application, such as Specrails Desktop, starts one long-lived
 session host per scope and drives it over the [session protocol](protocol.md).
 The host owns product rules and presentation; Core owns provider processes,
 sub-agents, usage semantics and durable session state.
 
-The batch runtime (`runtime run|resume`, engine v1/v2, `ExecutorRegistry`) is
-a separate subsystem and is unchanged by this one.
+Providers without a resident process (Gemini, Kimi, OpenAI-compatible endpoints)
+run through the batch executors (`ExecutorRegistry`, `drivers/executor/`), one
+invocation per turn.
 
 ## Layers
 

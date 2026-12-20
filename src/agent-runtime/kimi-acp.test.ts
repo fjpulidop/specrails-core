@@ -11,7 +11,8 @@ const temporary: string[] = []
 function request(overrides: Partial<AgentRequest> = {}): AgentRequest {
   const cwd = mkdtempSync(path.join(tmpdir(), 'specrails-acp-')); temporary.push(cwd)
   writeFileSync(path.join(cwd, 'source.ts'), 'export const value = 42\n')
-  return { role: 'reviewer', cwd, allowedRoots: [cwd], prompt: 'Return the review JSON', model: 'k3', ...overrides }
+  const role = overrides.role ?? 'reviewer'
+  return { role, access: role === 'architect' || role === 'reviewer' ? 'read' : 'write', cwd, allowedRoots: [cwd], prompt: 'Return the review JSON', model: 'k3', ...overrides }
 }
 afterEach(() => { for (const cwd of temporary.splice(0)) rmSync(cwd, { recursive: true, force: true }) })
 interface HarnessOptions { permissionTitle?: string; mode?: string; fail?: string; operation?: string; path?: string; changesMode?: boolean; stopReason?: string; toolCalls?: number; multipleRoots?: boolean; responseFixture?: string }
@@ -83,21 +84,6 @@ describe('Kimi 0.27 read-only ACP compatibility', () => {
     expect(fake.messages.find(message => message.id === 'reverse-request')?.result).toEqual({ content: 'export const value = 42\n' })
     expect(result).toMatchObject({ structured: { approved: true }, usage: { inputTokens: null, outputTokens: null, costUsd: null } })
   })
-  it('forwards the fixed OpenSpec server and approves only its exact tool during a plan role', async () => {
-    const input = request({ role: 'architect' })
-    const fake = harness(input, { operation: 'session/request_permission', permissionTitle: 'mcp__specrails_openspec__workflow' })
-    const bridge = { command: process.execPath, args: ['/runtime/openspec-tool-server.js', '/runtime/context.json'] }
-    await executeKimiReadonlyAcp(input, { ...fake, openspecBridge: bridge })
-    expect(fake.messages.find(item => item.method === 'session/new')?.params).toMatchObject({ mcpServers: [{ name: 'specrails_openspec', ...bridge, env: [] }] })
-    expect(fake.messages.find(item => item.id === 'reverse-request')?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
-    await expect(executeKimiReadonlyAcp(input, { ...harness(input, { operation: 'session/request_permission', permissionTitle: 'mcp__other__workflow' }), openspecBridge: bridge })).rejects.toMatchObject({ code: 'tool_policy_violation' })
-  })
-  it('admits developer ACP auto mode with the same scoped OpenSpec server', async () => {
-    const input = request({ role: 'developer' })
-    const fake = harness(input, { mode: 'auto', operation: 'session/request_permission' })
-    await executeKimiReadonlyAcp(input, { ...fake, openspecBridge: { command: process.execPath, args: ['/bridge.js'] } })
-    expect(fake.messages.find(item => item.method === 'initialize')?.params).toMatchObject({ clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } })
-  })
   it('automatically chooses ACP for old Kimi after a nonbilling help probe', async () => {
     const input = request(), fake = harness(input)
     const runProcess = vi.fn<CliProcessRunner>(async (invocation, settings) => invocation.args[0] === '--help' ? { stdout: '--prompt <prompt>', stderr: '', exitCode: 0 } : fake.runProcess(invocation, settings))
@@ -152,7 +138,7 @@ describe('Kimi 0.27 read-only ACP compatibility', () => {
 
 
 it('enforces explicit read access for a declared role through ACP', async () => {
-  const input = request({ role: 'security-reviewer', access: 'read', artifacts: 'none', instructions: 'role' })
+  const input = request({ role: 'security-reviewer', access: 'read' })
   const read = harness(input)
   expect((await executeKimiReadonlyAcp(input, read)).structured).toEqual({ approved: true })
   const write = harness(input, { operation: 'fs/write_text_file' })

@@ -4,67 +4,52 @@
 [![npm](https://img.shields.io/npm/v/specrails-core.svg)](https://www.npmjs.com/package/specrails-core)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-The agent workflow engine behind [Specrails Desktop](https://github.com/fjpulidop/specrails-desktop).
+The runtime behind [Specrails Desktop](https://github.com/fjpulidop/specrails-desktop): agent sessions, host verification, execution slots and the project rules inventory.
 
 > **Core is not a standalone tool.** Specrails Desktop is its only host: Desktop bundles a pinned Core, calls it, and owns everything around it, including:
 > - worktrees, commits, pull requests and local merges;
-> - the backlog, scheduling, workflow recipes and loop agents;
+> - the backlog, specs, scheduling and the agent harness;
 > - the user interface.
 >
-> Core prepares a verified, reviewed candidate and hands it back; it never ships code on its own. The npm package exists so Desktop can bundle a published, pinned version. Use Specrails through Desktop (its app, or its MCP server from Claude Code or Codex), not by running Core directly.
+> The npm package exists so Desktop can bundle a published, pinned version. Use Specrails through Desktop (its app, or its MCP server from Claude Code or Codex), not by running Core directly.
 
 ## What Core does for Desktop
 
-1. **Installs** the specrails workflow into a project for Claude Code, Codex CLI, Gemini CLI or Kimi Code. The install includes:
-   - the `implement` and `retry` entry points (`implement` runs one spec, or several as one aggregate run);
-   - provider settings;
-   - the official OpenSpec skills.
+1. **Hosts** long-lived interactive [agent sessions](docs/agent-sessions/architecture.md) over a JSON-RPC stdio [protocol](docs/agent-sessions/protocol.md): Claude Code and Codex as resident processes; Gemini, Kimi and OpenAI-compatible endpoints through the batch executors. Sessions report usage and context per turn and survive a host restart.
+2. **Verifies** a body of work on the host ([host verification](docs/host-verification.md)): the project's checks, the agent's proposed checks and one proof per acceptance criterion, each classified as passed, new, preexisting, flaky, environment or not run, with environment repair and a baseline of the unchanged code.
+3. **Rations** heavy work across every agent on the machine with host-declared [execution slots](docs/execution-slots.md) (`specrails-core slot run <class> -- <command>`).
+4. **Inventories** a repository's gates and written rules (`.specrails/rules.json`), classified by the provider the caller names.
 
-   The architect, developer, reviewer and deriver roles are defined by the runtime itself; no role file is installed.
-2. **Executes** workflow definitions on the [definition engine](docs/engine-v2/README.md): LangGraph with a SQLite run ledger, per-role providers, deterministic verification, durable recovery, forks and steering, and OpenAI-compatible local models.
-   - Desktop owns the definitions: Implement, Intent → Spec, Fix PR CI, Test in Mobile Device and the person's own loops. Core owns graph execution, checkpoints, verification and provider accounting.
-   - **Intent → Spec** (the [`derive-change`](docs/engine-v2/pieces.md) piece) turns code an Intent session already built into an OpenSpec change. That change is what Desktop's hand-off reviews, verifies and delivers.
-   - **Host tasks** (the [`host-task`](docs/engine-v2/pieces.md) piece) pause a run for an effect only the host can perform, such as a build, a device install or waiting for CI. Desktop resolves them, or answers them inline in the same process.
-   - The built-in implementation workflow of the [programmatic agent runtime](docs/agent-runtime.md) remains for saved runs.
-3. **Hosts** long-lived interactive [agent sessions](docs/agent-sessions/architecture.md) (missions, Intent sessions, chats, sub-agents) over a JSON-RPC stdio [protocol](docs/agent-sessions/protocol.md). Sessions report context usage per turn.
-4. **Inventories** a repository's gates and written rules (`.specrails/rules.json`), which Desktop turns into specs and checks.
-5. **Rations** heavy work across every agent on the machine with host-declared [execution slots](docs/execution-slots.md) (`specrails-core slot run <class> -- <command>`).
+Core no longer installs workflows, runs recipes, roles or OpenSpec, or reads a workflow configuration. See [the runtime documentation](docs/agent-runtime.md).
 
 ## How Desktop calls Core
 
 ```text
-specrails-core init                Install specrails into a repository (Desktop's setup wizard; "init complete" is a frozen sentinel)
-specrails-core install-framework   Materialize the versioned framework (offline)
-specrails-core swap-current        Point framework/current at a version (offline)
-specrails-core assemble            Link the framework into a project workspace (offline)
-specrails-core pipeline            Inspect and verify durable implementation phases (incl. `pipeline trace`)
-specrails-core rules               Inventory a repository's gates and written rules
-specrails-core runtime             Run, inspect, resume and fork runs; serve agent sessions (`runtime host`)
-specrails-core slot                Run a command within machine-wide execution slots (`slot run|status|release`)
+node dist/agent-runtime/cli.js api                         What this Core offers (capabilities)
+node dist/agent-runtime/cli.js host --stdio --scope <key>  The session host
+node dist/agent-runtime/cli.js verify --stdin [--baseline | --identify]
+node dist/agent-runtime/cli.js rules inventory --root <repo> [--provider <id> --model <name>]
+specrails-core slot run <class> -- <command>               Machine-wide execution slots (also slot status | release)
 ```
 
-For runs and sessions, Desktop launches `dist/agent-runtime/cli.js` directly.
+The package bin `specrails-core` takes the same commands (`runtime api|host|verify`, `rules`, `slot`, `help`, `version`). A removed command (`init`, `install-framework`, `swap-current`, `assemble`, `pipeline`, and the run operations of `runtime`) fails with a message that says so.
 
 **The contract between the two:**
-- **[`integration-contract.json`](integration-contract.json)** is machine-readable (schema version 5.27). Hosts gate features on the capabilities `runtime api` reports, not on the package version.
-- **Paired changes:** any change to what Desktop reads (that file, CLI flags, `.specrails/runtime/*`, the runtime status JSON) needs a paired Desktop change.
-- **Configuration schema:** [`schemas/agent-runtime.schema.json`](schemas/agent-runtime.schema.json).
-- **Integration guide:** [`docs/engine-v2/desktop-integration.md`](docs/engine-v2/desktop-integration.md).
-
-**Paths the installer never creates, modifies or deletes:** `.specrails/profiles/**` and `<provider>/agents/custom-*.md`, which belong to Desktop.
+- **[`integration-contract.json`](integration-contract.json)** is machine-readable (schema version 6.0). Hosts gate features on the capabilities `runtime api` reports, not on the package version.
+- **Paired changes:** any change to what Desktop reads (that file, CLI flags, runtime JSON output, the session protocol) needs a paired Desktop change.
 
 ## Layout
 
 ```text
-bin/specrails-core.mjs     npm bin shim → dist/installer/cli.js
-src/installer/             CLI, framework lifecycle, provider rendering
-src/pipeline/              pipeline journal, gates and verification receipts (copied into projects as .specrails/runtime/pipeline-state.mjs)
-src/agent-runtime/         runtime: built-in graph, definition engine (engine/), agent sessions (session/), executors, recovery, rules inventory
-src/shared/                helpers shared by the CLIs
-templates/                 workflow commands, provider settings, Kimi runner
-schemas/                   runtime configuration and workflow definition schemas
+bin/specrails-core.mjs     npm bin shim → dist/cli.js
+src/cli.ts                 the package bin's dispatcher: runtime, rules, slot
+src/agent-runtime/         executors, runtime CLI (cli.ts), execution slots, rules inventory
+  session/                 agent session runtime: domain, application, drivers, journal, host
+  verification/            host verification: checks, baseline, flakes, environment repair, proposals
+src/shared/                helpers shared by both (argument parsing, Specrails home, secret redaction)
 integration-contract.json  Desktop ⇄ Core contract
-docs/                      runtime, engine, session, CI and release documentation
+docs/                      runtime, session, verification, slots, CI and release documentation
+openspec/                  the change records of Core's own development
 ```
 
 ## Develop

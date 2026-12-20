@@ -1,9 +1,8 @@
 /**
  * A provider's service, or the network to it, failing for a moment: nothing about
- * the work is wrong and the same turn or step can run again once it is back.
- * Shared by the run failure classifier (`agent-runtime/failure-classification.ts`,
- * `provider_unavailable`, contract 5.17) and the agent session runtime
- * (`turn.completed` failure, contract 5.25).
+ * the work is wrong and the same turn can run again once it is back.
+ * Shared by the provider failure classifier (`agent-runtime/failure-classification.ts`,
+ * `provider_unavailable`) and the agent session runtime (`turn.completed` failure).
  *
  * Only a provider CLI's own failure sentence is read, never verification or tool
  * output. Network codes such as ENOTFOUND or ECONNREFUSED therefore count only

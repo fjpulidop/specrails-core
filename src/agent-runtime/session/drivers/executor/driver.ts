@@ -84,11 +84,10 @@ class ExecutorDriverSession implements DriverSession {
       const result = await this.executor.execute({
         role: 'session',
         access: this.spec.policy.permissions === 'read-only' ? 'read' : 'write',
-        artifacts: 'none',
-        instructions: 'none',
         prompt,
         cwd: this.spec.cwd,
         allowedRoots: [this.spec.cwd],
+        ...(this.spec.env ? { env: this.spec.env } : {}),
         model: this.spec.model,
         ...(this.spec.effort ? { effort: this.spec.effort } : {}),
         ...(this.sessionRef ? { resumeSessionId: this.sessionRef } : {}),

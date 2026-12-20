@@ -30,6 +30,8 @@ export interface ActiveSessionDeps {
 
 export interface SessionConfig {
   cwd: string
+  /** Extra provider environment (`session.open` env). */
+  env?: Readonly<Record<string, string>>
   model: string
   effort: string | null
   systemPrompt: string | null
@@ -615,6 +617,7 @@ export class ActiveSession {
       systemPrompt: this.config.systemPrompt,
       policy: this.config.policy,
       providerSessionRef: this.state.providerSessionRef,
+      ...(this.config.env ? { env: this.config.env } : {}),
     }, (event) => this.onDriverEvent(generation, event))
     try {
       const driver = await this.opening

@@ -16,8 +16,10 @@ export const SESSION_PROVIDER_SESSION_REQUESTS = Object.freeze([FRESH_PROVIDER_S
  * graceful background caps, `session.process.limit` and the `superseded` / `dropped` update outcomes.
  * `sessionFreshProvider`: session.update `providerSession: 'fresh'` (next turn in a new provider session)
  * and `freshSeed` (text that first turn starts with, whatever its origin; `notice.seed`).
+ * `sessionEnv`: session.open `env`, extra provider environment limited to `SESSION_ENV_KEYS`,
+ * kept by every later provider process of the session.
  */
-export const SESSION_HOST_CAPABILITIES = Object.freeze({ sessions: 1, delegation: 1, flowSessions: 1, sessionBackgroundLimits: 1, sessionFreshProvider: 1 } as const)
+export const SESSION_HOST_CAPABILITIES = Object.freeze({ sessions: 1, delegation: 1, flowSessions: 1, sessionBackgroundLimits: 1, sessionFreshProvider: 1, sessionEnv: 1 } as const)
 /** Longest accepted request line. */
 export const MAX_FRAME_BYTES = 2 * 1024 * 1024
 
@@ -79,6 +81,8 @@ export const METHOD_SCHEMAS: Readonly<Record<string, Schema>> = Object.freeze({
       policy,
       providerSessionRef: id,
       metadata: { type: 'object' },
+      /** Extra provider environment (`sessionEnv`); keys and values are checked by `validateSessionEnv`. */
+      env: { type: 'object', maxProperties: 32, additionalProperties: { type: 'string' } },
     },
     oneOf: [{ required: ['resume'] }, { required: ['driver', 'model', 'cwd', 'policy'] }],
   },

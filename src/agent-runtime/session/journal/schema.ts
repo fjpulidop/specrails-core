@@ -40,6 +40,10 @@ export const JOURNAL_MIGRATIONS: readonly string[] = Object.freeze([
   INSERT INTO lease_epoch(singleton, epoch) VALUES (1, 0);
   CREATE INDEX sessions_status ON sessions(status, updated_at);
   `,
+  // 2 — the extra provider environment a session was opened with (`session.open` env)
+  `
+  ALTER TABLE sessions ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}';
+  `,
 ])
 
 export const JOURNAL_SCHEMA_VERSION = JOURNAL_MIGRATIONS.length

@@ -1,13 +1,8 @@
-import { resolveRoleDescriptor, roleIds } from './config.js'
 import { readFileSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { runCliProcess, type CliProcessRunner } from './cli-process.js'
-import { AgentExecutionError, type AgentRequest, type CliProvider, type EffortMode, type ExecutorCapabilities, type RuntimeAgentConfig, type RuntimeConfig } from './executor-types.js'
-import type { ExecutorRegistry } from './executors.js'
-
-/** @deprecated `schemaOnResume` is part of `ExecutorCapabilities`. */
-export type StructuredResumeEvidence = ExecutorCapabilities
+import { AgentExecutionError, type AgentRequest, type CliProvider, type EffortMode, type ExecutorCapabilities } from './executor-types.js'
 
 export function unknownCapabilities(transport: string): ExecutorCapabilities {
   return { transport, continuation: 'unknown', effortSupport: 'unknown', supportedEfforts: null, observedModel: false, observedEffort: false }
@@ -145,7 +140,7 @@ export type EffortResolution =
 /** Typed, non-throwing form of the effort check: a host that treats the effort as
  * a preference (a settings default rather than a launch choice) reads the outcome
  * and runs at the provider default; `assertEffortSupported` keeps the strict contract. */
-export function resolveEffortSupport(selection: Pick<RuntimeAgentConfig, 'effort'>, capability: ExecutorCapabilities): EffortResolution {
+export function resolveEffortSupport(selection: { effort?: string }, capability: ExecutorCapabilities): EffortResolution {
   const requested = selection.effort
   if (requested === undefined) return { outcome: 'not-requested', requested: null, applied: null }
   if (capability.effortSupport === 'supported' && capability.supportedEfforts?.includes(requested)) return { outcome: 'confirmed', requested, applied: requested }
@@ -153,7 +148,7 @@ export function resolveEffortSupport(selection: Pick<RuntimeAgentConfig, 'effort
   return { outcome: 'unconfirmed', requested, applied: null, reason, transport: capability.transport, supportedEfforts: capability.supportedEfforts }
 }
 
-export function assertEffortSupported(selection: Pick<RuntimeAgentConfig, 'effort'>, capability: ExecutorCapabilities): void {
+export function assertEffortSupported(selection: { effort?: string }, capability: ExecutorCapabilities): void {
   const resolution = resolveEffortSupport(selection, capability)
   if (resolution.outcome === 'unconfirmed') {
     throw new AgentExecutionError(`Requested effort '${resolution.requested}' is not confirmed for ${capability.transport}. Select a supported effort or provider default.`, 'provider_capability_unsupported')
@@ -223,25 +218,8 @@ export function effortSettlementNote(settlement: EffortSettlement): string | nul
   return null
 }
 
-/** The flat fields an invocation measurement records about its effort (see `ProviderInvocation`). */
+/** The flat fields an invocation record keeps about its effort. */
 export function effortInvocationFacts(settlement: EffortSettlement | undefined): { appliedEffort?: string | null; effortMode?: EffortMode; effortOutcome?: EffortSettlement['outcome']; effortReason?: 'unsupported' | 'unknown' | 'not-listed' } {
   if (!settlement || settlement.outcome === 'not-requested') return {}
   return { appliedEffort: settlement.applied, effortMode: settlement.mode, effortOutcome: settlement.outcome, ...('reason' in settlement ? { effortReason: settlement.reason } : {}) }
-}
-
-export async function configuredCapabilities(config: RuntimeConfig, registry: ExecutorRegistry) {
-  const probes = new Map<string, ReturnType<ExecutorRegistry['capabilities']>>()
-  const probe = (provider: string, model?: string) => {
-    const key = JSON.stringify([provider, model ?? null])
-    if (!probes.has(key)) probes.set(key, registry.capabilities(provider, model))
-    return probes.get(key)!
-  }
-  const roles = []
-  for (const role of roleIds(config)) {
-    const selected = resolveRoleDescriptor(config, role)
-    for (const [tier, choice] of [['base', selected], ...(selected.escalation ? [['escalation', selected.escalation]] : [])] as Array<[string, { model?: string; effort?: string }]>) {
-      roles.push({ role, tier, provider: selected.provider, model: choice.model ?? null, requestedEffort: choice.effort ?? null, ...await probe(selected.provider, choice.model) })
-    }
-  }
-  return { schemaVersion: 1 as const, roles }
 }

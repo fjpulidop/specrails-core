@@ -88,7 +88,7 @@ describe('slot progress and status', () => {
   })
 })
 
-const distCli = fileURLToPath(new URL('../../dist/installer/cli.js', import.meta.url))
+const distCli = fileURLToPath(new URL('../../dist/agent-runtime/cli.js', import.meta.url))
 const built = existsSync(distCli) ? describe : describe.skip
 
 built('specrails-core slot run (compiled CLI)', () => {

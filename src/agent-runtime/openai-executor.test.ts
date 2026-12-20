@@ -11,7 +11,8 @@ import type { AgentRequest } from './executor-types.js'
 const temporary: string[] = [], servers: Server[] = []
 function request(overrides: Partial<AgentRequest> = {}): AgentRequest {
   const root = mkdtempSync(path.join(tmpdir(), 'specrails-api-')); temporary.push(root)
-  return { role: 'developer', cwd: root, allowedRoots: [root], prompt: 'Implement the requested task', model: 'local-model', maxTurns: 4, ...overrides }
+  const role = overrides.role ?? 'developer'
+  return { role, access: role === 'architect' || role === 'reviewer' ? 'read' : 'write', cwd: root, allowedRoots: [root], prompt: 'Implement the requested task', model: 'local-model', maxTurns: 4, ...overrides }
 }
 const provider = { id: 'local', kind: 'openai-compatible' as const, baseUrl: 'http://localhost:11434/v1' }
 function response(message: Record<string, unknown>, usage?: Record<string, unknown>, finishReason = 'stop'): Response {
@@ -162,7 +163,7 @@ describe('OpenAI-compatible coding executor', () => {
     idleClock.advance(20 * MIN - 1)
     await settle()
     expect(idleState).toBe('pending')
-    expect(notes.join('')).toContain('The machine was suspended for about 28800 s; that time is not counted against this role\'s limits.')
+    expect(notes.join('')).toContain('The machine was suspended for about 28800 s; that time is not counted against this invocation\'s limits.')
     idleClock.advance(1)
     const idled = await idle
     expect(idled).toBeInstanceOf(AgentLimitError)

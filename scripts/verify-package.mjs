@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync
 import os from 'node:os'
 import path from 'node:path'
 import { integrity, isMain, npm, run, validatePackFiles } from './release-utils.mjs'
-import { verifyEngineV2 } from './verify-package-v2.mjs'
+import { spawnSync } from 'node:child_process'
 
 export function isolatedEnvironment(home) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(SPECRAILS_|NODE_OPTIONS$|NODE_PATH$|NODE_AUTH_TOKEN$|NPM_TOKEN$|GIT_)/i.test(key)))
@@ -31,7 +31,7 @@ export function verifyPackage(root, outputDir) {
     const bytes = readFileSync(tarball)
     assert.equal(pack.integrity, integrity(bytes))
     // This is the npm consumer path. Scripts are disabled and HOME/registry are
-    // isolated; no init/update command, provider CLI, OpenSpec fetch or model runs.
+    // isolated; no provider CLI or model runs.
     const prefix = path.join(temp, 'consumer')
     // A cold consumer install on hosted Windows runners can exceed the shared
     // three-minute command budget (observed after the full suite passed).
@@ -39,86 +39,48 @@ export function verifyPackage(root, outputDir) {
     // additional time for registry access and filesystem extraction on Windows.
     npm(['install', '--prefix', prefix, '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline', '--package-lock=false', tarball], { cwd: temp, env, timeout: process.platform === 'win32' ? 600_000 : 180_000 })
     const installed = path.join(prefix, 'node_modules', 'specrails-core')
-    const cli = path.join(installed, 'dist', 'installer', 'cli.js')
-    for (const entry of [cli, path.join(installed, 'bin', 'specrails-core.mjs')]) {
+    const bin = path.join(installed, 'bin', 'specrails-core.mjs')
+    const entries = [bin, path.join(installed, 'dist', 'cli.js')]
+    for (const entry of entries) {
       assert.match(run(process.execPath, [entry, '--version'], { cwd: temp, env }), new RegExp(`(^|\\s)v?${pkg.version.replaceAll('.', '\\.')}($|\\s)`))
     }
     const contract = JSON.parse(readFileSync(path.join(installed, 'integration-contract.json'), 'utf8'))
-    const runtimeEntry = path.join(installed, 'dist', 'agent-runtime', 'index.js')
-    assert.ok(existsSync(runtimeEntry), 'Programmatic runtime must ship in the package')
+    const runtimeCli = path.join(installed, contract.agentRuntime.cliPath)
+    assert.ok(existsSync(path.join(installed, contract.agentRuntime.modulePath)), 'Programmatic runtime must ship in the package')
+    assert.ok(existsSync(path.join(installed, contract.agentRuntime.typesPath)), 'Programmatic types must ship')
+    // The runtime entry Desktop spawns answers api, also through a directory alias.
     const alias = path.join(temp, 'core-alias')
     symlinkSync(installed, alias, process.platform === 'win32' ? 'junction' : 'dir')
-    assert.equal(JSON.parse(run(process.execPath, [path.join(alias, 'dist/agent-runtime/cli.js'), 'api'], { cwd: temp, env })).type, 'runtime-api', 'CLI entry must work through a directory alias')
-    assert.ok(existsSync(path.join(installed, 'dist', 'agent-runtime', 'index.d.ts')), 'Programmatic types must ship')
-    run(process.execPath, ['--input-type=module', '-e',
-      'import {pathToFileURL} from "node:url"; const runtime=await import(pathToFileURL(process.argv[1]).href); if(runtime.RUNTIME_API_VERSION!==1)throw Error("Incompatible runtime"); const schema=runtime.Annotation.Root({notes:runtime.Annotation({reducer:(a,b)=>[...a,...b],default:()=>[]})}); const state=await runtime.runWorkflow({directory:process.argv[2],runId:"package-agent-smoke",input:null,workflow:{id:"package-smoke",version:"1",schema,entry:"verify",nodes:{verify:{ends:[],run:async()=>({status:"succeeded",update:{notes:["checked"]},usage:{costUsd:0,inputTokens:0,outputTokens:0}})}}}}); if(state.status!=="succeeded"||state.steps.verify.update.notes[0]!=="checked")throw Error("Workflow failed");',
-      runtimeEntry, path.join(temp, 'agent-smoke')], { cwd: temp, env })
+    const api = JSON.parse(run(process.execPath, [path.join(alias, contract.agentRuntime.cliPath), 'api'], { cwd: temp, env }))
+    assert.equal(api.type, 'runtime-api', 'CLI entry must work through a directory alias')
+    assert.deepEqual(api.capabilities, contract.agentRuntime.capabilities)
+    assert.equal(JSON.parse(run(process.execPath, [bin, 'runtime', 'api'], { cwd: temp, env })).apiVersion, contract.agentRuntime.apiVersion)
+    // Rules inventory and slots through the runtime entry; host verification names content without running it.
+    const code = path.join(temp, 'source repo')
+    mkdirSync(code, { recursive: true })
+    writeFileSync(path.join(code, 'package.json'), JSON.stringify({ scripts: { lint: 'eslint .' } }))
+    writeFileSync(path.join(code, 'AGENTS.md'), '- Never commit generated files.\n')
+    const rules = JSON.parse(run(process.execPath, [runtimeCli, 'rules', 'inventory', '--root', code, '--json'], { cwd: temp, env }))
+    assert.equal(rules.type, 'rules-inventory')
+    assert.equal(rules.classification.status, 'unavailable', 'Without --provider nothing is classified')
+    assert.equal(JSON.parse(run(process.execPath, [runtimeCli, 'slot', 'status', '--json'], { cwd: temp, env: { ...env, SPECRAILS_SLOTS_ROOT: path.join(temp, 'slots') } })).type, 'slot-status')
+    run('git', ['init', code], { env })
+    const identify = JSON.parse(run(process.execPath, [runtimeCli, 'verify', '--stdin', '--identify'], { cwd: temp, env, input: JSON.stringify({ workspace: { id: 'package-smoke', stateRoot: path.join(temp, 'state'), repositories: [{ id: 'app', name: 'App', path: code }] } }) }))
+    assert.equal(identify.type, 'verification-candidate')
     // Agent session runtime: public module + test kit ship and the composition root boots against a private home.
     run(process.execPath, ['--input-type=module', '-e',
       'import {pathToFileURL} from "node:url"; const sessions=await import(pathToFileURL(process.argv[1]).href); const kit=await import(pathToFileURL(process.argv[2]).href); if(!kit.DRIVER_CONFORMANCE?.length)throw Error("Missing conformance kit"); const runtime=await sessions.createSessionRuntime({scope:"package-smoke",home:process.argv[3]}); try{ const ids=runtime.service.drivers().map(d=>d.id).join(","); if(ids!=="claude,codex")throw Error("Unexpected drivers "+ids) } finally { await runtime.close() }',
       path.join(installed, 'dist', 'agent-runtime', 'session', 'index.js'), path.join(installed, 'dist', 'agent-runtime', 'session', 'testing', 'index.js'), path.join(temp, 'session-home')], { cwd: temp, env })
     assert.equal(contract.agentRuntime?.sessions?.cliOperation, 'host')
-    assert.equal(contract.execution?.schemaVersion, 1)
-    assert.equal(contract.execution?.runtime, '.specrails/runtime/pipeline.mjs')
-    const providers = ['claude', 'codex', 'gemini', 'kimi']
-    const framework = path.join(temp, 'framework')
-    const code = path.join(temp, 'source repo')
-    mkdirSync(code, { recursive: true })
-    run('git', ['init', code], { env })
-    for (const provider of providers) {
-      assert.ok(contract.providers[provider])
-      run(process.execPath, [cli, 'install-framework', '--framework-dir', framework, '--provider', provider, '--version', pkg.version, '--no-swap'], { cwd: temp, env })
-    }
-    run(process.execPath, [cli, 'swap-current', '--framework-dir', framework, '--version', pkg.version, '--providers', providers.join(',')], { cwd: temp, env })
-    for (const provider of providers) {
-      const workspace = path.join(temp, `${provider} workspace`)
-      run(process.execPath, [cli, 'assemble', '--workspace', workspace, '--framework-dir', framework, '--provider', provider, '--version', pkg.version, '--code-root', code], { cwd: temp, env })
-      const runtime = path.join(workspace, contract.execution.runtime)
-      assert.ok(existsSync(runtime), `${provider}: managed runtime must be shipped and assembled`)
-      const context = { schemaVersion: 1, runId: `package-${provider}`, backlogRoot: workspace, artifactRoot: code, artifactRepositoryId: 'primary', repositories: [{ id: 'primary', name: 'Source', path: code }], ownership: { git: 'host', backlog: 'host', worktrees: 'host' }, specs: [{ id: 17, title: 'Package smoke', description: 'Frozen isolated scope', repositoryIds: ['primary'] }] }
-      const contextFile = path.join(temp, `${provider}-context.json`)
-      writeFileSync(contextFile, JSON.stringify(context))
-      run(process.execPath, [runtime, 'init', '--context', contextFile, '--change', 'package-smoke'], { cwd: code, env })
-      const status = JSON.parse(run(process.execPath, [runtime, 'status', '--context', contextFile], { cwd: code, env }))
-      assert.equal(status.schemaVersion, 1)
-      assert.equal(status.runId, context.runId)
-      assert.equal(status.phases.architect.status, 'pending')
-      assert.equal(status.context.specs[0].title, context.specs[0].title)
-      assert.equal(status.verification.valid, false, 'An unimplemented package smoke must never report a passing receipt')
-      // Verify the installed standalone module with a persisted multi-file harness.
-      run(process.execPath, ['--input-type=module', '-e', `
-        import { pathToFileURL } from 'node:url'; import fs from 'node:fs';
-        const pipeline = await import(pathToFileURL(process.argv[1]).href);
-        const plans = await import(pathToFileURL(process.argv[2]).href);
-        const context = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
-        plans.initializeVerificationPlan(context, [], []);
-        const plan = plans.addDeveloperChecks(context, [{ kind:'harness', key:'package-check', label:'Installed harness', repositoryId:'primary', command:process.execPath, args:[], entrypoint:'check.cjs', files:[{path:'check.cjs',content:'require("./helper.cjs"); console.log("installed harness passed")'}, {path:'helper.cjs',content:'require("node:assert/strict").equal(2+2,4)'}] }]);
-        plans.bindPlan(context, plan);
-        const receipt = await pipeline.verifyPipeline(context, {kind:'full', planHash:plan.planHash, commands:plans.expandedPlanCommands(context, plan)});
-        if (!receipt.valid) throw Error('Installed harness failed');
-        const list = pipeline.readVerificationEvidence(context);
-        if (!list.available || list.items[0].sources.length !== 2) throw Error('Installed source discovery failed');
-        const source = pipeline.readVerificationEvidence(context,{id:list.items[0].id,section:'source',sourceId:list.items[0].sources[1].id});
-        if (!source.available || !source.text) throw Error('Installed evidence read failed');
-      `, path.join(path.dirname(runtime), 'pipeline-state.mjs'), path.join(installed, 'dist/agent-runtime/verification-plan.js'), contextFile], { cwd: code, env })
-    }
-    // Engine v2 through the same installed tarball: validate, run to a question
-    // pause, resume, fork, status, catalog/API advertisement and package exports.
-    const engine = verifyEngineV2({ root, installed, prefix, temp, env, contract })
-    if (process.env.SPECRAILS_VERIFY_ENGINE_ROBUSTNESS === '1') {
-      // The harness stays in the checkout; every tested runtime process loads
-      // the installed tarball, including the external fault-injection preload.
-      run(process.execPath, [path.join(root, 'node_modules/vitest/vitest.mjs'), 'run',
-        'src/agent-runtime/engine/robustness.test.ts', 'src/agent-runtime/engine/quick-sdd-crash.test.ts', '--reporter=default', '--reporter=json',
-        `--outputFile.json=${path.join(outputDir, 'engine-robustness.json')}`], {
-        cwd: root, timeout: 600_000,
-        env: { ...env, SPECRAILS_ENGINE_CLI: path.join(installed, 'dist/agent-runtime/cli.js') },
-      })
+    // Removed commands fail with a clear message.
+    for (const command of contract.removed.commands) {
+      const removed = spawnSync(process.execPath, [bin, command], { cwd: temp, env, encoding: 'utf8' })
+      assert.equal(removed.status, 1)
+      assert.match(removed.stderr, new RegExp(`The ${command} command was removed`))
     }
     const manifest = { schemaVersion: 1, name: pkg.name, version: pkg.version, sha, filename: pack.filename, integrity: pack.integrity }
     writeFileSync(path.join(outputDir, 'release-manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
-    console.log(`Verified ${pack.filename}: two CLI entries, four provider assemblies, four frozen runtime journals and one installed engine v2 run, resume and fork`)
-    console.log(`Engine v2 API advertisement: ${engine.apiNote}`)
+    console.log(`Verified ${pack.filename}: package bin, runtime entry (api, rules inventory, slot, verify), session runtime and removed-command messages`)
     return manifest
   } finally { rmSync(temp, { recursive: true, force: true }) }
 }

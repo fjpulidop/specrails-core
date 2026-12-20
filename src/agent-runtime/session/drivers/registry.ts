@@ -7,7 +7,7 @@ import { CodexDriverFactory, type CodexDriverOptions } from './codex/driver.js'
 import { ExecutorDriverFactory, executorDescriptor, type ExecutorDriverOptions } from './executor/driver.js'
 
 /**
- * Closed, frozen registry of session drivers (like the engine PieceRegistry).
+ * Closed, frozen registry of session drivers.
  * Adding a provider is a reviewed change: a drivers/<id>/ folder, an entry
  * here, and a passing conformance run. Duplicate ids and invalid descriptors
  * are rejected at construction.

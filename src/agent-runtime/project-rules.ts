@@ -1,5 +1,5 @@
 /**
- * Project rules inventory (`specrails-core rules inventory`, also run by `init`).
+ * Project rules inventory (`specrails-core rules inventory`).
  *
  * Two halves with a hard line between them:
  * - deterministic: discover the gates a repository already enforces (lint and
@@ -8,19 +8,17 @@
  *   CLAUDE.md, AGENTS.md and CONTRIBUTING.md, each with `file:line`;
  * - one AI call: classify every parsed statement as `enforcedBy` (a gate),
  *   `automatable` (with the check it would need) or `humanOnly`. The model never
- *   adds, drops or rewrites a statement; offline or without a provider every
- *   rule stays `unclassified`.
+ *   adds, drops or rewrites a statement. The caller names the provider and model
+ *   (`--provider`, `--model`, `--effort`); without a provider, or offline, every
+ *   new rule stays `unclassified` and the result says why.
  *
- * The result is `.specrails/rules.json`. The runtime reads it back to give the
- * reviewer the `humanOnly` rules as human checks and to offer the discovered
- * gate commands as the default verification proposal.
+ * The result is `.specrails/rules.json`.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import type { PipelineContext } from '../pipeline/pipeline-state.js'
 import type { ExecutorRegistry } from './executors.js'
-import type { AgentExecutor, AgentUsage, RuntimeConfig } from './executor-types.js'
+import { CLI_PROVIDERS, type AgentExecutor, type AgentUsage, type CliProvider, type EffortMode } from './executor-types.js'
 
 export const RULES_INVENTORY_VERSION = 1
 export const RULES_FILE = '.specrails/rules.json'
@@ -471,18 +469,29 @@ function writeAtomic(file: string, value: unknown): void {
   renameSync(temporary, file)
 }
 
+export interface RulesClassifier {
+  provider: string
+  model?: string
+  effort?: string
+  /** `preference` (the default here): an effort the provider cannot confirm runs at the provider default instead of failing. */
+  effortMode?: EffortMode
+}
+
 export interface RulesInventoryOptions {
   /** Repository whose gates and instruction files are inventoried. */
   root: string
-  /** Directory holding `.specrails/` (rules.json and agent-runtime.json); defaults to `root`. */
+  /** Directory holding `.specrails/rules.json`; defaults to `root`. */
   artifactRoot?: string
   /** false: deterministic only (gates + rules, unclassified unless cached). */
   classify?: boolean
   /** Ignore cached classifications and classify every rule again. */
   reclassify?: boolean
-  /** Runtime configuration; defaults to `<artifactRoot>/.specrails/agent-runtime.json`. */
-  config?: RuntimeConfig
-  /** Programmatic executors (tests, hosts) replacing configured ones. */
+  /**
+   * Who classifies: a provider id (`claude`, `codex`, `gemini`, `kimi`, or one of `executors`),
+   * its model and effort. Without a provider no rule is classified and the result says so.
+   */
+  classifier?: RulesClassifier
+  /** Programmatic executors (tests, hosts) by provider id; they replace the built-in CLIs. */
   executors?: Record<string, AgentExecutor>
   registry?: ExecutorRegistry
   timeoutMs?: number
@@ -512,64 +521,43 @@ export async function runRulesInventory(options: RulesInventoryOptions): Promise
   let classification: RulesClassification
   if (!rules.length) classification = { status: 'empty' }
   else if (!pending.length) classification = { ...(previous?.classification ?? {}), status: 'cached' }
-  else if (options.classify === false) classification = { status: 'offline', reason: `${pending.length} rule(s) left unclassified; run specrails-core rules inventory with a configured provider to classify them` }
+  else if (options.classify === false) classification = { status: 'offline', reason: `${pending.length} rule(s) left unclassified; run specrails-core rules inventory --provider <id> to classify them` }
+  else if (!options.classifier) classification = { status: 'unavailable', reason: `No provider given (--provider); ${pending.length} rule(s) left unclassified` }
   else classification = await classifyPending()
   const inventory: RulesInventory = { schemaVersion: RULES_INVENTORY_VERSION, generatedAt: now, gates, rules, classification }
   writeAtomic(file, inventory)
   return { file, inventory }
 
   async function classifyPending(): Promise<RulesClassification> {
-    // Loaded on demand: the prompt and node readers of rules.json never pull in the executors.
-    const [{ loadRuntimeConfig }, { createExecutorRegistry }] = await Promise.all([import('./config.js'), import('./executors.js')])
-    let config = options.config
-    const configFile = path.join(artifactRoot, '.specrails', 'agent-runtime.json')
-    try { config ??= existsSync(configFile) ? loadRuntimeConfig(configFile, { registeredProviderIds: Object.keys(options.executors ?? {}) }) : undefined }
-    catch (error) { return { status: 'unavailable', reason: `Runtime configuration is invalid: ${error instanceof Error ? error.message : String(error)}` } }
-    if (!config) return { status: 'unavailable', reason: `No provider configured (${posix(path.relative(artifactRoot, configFile))} is missing); rules left unclassified` }
-    const agent = config.agents.architect
+    // Loaded on demand: readers of rules.json never pull in the executors.
+    const { createExecutorRegistry } = await import('./executors.js')
+    const agent = options.classifier!
+    const model = agent.model ? { model: agent.model } : {}
     try {
-      const registry = options.registry ?? createExecutorRegistry(config, { executors: options.executors })
+      const builtIn = (CLI_PROVIDERS as readonly string[]).includes(agent.provider) && !options.executors?.[agent.provider]
+      const registry = options.registry ?? createExecutorRegistry(builtIn ? [{ id: agent.provider, kind: 'cli', cli: agent.provider as CliProvider }] : [], { executors: options.executors })
       const result = await registry.execute(agent.provider, {
-        role: 'prompt', instructions: 'none', artifacts: 'none', access: 'read',
+        role: 'prompt', access: 'read',
         prompt: classificationPrompt(gates, pending), cwd: root, allowedRoots: [root],
-        // The architect's effort keeps its mode: a preference the transport cannot confirm classifies at the provider default instead of failing.
-        ...(agent.model ? { model: agent.model } : {}), ...(agent.effort ? { effort: agent.effort, ...(agent.effortMode ? { effortMode: agent.effortMode } : {}) } : {}),
-        maxTurns: 4, timeoutMs: options.timeoutMs ?? config.limits?.timeoutMs ?? 10 * 60_000,
+        ...model, ...(agent.effort ? { effort: agent.effort, effortMode: agent.effortMode ?? 'preference' } : {}),
+        maxTurns: 4, timeoutMs: options.timeoutMs ?? 10 * 60_000,
         outputSchema: RULES_CLASSIFICATION_SCHEMA as unknown as Record<string, unknown>,
         ...(options.signal ? { signal: options.signal } : {}),
       })
       const reply = result.structured ?? jsonObject(result.text)
-      if (!reply) return { status: 'failed', provider: agent.provider, ...(agent.model ? { model: agent.model } : {}), reason: 'The classifier did not reply with a JSON object; rules left unclassified', usage: result.usage }
+      if (!reply) return { status: 'failed', provider: agent.provider, ...model, reason: 'The classifier did not reply with a JSON object; rules left unclassified', usage: result.usage }
       const applied = applyClassification(pending, reply)
       const byId = new Map(applied.rules.map(rule => [rule.id, rule]))
       rules = rules.map(rule => byId.get(rule.id) ?? rule)
       const missing = pending.length - applied.classified
       return {
-        status: 'classified', provider: agent.provider, ...(agent.model ? { model: agent.model } : {}), classifiedAt: now, usage: result.usage,
+        status: 'classified', provider: agent.provider, ...model, classifiedAt: now, usage: result.usage,
         ...(missing ? { reason: `${missing} rule(s) the classifier did not answer stay unclassified` } : {}),
       }
     } catch (error) {
-      return { status: 'failed', provider: agent.provider, reason: error instanceof Error ? error.message : String(error) }
+      return { status: 'failed', provider: agent.provider, ...model, reason: error instanceof Error ? error.message : String(error) }
     }
   }
-}
-
-/** What the runtime hands the roles: the human-only rules and the discovered gates. */
-export interface ProjectRulesContext {
-  humanOnly: Array<Pick<ProjectRule, 'text' | 'source'>>
-  gates: Array<Pick<RulesGate, 'id' | 'kind' | 'command'>>
-}
-
-/** Reads `.specrails/rules.json` next to the run's backlog, else in the artifact repository. */
-export function projectRulesContext(context: Pick<PipelineContext, 'backlogRoot' | 'artifactRoot'>): ProjectRulesContext | undefined {
-  for (const root of [context.backlogRoot, context.artifactRoot]) {
-    const inventory = readRulesInventory(path.join(root, RULES_FILE))
-    if (!inventory) continue
-    const humanOnly = inventory.rules.filter(rule => rule.status === 'humanOnly' && typeof rule.text === 'string').slice(0, 30).map(rule => ({ text: rule.text, source: rule.source }))
-    const gates = inventory.gates.filter(gate => typeof gate.command === 'string' && GATE_KINDS.includes(gate.kind)).slice(0, 20).map(gate => ({ id: gate.id, kind: gate.kind, command: gate.command }))
-    return humanOnly.length || gates.length ? { humanOnly, gates } : undefined
-  }
-  return undefined
 }
 
 function summary(inventory: RulesInventory, file: string): string {
@@ -582,17 +570,28 @@ function summary(inventory: RulesInventory, file: string): string {
   ].join('\n') + '\n'
 }
 
-/** `specrails-core rules inventory [--root <dir>] [--artifact-root <dir>] [--offline] [--reclassify] [--json]`. */
+const RULES_USAGE = 'Usage: specrails-core rules inventory [--root <dir>] [--artifact-root <dir>] [--provider <id> [--model <name>] [--effort <level>]] [--offline] [--reclassify] [--json]\n'
+
+/** `specrails-core rules inventory [--root <dir>] [--artifact-root <dir>] [--provider <id> [--model <name>] [--effort <level>]] [--offline] [--reclassify] [--json]`. */
 export async function runRulesCommand(flags: Record<string, string | boolean>, positionals: string[], io: { stdout?: (text: string) => void; stderr?: (text: string) => void; executors?: Record<string, AgentExecutor> } = {}): Promise<number> {
   const stdout = io.stdout ?? ((text: string) => { process.stdout.write(text) })
   const stderr = io.stderr ?? ((text: string) => { process.stderr.write(text) })
   if (positionals[0] !== 'inventory' || positionals.length > 1) {
-    stderr('Usage: specrails-core rules inventory [--root <dir>] [--artifact-root <dir>] [--offline] [--reclassify] [--json]\n')
+    stderr(RULES_USAGE)
     return 1
   }
-  for (const key of ['root', 'artifact-root'] as const) {
-    if (flags[key] !== undefined && typeof flags[key] !== 'string') { stderr(`--${key} needs a directory\n`); return 1 }
+  const known = ['root', 'artifact-root', 'provider', 'model', 'effort', 'offline', 'reclassify', 'json']
+  const unknown = Object.keys(flags).filter(key => !known.includes(key))
+  if (unknown.length) { stderr(`Unknown option --${unknown[0]}\n${RULES_USAGE}`); return 1 }
+  for (const key of ['root', 'artifact-root', 'provider', 'model', 'effort'] as const) {
+    if (flags[key] !== undefined && (typeof flags[key] !== 'string' || !flags[key].trim())) { stderr(`--${key} needs a value\n`); return 1 }
   }
+  for (const key of ['offline', 'reclassify', 'json'] as const) {
+    if (flags[key] !== undefined && flags[key] !== true) { stderr(`--${key} is a boolean flag\n`); return 1 }
+  }
+  const provider = flags.provider as string | undefined
+  if (provider === undefined && (flags.model !== undefined || flags.effort !== undefined)) { stderr('--model and --effort need --provider\n'); return 1 }
+  if (provider !== undefined && !(CLI_PROVIDERS as readonly string[]).includes(provider) && !io.executors?.[provider]) { stderr(`--provider must be one of ${CLI_PROVIDERS.join(', ')}\n`); return 1 }
   const root = path.resolve(typeof flags.root === 'string' ? flags.root : process.cwd())
   if (!isDirectory(root)) { stderr(`Not a directory: ${root}\n`); return 1 }
   const { file, inventory } = await runRulesInventory({
@@ -600,6 +599,7 @@ export async function runRulesCommand(flags: Record<string, string | boolean>, p
     artifactRoot: typeof flags['artifact-root'] === 'string' ? flags['artifact-root'] : root,
     classify: flags.offline !== true,
     reclassify: flags.reclassify === true,
+    ...(provider === undefined ? {} : { classifier: { provider, ...(typeof flags.model === 'string' ? { model: flags.model } : {}), ...(typeof flags.effort === 'string' ? { effort: flags.effort } : {}) } }),
     ...(io.executors ? { executors: io.executors } : {}),
   })
   stdout(flags.json === true ? JSON.stringify({ type: 'rules-inventory', file, ...inventory }) + '\n' : summary(inventory, file))

@@ -14,7 +14,7 @@ const sha = 'a'.repeat(40)
 const bytes = Buffer.from('real package bytes')
 const manifest = { schemaVersion: 1, name: 'specrails-core', version: '5.0.0', sha, filename: 'specrails-core-5.0.0.tgz', integrity: integrity(bytes) }
 const versions = () => [{ name: 'specrails-core', version: '5.0.0', engines: { 'specrails-desktop-level': '>=1' } }, { version: '5.0.0', packages: { '': { version: '5.0.0', engines: { 'specrails-desktop-level': '>=1' } } } }, { '.': '5.0.0' }]
-const packFiles = ['package.json', 'bin/specrails-core.mjs', 'dist/installer/cli.js', 'dist/pipeline/pipeline-state.js', 'integration-contract.json', 'pinned-versions.json', 'schemas/agent-runtime.schema.json', 'templates/commands/specrails/implement.md'].map((path) => ({ path }))
+const packFiles = ['package.json', 'bin/specrails-core.mjs', 'dist/cli.js', 'dist/agent-runtime/cli.js', 'dist/agent-runtime/index.js', 'dist/agent-runtime/session/index.js', 'dist/agent-runtime/verification/index.js', 'integration-contract.json'].map((path) => ({ path }))
 const response = (status, body) => ({ status, ok: status >= 200 && status < 300, json: async () => body })
 const ciRun = (changes = {}) => ({ id: 10, head_sha: sha, head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success', ...changes })
 
@@ -57,7 +57,7 @@ test('artifact validation rejects traversal and unexpected package names', () =>
 })
 test('packed files require the shipped runtime and dispatcher', () => {
   validatePackFiles(packFiles)
-  assert.throws(() => validatePackFiles(packFiles.filter((file) => !file.path.includes('pipeline-state'))), /missing/)
+  assert.throws(() => validatePackFiles(packFiles.filter((file) => file.path !== 'dist/agent-runtime/cli.js')), /missing/)
 })
 test('packed files reject private environment, Git state and dependency entries', () => {
   for (const unsafe of ['../secret', '.env', 'docs/.env.local', 'node_modules/pkg/index.js', '.git/config', '.specrails/local-tickets.json', 'docs\\secret']) {

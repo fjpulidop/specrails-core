@@ -1,7 +1,7 @@
 {
   "name": "specrails-core",
   "version": "6.15.0",
-  "description": "Agent workflow engine for specrails-desktop: provider-independent installer and programmatic agent runtime for Claude Code and Codex",
+  "description": "Core for specrails-desktop: agent sessions (Claude, Codex, Gemini, Kimi, OpenAI-compatible), host verification, execution slots and the project rules inventory",
   "type": "module",
   "exports": {
     "./agent-runtime": {
@@ -9,10 +9,10 @@
       "import": "./dist/agent-runtime/index.js",
       "default": "./dist/agent-runtime/index.js"
     },
-    "./agent-runtime/engine": {
-      "types": "./dist/agent-runtime/engine/index.d.ts",
-      "import": "./dist/agent-runtime/engine/index.js",
-      "default": "./dist/agent-runtime/engine/index.js"
+    "./agent-runtime/verification": {
+      "types": "./dist/agent-runtime/verification/index.d.ts",
+      "import": "./dist/agent-runtime/verification/index.js",
+      "default": "./dist/agent-runtime/verification/index.js"
     },
     "./agent-runtime/session": {
       "types": "./dist/agent-runtime/session/index.d.ts",
@@ -25,9 +25,7 @@
       "default": "./dist/agent-runtime/session/testing/index.js"
     },
     "./package.json": "./package.json",
-    "./integration-contract.json": "./integration-contract.json",
-    "./schemas/agent-runtime.schema.json": "./schemas/agent-runtime.schema.json",
-    "./schemas/workflow-definition.schema.json": "./schemas/workflow-definition.schema.json"
+    "./integration-contract.json": "./integration-contract.json"
   },
   "bin": {
     "specrails-core": "bin/specrails-core.mjs"
@@ -35,14 +33,11 @@
   "files": [
     "bin/",
     "dist/",
-    "templates/",
-    "schemas/",
-    "integration-contract.json",
-    "pinned-versions.json"
+    "integration-contract.json"
   ],
   "engines": {
     "node": ">=22.22.3",
-    "specrails-desktop-level": ">=1"
+    "specrails-desktop-level": ">=2"
   },
   "repository": {
     "type": "git",
@@ -52,7 +47,6 @@
     "claude",
     "claude-code",
     "ai-agents",
-    "workflow",
     "developer-tools",
     "anthropic",
     "kimi",
@@ -63,50 +57,37 @@
     "ai",
     "automation",
     "specrails",
-    "openspec",
     "agents",
-    "multi-agent",
     "software-engineering",
-    "devtools",
-    "ai-workflow"
+    "devtools"
   ],
   "homepage": "https://github.com/fjpulidop/specrails-core#readme",
   "bugs": {
     "url": "https://github.com/fjpulidop/specrails-core/issues"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json",
     "build:watch": "tsc -p tsconfig.json --watch",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "test": "npm run build && npm run typecheck && vitest run",
     "test:watch": "vitest",
     "test:coverage": "npm run build && vitest run --coverage",
-    "dogfood": "npm run build && node bin/specrails-core.mjs init --yes",
     "prepack": "npm run build",
-    "test:scripts": "node --test scripts/release-utils.test.mjs scripts/ci-tests.test.mjs scripts/evaluate-definition-corpus.test.mjs scripts/contract-policy.test.mjs scripts/staging-promotion.test.mjs",
-    "test:engine-spikes": "npm run build && node scripts/run-engine-spikes.mjs",
+    "test:scripts": "node --test scripts/release-utils.test.mjs scripts/ci-tests.test.mjs scripts/contract-policy.test.mjs scripts/staging-promotion.test.mjs",
     "check:package": "npm run build && node scripts/verify-package.mjs",
     "ci": "npm run typecheck && npm run test:scripts && npm run test:coverage && npm run check:package"
   },
   "dependencies": {
-    "@fission-ai/openspec": "1.14.3",
-    "@langchain/core": "1.2.18",
-    "@langchain/langgraph": "1.5.1",
-    "@langchain/langgraph-checkpoint": "1.2.0",
-    "@modelcontextprotocol/sdk": "1.32.1",
     "ajv": "^8.20.0",
     "cross-spawn": "7.0.6",
-    "js-yaml": "^5.4.3",
-    "picocolors": "^1.1.1",
-    "semver": "^7.8.5",
-    "zod": "4.6.7"
+    "semver": "^7.8.5"
   },
   "devDependencies": {
     "@types/cross-spawn": "6.0.6",
     "@types/node": "^26.6.5",
     "@types/semver": "^7.8.0",
     "@vitest/coverage-v8": "^5.0.3",
-    "js-yaml-4": "npm:js-yaml@^4.3.2",
+    "js-yaml": "^5.4.3",
     "typescript": "^7.0.2",
     "vitest": "^5.0.3"
   },

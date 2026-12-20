@@ -1,227 +1,8 @@
 {
-  "schemaVersion": "5.27",
-  "providers": {
-    "claude": {
-      "cli": {
-        "initArgs": [
-          "init",
-          "--yes",
-          "--provider",
-          "claude"
-        ]
-      },
-      "initCommand": "init",
-      "workflows": {
-        "implement": "/specrails:implement",
-        "retry": "/specrails:retry"
-      }
-    },
-    "codex": {
-      "cli": {
-        "initArgs": [
-          "init",
-          "--yes",
-          "--provider",
-          "codex"
-        ]
-      },
-      "initCommand": "init",
-      "workflows": {
-        "implement": "$implement",
-        "retry": "$retry"
-      }
-    },
-    "gemini": {
-      "cli": {
-        "initArgs": [
-          "init",
-          "--yes",
-          "--provider",
-          "gemini"
-        ]
-      },
-      "initCommand": "init",
-      "workflows": {
-        "implement": "/specrails:implement",
-        "retry": "/specrails:retry"
-      }
-    },
-    "kimi": {
-      "cli": {
-        "binary": "node",
-        "providerBinary": "kimi",
-        "skillRunner": ".kimi-code/specrails/run-skill.mjs",
-        "skillMaterialization": "kimi-0.27-user-slash-prompt",
-        "nestedSkillInvocation": "Kimi built-in Skill tool with { skill, args }; never literal /skill text",
-        "modelIdPattern": "^[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}$",
-        "sessionIdPattern": "^(?!\\.{1,2}$)[A-Za-z0-9._-]{1,128}$",
-        "stableEngineEnv": {
-          "KIMI_CODE_EXPERIMENTAL_FLAG": null,
-          "KIMI_DISABLE_CRON": "1",
-          "KIMI_CODE_NO_AUTO_UPDATE": "1",
-          "KIMI_MODEL_THINKING_EFFORT": "low|high|max only for kimi-code/k3; omitted K3 effort preserves Kimi's documented high default; unset for every other model"
-        },
-        "windowsPromptTransport": "For the standard npm kimi.cmd/bat shim, prompt bytes travel over stdin to a fixed Node bootstrap which restores process.argv before importing Kimi; native executables fail above a 30000 UTF-16 command-line budget.",
-        "initialActivationTelemetry": "Visible prompt parity only; the external materializer cannot emit Kimi-private skill.activated/origin telemetry.",
-        "cancellation": "The runner forwards SIGINT/SIGTERM/SIGHUP to its direct Kimi child; the embedding host remains responsible for platform process-tree teardown.",
-        "initArgs": [
-          "init",
-          "--yes",
-          "--provider",
-          "kimi"
-        ],
-        "resumeArgs": [
-          "--session=<session-id>"
-        ],
-        "notes": "CLI-only provider execution. Installation uses the deterministic Core CLI above. Headless workflows use the managed Node skill runner, never literal /skill text in kimi -p. Authenticate once with kimi login.",
-        "workflowArgs": [
-          ".kimi-code/specrails/run-skill.mjs",
-          "--skill",
-          "<skill-id>",
-          "--model",
-          "<model-id>",
-          "--args",
-          "<arguments>"
-        ],
-        "renderOnlyArgs": [
-          ".kimi-code/specrails/run-skill.mjs",
-          "--skill",
-          "<skill-id>",
-          "--model",
-          "<model-id>",
-          "--args",
-          "<arguments>",
-          "--render-only"
-        ]
-      },
-      "initCommand": "init",
-      "workflows": {
-        "implement": "/skill:specrails-implement",
-        "retry": "/skill:specrails-retry"
-      }
-    }
-  },
-  "tiers": {
-    "standard": {
-      "description": "Deterministic installation of the provider workflows and required skills. Roles are defined by the programmatic runtime; no role file is installed. No model invocation or enrichment.",
-      "checkpoints": [
-        "base_install",
-        "command_generation"
-      ],
-      "requiresEnrich": false
-    }
-  },
-  "configSchema": {
-    "file": ".specrails/install-config.yaml",
-    "version": 1,
-    "fields": {
-      "version": "number — schema version, currently 1",
-      "provider": "string — claude | codex | gemini | kimi",
-      "tier": "Deprecated legacy string, tolerated and ignored; all installs use deterministic placement.",
-      "agents": "Optional, deprecated since Core 6.3: roles are runtime-defined, so the section has no effect on the installed artifacts. Validated for shape when present; a non-empty agents.selected logs a deprecation warning.",
-      "agents.selected": "string[] — optional, deprecated: unique lowercase kebab-case agent ids (1-64 characters), accepted and ignored",
-      "agents.excluded": "string[] — optional, deprecated: unique lowercase kebab-case agent ids; must not overlap agents.selected",
-      "models.preset": "string — balanced | budget | max; resolved within the selected provider catalog",
-      "models.defaults.model": "string — exact provider model id or configured alias (overrides preset; Kimi: 1-128 characters matching [A-Za-z0-9][A-Za-z0-9._/:-]*; default: k3)",
-      "models.overrides": "Record<safe-agent-id, string> — exact per-agent provider model ids or configured aliases with the same provider-specific validation (highest priority)"
-    }
-  },
-  "checkpoints": {
-    "base_install": "Runtime prerequisites and artifact workspace resolved",
-    "command_generation": "Workflow commands, required skills and installation manifest verified"
-  },
-  "modelPresets": {
-    "balanced": {
-      "scope": "claude",
-      "description": "Legacy Claude preset view retained for existing consumers. Other providers resolve this preset through providerModelCatalogs.",
-      "defaults": {
-        "model": "sonnet"
-      },
-      "overrides": {}
-    },
-    "budget": {
-      "scope": "claude",
-      "description": "Legacy Claude preset view retained for existing consumers. Other providers resolve this preset through providerModelCatalogs.",
-      "defaults": {
-        "model": "haiku"
-      },
-      "overrides": {}
-    },
-    "max": {
-      "scope": "claude",
-      "description": "Legacy Claude preset view retained for existing consumers. Other providers resolve this preset through providerModelCatalogs.",
-      "defaults": {
-        "model": "sonnet"
-      },
-      "overrides": {}
-    }
-  },
-  "providerModelCatalogs": {
-    "kimi": {
-      "default": "k3",
-      "models": [
-        "k3",
-        "kimi-for-coding",
-        "kimi-for-coding-highspeed"
-      ],
-      "presets": {
-        "balanced": {
-          "defaults": {
-            "model": "k3"
-          },
-          "overrides": {}
-        },
-        "budget": {
-          "defaults": {
-            "model": "k3"
-          },
-          "overrides": {}
-        },
-        "max": {
-          "defaults": {
-            "model": "k3"
-          },
-          "overrides": {}
-        }
-      },
-      "cliAliasPrefix": "kimi-code/",
-      "reasoningEfforts": {
-        "k3": [
-          "low",
-          "high",
-          "max"
-        ]
-      },
-      "note": "Install config retains exact ids or safe custom aliases. Preset names do not imply Claude aliases for Kimi. Process launch prefixes only the three documented official short ids with kimi-code/; every custom alias that matches the published model grammar passes through unchanged."
-    }
-  },
-  "legacyCompat": {
-    "setupCommandAlias": false,
-    "enrichCommand": false,
-    "note": "Core installs directly and is driven by Desktop through init and the offline framework lifecycle (install-framework, swap-current, assemble). enrich, update, doctor, profile, --quick and --lite are removed."
-  },
-  "lifecycle": {
-    "mode": "deterministic",
-    "requiresEnrich": false,
-    "initCommand": "init",
-    "minimumCoreMajor": 5,
-    "removedCommands": [
-      "enrich",
-      "update",
-      "doctor",
-      "profile"
-    ],
-    "removedFlags": [
-      "--quick",
-      "--lite"
-    ]
-  },
+  "schemaVersion": "6.0",
   "agentRuntime": {
     "apiVersion": 1,
-    "configSchemaVersion": 1,
-    "workflowStateSchemaVersion": 2,
-    "checkpointEnvelopeFormat": 2,
-    "checkpointEnvelope": "checkpoint.json holds {format: 2, checksum, state, graph}: the host ledger (state) and the LangGraph checkpoint history (graph) written atomically together",
+    "description": "Core is a library and a command line for one host, Desktop: agent sessions, host verification, execution slots and the project rules inventory. It no longer installs workflows, runs recipes, roles or OpenSpec, or keeps a workflow configuration.",
     "moduleExport": "specrails-core/agent-runtime",
     "modulePath": "dist/agent-runtime/index.js",
     "typesPath": "dist/agent-runtime/index.d.ts",
@@ -229,533 +10,39 @@
     "cliCommand": "runtime",
     "cliOperations": [
       "api",
-      "validate",
-      "run",
-      "status",
-      "resume",
-      "prompts",
-      "capabilities",
-      "evidence",
-      "recovery",
-      "evaluate",
-      "workflows",
-      "fork",
-      "signal",
-      "cancel",
-      "pause",
-      "host"
+      "host",
+      "verify"
     ],
     "cliPresentationOperations": [
       "help"
     ],
-    "apiOperation": "runtime api emits {type: runtime-api, apiVersion, coreVersion, runtimeIdentity, workflowVersions, engineVersion, engines, nodeKindsVersion, nodeKinds, capabilities, guardrails}; does not invoke providers",
-    "validationTransport": "runtime validate --stdin accepts UTF-8 configuration JSON up to 2 MiB, mutually exclusive with --config",
-    "compactStatus": "runtime status --compact omits workflow history, events and outputs, frozen pipeline context and verification command output; retains identities (runId, traceId), phase statuses and visits, pendingApproval, pendingQuestion, usage, completion, acceptance summary and verification metadata",
-    "interrupts": "A paused run (exit 2) carries pendingApproval (resume --approve <step>) or pendingQuestion (resume --answer <text>, nonempty, at most 20000 characters); the architect asks only after one autonomous investigation pass unless architect.onLowConfidence is proceed; a host-task interrupt (capability hostTasks) is a machine interrupt resumed only with resume --interrupt-id <id> --host-result <json>",
-    "eventStream": "run/resume emit JSON lines typed workflow-event, agent-event (kinds text, tool-start, tool-end, usage, session and, since 5.14, rate-limit with event.provider and event.rateLimit in the session protocol's RateLimitInfo shape), verification-output, span ({traceId, spanId, name, stepId, attempt, visit, startedAt, endedAt, status, usage?, error?}) and a final runtime-result",
-    "reviewGate": "review.minScore and review.aspects may only tighten Core's own gate (minScore 70, security 75, other aspects 60); the pipeline journal enforces the floor",
-    "acceptance": "The reviewer certifies every frozen acceptance criterion by specId and criterionIndex; Core records the verification commands it ran as required checks and binds the report to the exact candidate before the reviewer verdict",
-    "reviewBrief": {
-      "version": 1,
-      "capability": "reviewBrief",
-      "advisory": "The reviewer's optional risk brief never changes the approval gate",
-      "runResult": "runtime-result.reviewBrief: {schemaVersion: 1, change, approved, score, recordedAt, brief | null, diagnostic?} | null (engine 1 builtin runs)",
-      "recordPath": "<backlogRoot>/.specrails/pipeline/<runId>/review-brief.json",
-      "confidenceScore": "openspec/changes/<change>/confidence-score.json brief (approved verdicts; archived with the change)",
-      "stepOutput": "reviewer step output brief / briefDiagnostic; engine 2 implementation output review.brief",
-      "documentation": "docs/agent-runtime.md#reviewer-risk-brief"
+    "directRunCommands": [
+      "rules inventory",
+      "slot run",
+      "slot status",
+      "slot release"
+    ],
+    "packageBin": {
+      "specrails-core": "bin/specrails-core.mjs"
     },
-    "architectClarifications": {
-      "version": 1,
-      "capability": "architectClarifications",
-      "output": "architect reply clarifications: [{question, impact: high|medium|low, default: string | null}] (at most 5) before planning",
-      "policy": "config architect.clarifications: ask-on-high (default) | always-proceed",
-      "pause": "ask-on-high and a high-impact clarification with default null pauses the run with pendingQuestion (the questions, numbered when several); resume --answer feeds the answer to the architect as authoritative",
-      "proceed": "otherwise the architect plans on its defaults and records them under Assumptions in design.md",
-      "designSections": "design.md must contain a non-empty Non-Goals section (and Assumptions when clarifications were listed); a missing section spends the architect's single repair turn",
-      "runResult": "runtime-result.clarifications: {schemaVersion: 1, change, policy, status: awaiting-answers | proceeded, recordedAt, clarifications, blocking, answers, assumptions} | null (engine 1 builtin runs)",
-      "recordPath": "<backlogRoot>/.specrails/pipeline/<runId>/clarifications.json",
-      "stepOutput": "architect step output clarifications; graph state architecture.clarifications",
-      "documentation": "docs/agent-runtime.md#architect-clarifications"
+    "packageCommands": [
+      "runtime",
+      "rules",
+      "slot",
+      "help",
+      "version"
+    ],
+    "apiOperation": "runtime api emits {type: runtime-api, apiVersion, coreVersion, capabilities}; does not invoke providers",
+    "capabilities": {
+      "sessions": 1,
+      "sessionBackgroundLimits": 1,
+      "sessionFreshProvider": 1,
+      "sessionEnv": 1,
+      "hostVerification": 1,
+      "slots": 1,
+      "rulesInventory": 1,
+      "rulesInventoryProvider": 1
     },
-    "specTrace": {
-      "version": 1,
-      "capability": "specTrace",
-      "requirementId": "<capability>/<slug> from '### Requirement: <name>' in openspec/specs/<capability>/spec.md (and the change's ADDED/MODIFIED/RENAMED deltas); slug: NFKD without accents, lowercase, every run of non-alphanumerics one '-', no leading or trailing '-'",
-      "testTags": "[spec:<capability>/<slug>] in a test title, or a '// spec: <capability>/<slug>' comment ('# spec:' for Python and shell) on the line before the test; any language",
-      "states": "demonstrated: tagged test file reached by a verification command that exited 0; undemonstrated: reason no-test | not-executed | failed; untagged: tags that match no requirement (advisory)",
-      "report": "{schemaVersion: 1, generatedAt, changes, evidence: receipt | tests-passed | none, receiptId, requirements, demonstrated[{id, name, tests}], undemonstrated[{id, name, reason, tests}], untagged[{tag, repositoryId, file, line, form}], touched, touchedUndemonstrated, scannedFiles, truncated}",
-      "reportPath": "<backlogRoot>/.specrails/pipeline/<runId>/spec-trace.json (written after each passing verification, bound to the receipt id)",
-      "runResult": "runtime-result.specTrace: the report | null (engine 1 builtin runs)",
-      "advisory": "The trace never changes verification or acceptance status; the acceptance report carries a finding 'Spec trace (advisory, receipt <id>): Requirements demonstrated X/Y…', the reviewer treats a touched requirement without a demonstrated tag as an issue",
-      "divergences": "reviewer check 9 fills brief.divergences[{capability, requirement, observed}] with spec claims of touched capabilities the code contradicts",
-      "cli": "specrails-core pipeline trace [--root <dir>] [--context <context.json>] [--change <name>[,...]] [--tests <glob>[,...]] [--tests-passed] [--check] [--json] [--out <file>]; installed projects also get node .specrails/runtime/trace.mjs; normal mode exits 0, --check exits 1 when a requirement touched by the change is not demonstrated",
-      "driftSweepDefinition": "src/agent-runtime/engine/__fixtures__/drift-sweep.json (read-only role-turn of a host-declared read role drift-auditor; structured output {divergences[{capability, requirement, observed}], unchecked[]})",
-      "documentation": "docs/agent-runtime.md#requirement-traceability",
-      "truncated": "Since 5.21 the report always carries truncated: true when a repository holds more test files than the scan bound (20,000) or a discovered test file is unreadable or larger than 1 MiB, so an absent tag may sit in a file that was not read. Older hosts ignore the field."
-    },
-    "baselineOnTouch": {
-      "version": 1,
-      "capability": "baselineOnTouch",
-      "config": "baselineOnTouch: boolean (default false) in .specrails/agent-runtime.json",
-      "capabilityMap": "openspec/capability-map.json {schemaVersion: 1, capabilities: {<capability>: {files: string[], changes: string[]}}}; the archive step merges the files each archived change touched into every capability of its delta specs (paths prefixed '<repositoryId>:' outside the artifact repository); excluded from the reviewed candidate",
-      "detection": "after planning, design.md Blast radius files that exist, are code (not tests, docs or lockfiles) and appear neither in the capability map nor as a path or specific directory in openspec/specs are uncovered",
-      "plan": "uncovered files make the architect add a '## 0. Baseline' task group (characterization tests of current behaviour plus a minimal as-built spec under ADDED Requirements, requirements tagged per specTrace) in the same session",
-      "hardRule": "the developer's first turn writes only the Baseline group; Core refuses non-test edits and runs the verification plan on the unchanged code; failure stops the run (status blocked, error code baseline_characterization_failed) before the developer touches the module",
-      "recordPath": "<backlogRoot>/.specrails/pipeline/<runId>/baseline.json {schemaVersion: 1, change, status: not-needed | planned | passed | failed | violated, recordedAt, detection {blastRadius, covered, uncovered, skipped}, tests, receiptId?, reason?}",
-      "runResult": "runtime-result.baseline: the record | null (engine 1 builtin runs)",
-      "cost": "baseline turns run with invocation kind 'baseline'; efficiencySummary.invocations.byKind.baseline and efficiencySummary.baseline {invocations, roles, costUsd, inputTokens, outputTokens} keep their spend apart",
-      "documentation": "docs/agent-runtime.md#baseline-on-touch"
-    },
-    "rulesInventory": {
-      "version": 1,
-      "capability": "rulesInventory",
-      "cli": "specrails-core rules inventory [--root <repo>] [--artifact-root <dir>] [--offline] [--reclassify] [--json]; exits 0 and always writes the inventory (classification problems are reported in classification.status); init runs it offline after installing",
-      "path": "<artifactRoot>/.specrails/rules.json (the directory that holds .specrails/agent-runtime.json); the runtime reads <backlogRoot>/.specrails/rules.json, then <artifactRoot>/.specrails/rules.json",
-      "schema": "{schemaVersion: 1, generatedAt, gates[{id, kind: lint | format | typecheck | test | architecture | hook | ci | spec, command, source}], rules[{id, text, source: '<file>:<line>', status: enforcedBy | automatable | humanOnly | unclassified, enforcedBy?, proposedCheck?}], classification {status: classified | cached | offline | unavailable | failed | empty, provider?, model?, reason?, classifiedAt?, usage?}}",
-      "gates": "deterministic discovery in the repository: package scripts (lint, format, typecheck, test, architecture, openspec), lint/format configs (ESLint, Biome, Prettier, Ruff, Black, mypy, golangci-lint, rustfmt, clippy, RuboCop), tsconfig strict, architecture tests and dependency-cruiser, git hooks (.husky, .githooks, pre-commit, lefthook), check-like run steps of .github/workflows, openspec validate",
-      "rules": "list items and strongly normative sentences of CLAUDE.md, AGENTS.md, CONTRIBUTING.md (also .github/ and docs/), outside code fences, tables and specrails-managed blocks; at most 200; id r-<12 hex> = hash of file and statement, stable across line moves",
-      "classification": "one provider call (agents.architect of .specrails/agent-runtime.json, read-only, no role instructions) classifies only rules without a cached classification; the model never adds, drops or rewrites a statement; offline, without configuration or on failure the rules stay unclassified",
-      "reviewer": "humanOnly rules are listed to the reviewer, who copies the ones the change could break into brief.humanChecks",
-      "verification": "with no host verification configured, the architect is offered the discovered gate commands as the default verification proposal for the artifact repository",
-      "claudeInstructions": "Claude Code installs get the sentinel-managed block (<!-- specrails-managed:start/end -->) in the root CLAUDE.md, like codex AGENTS.md, gemini GEMINI.md and kimi .kimi-code/AGENTS.md",
-      "documentation": "docs/agent-runtime.md#project-rules-inventory"
-    },
-    "failureClassification": {
-      "version": 5,
-      "capability": "failureClassification",
-      "kinds": [
-        "tests_failed",
-        "provider_limit",
-        "provider_unavailable",
-        "environment",
-        "blocked",
-        "timeout",
-        "tool_inactivity",
-        "crash",
-        "incomplete_tasks",
-        "spec_invalid",
-        "workflow_protocol",
-        "unknown"
-      ],
-      "record": "{kind, phase?, rounds?, resetAt?, resetsAt?, detail?, resumablePhase?, incompleteTasks?, role?, provider?, model?, missingSteps?, confidence: high | low, code?, nodeId?, attempt?, retryable?, actor?}",
-      "runResult": "runtime-result.failure and runtime-status.failure (both engines): the record when the run status is failed or blocked; absent otherwise. A run Core could not start (fatal argument or configuration error) carries none.",
-      "semantics": "classified only from signals the run already produced (status, the failing step or node, error codes and messages); a failure it cannot tie to a documented signal is kind unknown with confidence low and a host must show it as an unknown cause. phase is the failing step id (engine 1) or node path (engine 2); rounds counts visits of correction steps; resetAt is the provider's own wording of the reset time, never reformatted; resetsAt (since 5.14) is the ISO-8601 reset of the refusing window when the provider reported a typed usage-limit refusal (CLI executor error code provider_limit); detail is one bounded sentence from the run's own error; resumablePhase is the step runtime resume continues from when resuming can help (blocked runs and transient kinds), absent for a plain failed verification. Since 5.15 a definition run that reached a failure end node (no run error) is classified from its completion: completion.blocker or a host-blocker end reason is environment, a reason naming approved tasks still incomplete is incomplete_tasks with incompleteTasks (at most 20 task texts of at most 300 characters, from the reason's 'Incomplete: [...]' JSON list), an OpenSpec validation, plan contract or archive rejection is spec_invalid, an exhausted implementation budget or an unchanged correction is blocked; phase is then the end node id. Since 5.16 a role turn that skipped its required OpenSpec workflow steps (load_skill, instructions tasks or instructions apply) gets one corrective turn naming the missing steps and the exact scoped-tool calls that complete them (a planner that answers with confidence low or a blocking clarification is exempt, whatever its role id); when that turn skips them too the step fails (engine 2 error code openspec_workflow_omitted) and the run is workflow_protocol with role, provider, model (when configured) and missingSteps parsed from the error, a plain detail sentence, and resumablePhase set to rerun the role. Since 5.17 a provider CLI that fails on a transient outage of its own service (Codex workspace routing discovery failed or timed out, a stream disconnected before completion, an exceeded retry limit on a 5xx, an overloaded API, a reset connection) before the turn did any work is re-run by the CLI executor after 15 s and again after 45 s; when the outage outlasts those waits, or the turn had already done work, the step fails with engine 2 error code provider_unavailable and the run is provider_unavailable with a plain detail naming the provider's words and resumablePhase set to rerun that step. A usage limit or a signed-out CLI is never provider_unavailable. Since 5.25 a provider CLI that cannot reach its API is provider_unavailable too: its own API error sentence names an unreachable server, a connection error, a request timeout or a refused, unresolvable or unreachable connection (Claude Code 'API Error: Can't reach the API server … (ENOTFOUND)', 'API Error: Connection error.', 'API Error: Request timed out.', Gemini CLI 'API Error: … fetch failed', OpenAI-compatible APIConnectionError and APITimeoutError); the same network codes in verification or tool output (a local test server, a package registry) never are.",
-      "kindMeaning": {
-        "tests_failed": "verification kept failing, or the correction loop stopped on the same failing change",
-        "provider_limit": "the provider reported a session, usage, rate or quota limit",
-        "provider_unavailable": "the provider's service, or the network to it, failed for a moment (Codex account routing discovery, a dropped stream, a 5xx, an overloaded API, an API the CLI could not reach) and kept failing through the executor's retries; nothing about the work is wrong and continuing re-runs the same step after a short wait",
-        "environment": "the host environment cannot run verification (credentials, toolchain, setup command, non-deterministic generated output, edits outside the scope)",
-        "blocked": "a configured limit stopped the run: baseline characterization, attempt or budget limits, a reviewer rejecting the same change",
-        "timeout": "the total execution or active-duration limit elapsed",
-        "tool_inactivity": "the agent produced no tool call, reply or usage within the idle limit",
-        "crash": "the provider process, endpoint, lease or storage failed under the run",
-        "incomplete_tasks": "the run ended with approved tasks still unticked (a stall or an exhausted implementation budget); incompleteTasks names them",
-        "spec_invalid": "OpenSpec or the plan contract rejected the change's artifacts (validation, freeze or archive) and planning could not repair them",
-        "workflow_protocol": "a role ended its turn, and its one corrective turn, without the required OpenSpec workflow steps: the model did not follow the tool protocol; continuing from that step (ideally on a stronger model for that role) can help",
-        "unknown": "no documented signal matched"
-      },
-      "compatibility": "additive: hosts ignore an absent field and treat an unknown kind as unknown; an older Core never emits it and the host derives a low-confidence diagnosis from the error text",
-      "documentation": "docs/agent-runtime.md#failure-classification",
-      "stopFields": "Since version 5 (contract 5.21) the record also carries the typed stop of the same run: code (one of stopRecord.codes), nodeId, attempt, retryable and actor, with the meaning given under stopRecord. kind and every earlier field are unchanged."
-    },
-    "humanTasks": {
-      "version": 1,
-      "capability": "humanTasks",
-      "tag": "'[human]' right after the optional task number of a tasks.md checkbox: '- [ ] 4.1 [human] <check>'; case-insensitive",
-      "meaning": "a check only a person can do (taste, a real device, real credentials); the run never has to tick it",
-      "artifactContract": "artifact-contract check never counts an unticked [human] task as incomplete (requireCompletedTasks passes without it); output adds incompleteTasks[] (unticked untagged tasks) and humanChecks[] (every [human] task without its tag), each at most 20 texts of at most 300 characters. The frozen fingerprint ignores the tag on unticked tasks, so a host or role may tag a task after the freeze; any other change to its text is still artifacts_changed",
-      "freeze": "artifact-contract freeze fails with reason tasks_need_manual_check and tasks[] when an untagged task asks for a manual or visual check without naming how the run performs it (manual check/test/review, by hand, visually verify without a screenshot or browser tool); the history entry tells the planner to rewrite it as a check the run performs (commands, the host browser tool $SPECRAILS_BROWSE) or tag it [human]",
-      "roles": "the default architect instructions require every task to be completable and checkable by the run, with person-only checks tagged [human]; the default developer instructions say to check UI behaviour with $SPECRAILS_BROWSE when the host exports it, to install a missing tool outside the repository manifests, and never to tick a [human] task",
-      "compatibility": "additive: an older Core counts a [human] task as an ordinary task, so a host enables the tag only when runtime capabilities advertise humanTasks",
-      "documentation": "docs/agent-runtime.md#human-checks"
-    },
-    "roleDecisions": {
-      "version": 1,
-      "capability": "roleDecisions",
-      "param": "role-turn decisions: 'ask' (requires an object structuredOutput with properties that does not declare decisionNeeded)",
-      "semantics": "Core adds an optional string decisionNeeded to the role's schema and a rule: use it only when the approved artifacts or requirements contradict each other (for example a task requires a declared non-goal) and the choice is the person's. A non-empty decisionNeeded memoizes the settled turn and pauses the node on an ordinary question interrupt (kind question, nodePath of the role turn, prompt = the question); runtime resume --answer reruns the role in the same node visit with the question and answer appended to its task, without repeating the settled turn. At most 3 questions per node visit; the fourth round runs on the host schema without the rule. The committed output keeps the host schema shape (decisionNeeded removed) and adds decisions [{question, answer}]; answers and history carry each question and answer so later turns read them in {{history.text}}. A turn that needs no decision is unchanged: one call, no interrupt.",
-      "freeze": "artifact-contract freeze (every Core with this capability) fails once per contract with reason tasks_contradict_non_goals, tasks[] and nonGoals[] when a task seems to require a bullet of a Non-Goals or Out of scope section of design.md or proposal.md; the history entry tells the planner to drop the non-goal, drop or rewrite the task, or ask the person with confidence low. A plan frozen again after that review passes, so a false match costs one plan repair, never the run.",
-      "compatibility": "additive: older Cores reject the unknown decisions param, so a host sends it only when runtime capabilities advertise roleDecisions",
-      "documentation": "docs/engine-v2/pieces.md#role-turn"
-    },
-    "questionOptions": {
-      "version": 1,
-      "capability": "questionOptions",
-      "interrupt": "a question interrupt keeps its self-contained prompt (the question, why and the choices as plain lines) and may add text (the bare question), asker (role id: architect, developer, fixer or a custom role), why, options [{id, label, meaning?, detail?}] (2 to 6; id matches ^[a-z0-9][a-z0-9-]{0,39}$, label at most 80 characters, meaning at most 300, detail at most 2000, e.g. an exact command), recommended (an option id), endsRun (option ids that end the run) and detail (at most 2000 characters). Absent fields mean a plain question.",
-      "sources": "role-turn decisions: 'ask' adds decisionOptions [{id, label, meaning}] and decisionRecommended to the role's schema and carries them on its question (asker = the role id, or fixer for the fixer stance), removing both from the committed output; the question piece accepts asker, why, options, recommended, endsRun and optionsFrom (a node id whose structured output's questionOptions, recommendedOption and questionWhy fill the choices).",
-      "answer": "runtime resume --answer <text> [--option <id>]: {answer, optionId?}; an optionId must be one of the pending question's options (invalid_resume otherwise). The asker reads 'The person chose \"<label>\" (<meaning>).' plus the person's words when they differ from the label. --option without --answer is invalid_arguments.",
-      "reject": "runtime resume --reject <node|interrupt-id> --reason <text>: answers one pending approval (never a gate) with {approved: false, reason}; every approval interrupt of this Core carries rejectable: true; the approval piece outputs that response, so the definition's own negative edge runs (for example a condition on response.approved). --reject without a nonempty --reason is invalid_arguments.",
-      "compatibility": "additive: an older Core never emits the fields (hosts render prompt as plain text), rejects --option and --reject as unknown flags and refuses approved false, so a host offers choices and rejection only when runtime capabilities advertise questionOptions",
-      "documentation": "docs/engine-v2/pieces.md#question"
-    },
-    "routeOverrides": {
-      "version": 1,
-      "capability": "routeOverrides",
-      "cli": "specrails-core runtime resume --context <json> --route-overrides <file> [--recover <attemptId>]; engine 2 runs only; not combinable with --answer, --approve, --reject, --option, --host-result, --invalidate or --interrupt-id",
-      "request": "{schemaVersion: 1, requestId (^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$), reason? (lowercase token, e.g. provider-limit), fromProvider?, routes: {<roleId | fixer>: {provider, model?, effort?, effortMode? (preference | required; needs effort; capability effortPreference)}} (at least one), providers?: [{id, kind: cli, cli}] (at most 8; CLI connections the frozen configuration lacks)}; at most 64 KiB",
-      "semantics": "The roles named move to the new provider/model/effort for the rest of the run: the refused step and every later step of those roles. A moved selection keeps only the role's maxTurns (escalation and thinking belong to the old engine). The frozen request (agent-runtime-request.json, ledger request_json) is never rewritten: the accepted request is a durable routes_overridden ledger event (also streamed as a workflow-event) and every later admission applies the recorded overrides in order on top of the frozen configuration, then validates the result like a new run (configured provider, confirmed effort). A role session never carries across: its session identity includes the selection, so the moved role's next turn starts fresh with full context. Worktree, candidate and evidence are kept. Completed invocations keep the provider they ran on.",
-      "idempotency": "the same requestId with the same body is applied once; a different body with that id is control_conflict",
-      "errors": [
-        "invalid_route_override (malformed request, unknown role, finished run)",
-        "engine_unsupported (engine 1 run)"
-      ],
-      "failure": "failureClassification provider_limit records carry provider when the typed refusal names the CLI (additive)",
-      "fork": "a fork inherits the overrides recorded before its cut",
-      "compatibility": "additive: an older Core never advertises the capability and rejects nothing it did not accept before; hosts gate on capabilities.routeOverrides === 1",
-      "documentation": "docs/agent-runtime.md#route-overrides"
-    },
-    "hostTaskInline": {
-      "version": 1,
-      "capability": "hostTaskInline",
-      "cli": "specrails-core runtime run | resume ... --host-tasks inline, with standard input a pipe the host writes",
-      "event": "each pause with at least one pending host-task interrupt emits {type: runtime-host-task, engineVersion: 2, runId, interrupts (the pending host-task items, same shape as pendingInterrupts), revision, eventCursor} instead of exiting; the process keeps no lease while it waits",
-      "reply": "one JSON line on standard input: {interruptId, result} where result is the --host-result body ({outcome, output?}), validated the same way (invalid_resume, interrupt_not_found), then the run resumes in the same process; {release: true}, a closed standard input or a stop signal ends the process with the run paused (exit 2), exactly as without the flag, and the host resumes it later with --host-result",
-      "result": "one runtime-result per process, at its end; invocationUsage covers the whole process",
-      "compatibility": "additive: hosts gate on capabilities.hostTaskInline === 1; without the flag nothing changes",
-      "documentation": "docs/engine-v2/desktop-integration.md#host-tasks"
-    },
-    "forkRouteOverrides": {
-      "version": 1,
-      "capability": "forkRouteOverrides",
-      "cli": "specrails-core runtime fork --context <json> --from <nodePath> --run-id <newRunId> [--request-id <id>] [--scope-id <scope>] [--visit <number>] [--state <json>] --route-overrides <file>; not combinable with --answer, --approve, --reject, --option, --host-result, --invalidate, --interrupt-id or --recover",
-      "request": "the routeOverrides request file (schemaVersion 1)",
-      "semantics": "The next attempt of a settled (failed or stopped) run starts with the named roles moved. Core applies the overrides inherited before the cut and then this request to the frozen configuration and admits the result like a new run (known role, configured provider, confirmed effort) before publishing; a refused request publishes no fork. The accepted request is the fork's own routes_overridden ledger event, replayed by every later admission of the fork and inherited by its forks. The source run and its frozen request are untouched.",
-      "result": "runtime-forked carries routesOverridden (the accepted request) when the fork moved roles",
-      "idempotency": "the override is part of the fork request digest: the same --request-id with the same file returns the published child; other routes under that id are run_exists",
-      "errors": [
-        "invalid_route_override (malformed request, unknown role)",
-        "invalid_arguments (combined with a resume-only control)"
-      ],
-      "compatibility": "additive: hosts gate on capabilities.forkRouteOverrides === 1; without it a host can still resume the published fork with --route-overrides (routeOverrides: 1)",
-      "documentation": "docs/agent-runtime.md#route-overrides"
-    },
-    "effortPreference": {
-      "version": 1,
-      "capability": "effortPreference",
-      "field": "effortMode: 'preference' | 'required' on a role assignment (agents.<role>, roles.<id>, fixer: it covers effort and escalation.effort and needs one of them), on a route override (routes.<role>.effortMode, needs effort) and on a prompt node's engine (params.engine.effortMode). Unset means required.",
-      "semantics": "required (the default, an explicit choice): a level the transport does not confirm refuses the run at admission, before any spend (runtime run, a fork or resume that moves the role with --route-overrides). After admission it no longer refuses anything: a resume does not judge it again, and an invocation whose probe cannot answer still sends the level the admission confirmed (effortOutcome unverified), or runs at the provider default when the transport now positively lacks it. preference (a host default): never refuses at admission, preflight or invocation; each invocation asks the transport once and either sends the level (confirmed) or runs at the provider default (provider-default).",
-      "evidence": "Each invocation that requested an effort settles with role, requestedEffort, appliedEffort (null = provider default), effortMode, effortOutcome (confirmed | unverified | provider-default) and effortReason (unsupported | unknown | not-listed) in its durable record and in its runtime-efficiency-event (kind role-context). An outcome other than confirmed is also said once in the run log as an agent-event text. The efficiency summary's role rows carry appliedEffort and effortOutcome of the role's latest settled call.",
-      "probing": "One decision per invocation, taken by the executor registry on capabilities memoised per process; admission probes only required efforts of a new run.",
-      "compatibility": "additive: an older Core rejects the unknown effortMode key, so a host sends it only when runtime capabilities advertise effortPreference; a host that never sends it keeps the required behaviour at admission, with one change for every host: the fixer engine's required effort (base and escalation tier) is confirmed at admission together with the developer it stands in for, where it used to be judged only when a correction round reached it, so a fixer effort the transport cannot confirm now refuses the launch. Each tier is confirmed as it is sent: effort against the role's model, escalation.effort alone against the escalation model",
-      "documentation": "docs/agent-runtime.md#effort-mode"
-    },
-    "machineInstalls": {
-      "version": 1,
-      "capability": "machineInstalls",
-      "param": "role-turn and verify machineInstalls: 'ask'",
-      "semantics": "A HostBlocker may carry install (the exact machine-wide install that provides a missing tool, one line, at most 300 characters) and tool (what it provides). Core never runs it. verify sets it for a missing Rust target or component (rustup target add <target>, rustup component add <component>). With machineInstalls: 'ask', a write role-turn whose structured blocker (kind toolchain, setup or environment) names install, or a verify whose blocker does, memoizes its settled result and pauses on an ordinary question interrupt: prompt 'This run needs <tool>. Install it with `<install>`?', options [{id: install, label, meaning}, {id: self, label, meaning}] and data {kind: 'machine-install', command, tool}. The host performs an approved install itself, outside the run, and answers exactly 'installed'; the node then runs again in the same visit (the role with a Host install note, verify on a fresh receipt), at most 3 installs per node visit. Any other answer ('declined', 'failed: <detail>', 'refused: <detail>' or free text) commits the memoized result with the blocker's requiredAction rewritten as the person's step. Answers use ordinals 100+ and history records 'Machine-wide install requested: <install>'.",
-      "compatibility": "additive: older Cores reject the unknown machineInstalls param and drop install from blockers, so a host sends it only when runtime capabilities advertise machineInstalls",
-      "documentation": "docs/engine-v2/pieces.md#role-turn"
-    },
-    "stopRecord": {
-      "version": 1,
-      "capability": "stopRecord",
-      "codes": [
-        "succeeded",
-        "question",
-        "host_task",
-        "paused",
-        "idle_timeout",
-        "total_timeout",
-        "output_limit",
-        "max_turns",
-        "provider_unavailable",
-        "provider_execution_error",
-        "incomplete_response",
-        "provider_limit",
-        "provider_auth",
-        "provider_configuration",
-        "launch_failed",
-        "invalid_role_output",
-        "workflow_protocol",
-        "definition_invalid",
-        "engine_error",
-        "lease_lost",
-        "recover_required",
-        "cancelled_by_signal",
-        "cancelled_by_person",
-        "budget_exhausted",
-        "retry_exhausted",
-        "verification_failed",
-        "verification_environment",
-        "verification_timeout",
-        "host_blocker",
-        "budget_stop",
-        "scope_decision",
-        "policy_end",
-        "recipe_end",
-        "unknown"
-      ],
-      "actors": [
-        "engine",
-        "host",
-        "person",
-        "provider"
-      ],
-      "record": "{code, nodeId?, attempt?, retryable, actor, cause?, reason?, detail?}",
-      "runResult": "runtime-result.stop and runtime-status.stop (both engines) for every run that is not running (succeeded, failed, blocked, interrupted, cancelled, paused on a question, approval or host task); engine 2 also writes it as payload.stop of the durable workflow_failed and workflow_cancelled events. Absent while the run is running and for a run Core could not start.",
-      "semantics": "Why the run stopped, typed where Core knows it: error codes, the node or end node, the pending interrupt, who cancelled (runtime cancel = cancelled_by_person, a process signal = cancelled_by_signal) and the engine limit that stopped it. actor says who must act for the work to go on: engine (nobody, the run finished), host (the host can continue by itself: resume, recover, rerun the step), provider (the provider service must recover; wait and retry), person (a person must decide or repair). retryable is true when continuing the same run can help without a change by a person. cause carries the underlying error code; a cause that starts with text: marks the one last-resort case where the code was read from provider wording. unknown is never retryable. Every error code a piece can end its node with has a code (the verify node's verification_no_progress, unverified_candidate and candidate_changed are verification_failed; a decider's no_progress is policy_end; openspec_command_failed, host_task_failed and empty_change_set are host_blocker), so a node that failed with no route is recorded with its nodeId, its attempt and the piece's message in detail; a code Core does not know keeps the node and the attempt with code unknown. A failure end node is recipe_end unless the definition typed it (end param stopCode, capability endStopCode), its completion carries a blocker (host_blocker) or its node id is scope-decision (scope_decision) or contains exhausted or budget (budget_stop).",
-      "compatibility": "additive: hosts ignore an absent field; an older Core never emits it. failure (failureClassification) keeps every earlier field",
-      "documentation": "docs/agent-runtime.md#typed-stop-record"
-    },
-    "endStopCode": {
-      "version": 1,
-      "capability": "endStopCode",
-      "param": "end stopCode: 'budget_stop' | 'scope_decision' | 'policy_end' | 'recipe_end' | 'host_blocker' | 'verification_failed' | 'budget_exhausted'",
-      "semantics": "The end node copies stopCode to completion.stopCode and the stop record of a run that ended there carries it as code, instead of the code derived from the end node id. It changes no outcome.",
-      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise endStopCode",
-      "documentation": "docs/engine-v2/pieces.md#end"
-    },
-    "nodeRetryCodes": {
-      "version": 1,
-      "capability": "nodeRetryCodes",
-      "field": "node retry.retryOn additionally accepts 'provider_unavailable', 'provider_execution_error' and 'incomplete_response'",
-      "semantics": "A node retries a failed attempt only when it is a read node, the attempt count is below retry.maxAttempts and the error code is listed in retry.retryOn (default idle_timeout and provider_request_error, unchanged). A deterministic failure (provider_auth, provider_configuration, a spent usage limit whether typed or only worded by the provider, an unsupported capability) and launch_failed are never retried by a node, whatever retryOn lists; neither is a provider_unavailable the CLI executor already waited for (its message ends with 'The provider stayed unavailable through N retries.'), so an outage is waited for by one layer only. A provider_unavailable that cut a turn after it did work was not retried by the executor and is retried by a read node that lists it. A write node is never re-run by this policy; a write role-turn continues only when it opts into writeTurnRecovery.",
-      "compatibility": "additive: an older Core rejects the unknown enum values at definition validation, so a host lists them only when runtime capabilities advertise nodeRetryCodes",
-      "documentation": "docs/agent-runtime.md#node-retry"
-    },
-    "writeTurnRecovery": {
-      "version": 1,
-      "capability": "writeTurnRecovery",
-      "field": "node retry.writes: 'continue', on a role-turn node whose role has write access (invalid_retry or invalid_role_access otherwise)",
-      "codes": ["provider_unavailable", "provider_execution_error", "incomplete_response", "idle_timeout", "provider_request_error"],
-      "semantics": "A write turn cut off by one of codes (retry.retryOn narrows the list and may name no other code, invalid_retry) is followed by a new attempt of the same node visit on the tree as it is, up to retry.maxAttempts physical attempts (default 2; an attempt a usage limit refused does not count) after retry.backoffMs. The first attempt records a checkpoint (candidate hash plus a digest of the artifact paths the hash excludes); when nothing differs the same turn runs again, otherwise its prompt says the earlier attempt was interrupted, that its partial edits are in the worktree, to inspect them and finish, and never to assume they are complete. Never after a cancellation, a usage limit, a sign-in or configuration failure, the total time limit, an output or turn limit, an invalid reply, launch_failed, a provider_unavailable the executor already waited for, or when the run would not admit another attempt (budget, reservations of unknown usage included, or failFast); those, and the last attempt, end exactly as without the field. A process that dies mid-attempt still needs an authorized recovery. The failed attempt stays recorded with its usage and never certifies anything; every admission of the turn drops the verified state as any write does.",
-      "events": "step_retrying when the attempt failed and another follows; step_continued {previousAttempt, code, treeChanged} when a later attempt of the visit starts (also after an authorized recovery or a usage-limit resume of an opted-in node)",
-      "status": "state.continuations (only when there is one, the last 8): [{nodePath, scopeId, branch?, visit, attempt, previousAttempt, code, treeChanged, at}]; the matching state.recentFailures entry carries continued: true and is never the cause in the stop record",
-      "compatibility": "additive: an older Core rejects the unknown field at definition validation, so a host sends it only when runtime capabilities advertise writeTurnRecovery",
-      "documentation": "docs/agent-runtime.md#write-turn-recovery"
-    },
-    "resilience": {
-      "version": 1,
-      "configField": "resilience: {launchRetry?: boolean, structuredReemit?: boolean, toolIdleWindow?: boolean} in the runtime configuration; every switch defaults to false",
-      "launchRetry": {
-        "version": 1,
-        "capability": "launchRetry",
-        "semantics": "With resilience.launchRetry true the CLI executor re-runs, after 15 s and again after 45 s (at most 2), an invocation whose provider process died before any work: exit code not 0, no model turn, no tool call started, no reply text, no output token, no failure event in the provider protocol and no terminal result. It applies to read and write roles alike because such an invocation cannot have changed the candidate. A sign-in, configuration or usage-limit failure is never waited for. When the retries are spent the step fails with error code launch_failed (message unchanged), which a node retry never retries. Without the switch only a provider outage is waited for, as before. Not applied by the OpenAI-compatible executor or the Kimi ACP read-only path."
-      },
-      "structuredReemit": {
-        "version": 1,
-        "capability": "structuredReemit",
-        "semantics": "With resilience.structuredReemit true a structured role reply that is still invalid after its one in-session repair turn gets one fresh read-only turn (new session, no role instructions, no OpenSpec binding) that receives only the invalid reply and re-emits it in the role's schema. Fail-closed: every verdict of the result, at any depth, must be in the original reply: every boolean (true or false), number and enumerated string, and the length of every list. When the reply is a JSON object a value is grounded by the same value at the same place and a list by a list of the same length there; a top-level value may also be grounded by the reply's text (a boolean needs the reply to state that field with that value and nowhere the opposite, an enum value needs that exact word and no other value of the enumeration, a number needs that number); a list in a reply that is not JSON is never grounded. Nothing is coerced and the role's own schema validation still decides; otherwise the node ends invalid (invalid_role_output) as before. An accepted re-emitted value is flagged: the role-turn output carries evidenceFlags: ['structured_reemit'] and the invocation is recorded with kind repair."
-      },
-      "toolIdleWindow": {
-        "version": 1,
-        "capability": "toolIdleWindow",
-        "semantics": "With resilience.toolIdleWindow true a CLI role turn (Claude, Codex, Gemini, Kimi print mode) may stay silent, while a tool call it started has produced no further output line, for the longest configured verification or setup command timeout (default 15 min) plus 2 min, never less than the idle limit and never more than 60 min. The window closes at the next output line. A turn stopped there fails with the same error code idle_timeout and limit.reason tool_idle_timeout."
-      },
-      "compatibility": "additive: an older Core rejects the unknown resilience key at configuration validation, so a host sends a switch only when runtime capabilities advertise the capability of the same name (the three switches were added together)",
-      "documentation": "docs/agent-runtime.md#resilience-switches"
-    },
-    "schemaOnResume": {
-      "version": 1,
-      "capability": "schemaOnResume",
-      "semantics": "A resumed Codex turn that has an output schema passes --output-schema when the installed CLI lists the flag in codex exec resume --help; an older CLI resumes unconstrained as before. runtime capabilities role entries carry schemaOnResume: true for such a transport. Host validation of the reply is unchanged.",
-      "compatibility": "additive; not configurable",
-      "documentation": "docs/agent-runtime.md#structured-replies"
-    },
-    "awakeTimeLimits": {
-      "version": 1,
-      "capability": "awakeTimeLimits",
-      "semantics": "The idle and total limits of a role turn (CLI executors, Kimi ACP, OpenAI-compatible) and the total and silence limits of a verification command count awake time: a machine suspend (an observation that arrives more than 10 s late, or monotonic and wall clocks diverging) is not counted and restarts the silence window. Bounded: awake silence since the last real activity never exceeds twice the limit, so a machine that keeps dozing cannot keep a hung turn alive. Without a suspend every limit fires at the same instant as before. A resume is reported in the live log, and a verification command receipt carries suspendedMs when a suspend was seen.",
-      "compatibility": "unconditional; identical to earlier Cores when the machine does not sleep",
-      "documentation": "docs/agent-runtime.md#time-and-output-limits-of-a-role-turn"
-    },
-    "limitReasons": {
-      "version": 1,
-      "capability": "limitReasons",
-      "reasons": [
-        "idle_timeout",
-        "tool_idle_timeout",
-        "total_timeout",
-        "output_limit",
-        "stream_limit"
-      ],
-      "commandReasons": [
-        "total_timeout",
-        "idle_timeout",
-        "deadline_exhausted"
-      ],
-      "semantics": "A role turn ended by a time or output limit keeps its error code (idle_timeout, timeout, output_limit) and message prefix; the finer cause is typed in the error's limit {reason, limitMs?, limitBytes?, awakeMs?, silentMs?, suspendedMs, suspensions, afterResume?, toolInFlight?}, which the stop record reads (idle_timeout, total_timeout, output_limit). When the machine slept the message ends with one sentence saying how long and that the time was not counted. A verification command receipt (receipt.commands[]) carries limit {reason: one of commandReasons, limitMs, awakeMs, suspendedMs, suspensions, afterResume?} when a limit stopped it and suspendedMs when the machine slept. The verification timeout reason no longer claims that running it again will stop the same way.",
-      "compatibility": "additive: the limit detail is not part of runtime-result; hosts read stop.code and the command receipt",
-      "documentation": "docs/agent-runtime.md#time-and-output-limits-of-a-role-turn"
-    },
-    "verificationFlakyConfirm": {
-      "version": 1,
-      "capability": "verificationFlakyConfirm",
-      "param": "verify flakyConfirm: 'off' | 'auto' (default off)",
-      "semantics": "With auto, a red receipt that is not a blocker, an environment failure, a self-mutation or an execution error may be confirmed: when every failed command is eligible the whole plan runs once more on the unchanged candidate, inside the node deadline. Eligible: the failure has a port, launch or timing signature, or the same command passed earlier on this same candidate hash; the project's record of earlier passes on re-run never makes a failure eligible. Never eligible: a failing test file the change added or modified or that carries a spec tag of a touched requirement (change-owned-test), a change whose ownership cannot be measured against a base that predates the run's first write (ownership-unknown: no repository baseSha and no base recorded at run creation, a fork, no git, over 5,000 changed files), a command already confirmed on this candidate (already-confirmed), a check that passed on re-run in 3 of its last 10 confirmations (unreliable-check), a timed-out command. A valid second receipt is a native full receipt: outcome pass with output.flaky[{repositoryId, command, args, cwd, scope: 'confirmation' | 're-verify', reason, signature?, candidateHash, first{receiptId, exitCode, durationMs, outputDigest, evidenceId?, facts?}, second{...same}}], output.evidenceFlags: ['flaky_pass'], output.flakyNote and output.flakyConfirmation {status: 'passed-on-rerun', firstReceiptId, first{receiptId, commands[...bounded failed commands with output]}} (the red execution is not a ledger receipt); the receipt evidence carries the same flaky[] and evidenceFlags. Red twice is outcome fail on the second receipt with flakyConfirmation.status 'confirmed' and the first execution under flakyConfirmation.first. Other statuses: 'not-eligible' (with reason), 'skipped' (reason deadline), 'inconclusive' (the re-run was cut: the first failure stands). A later visit of the same node that passes on the same unchanged candidate is flagged the same way with scope 're-verify' and status 'passed-on-reverify'; when the earlier failure named a test the change owns, or the ownership could not be measured, that visit is outcome fail with output.intermittent[...], output.intermittentReason 'change-owned-test' | 'ownership-unknown' and no certification; it is never the terminal failed outcome, so the recipe must bound it (a question for the person). The stored red result is judged whatever happened inside the visit: a visit whose own first execution failed on something else that was eligible and passed on the immediate re-run still compares the earlier failure, so it is fail / intermittent for an owned test (the confirmation's flaky[] and flakyConfirmation stay in the output) or a pass whose flaky[] lists both pairs and whose flakyConfirmation carries reverify {status: 'passed-on-reverify', firstReceiptId, ...}. What an earlier red result of the same unchanged candidate said about ownership is kept across a later, different red result of that candidate. Optional verify params reverifyVars and personReverifyVars: [names of $vars] (their own capability, verificationReverify): when one of them equals the receipt id of the stored red result, the recipe sent that result back on purpose and a pass is recorded with flaky[].reason 'requested', requestedBy 'person' | 'recipe', requestVar and flakyConfirmation {status: 'passed-on-reverify', requested: true, requestedBy, requestVar, ownedTest?, environmentFailure?}, still flagged flaky_pass; only a person's request (personReverifyVars) answers for a test the change owns or one whose ownership could not be measured. output.counts {commands, passed, failed, notRun} describes the plan run.",
-      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise verificationFlakyConfirm",
-      "documentation": "docs/engine-v2/pieces.md#verify"
-    },
-    "verificationReverify": {
-      "version": 1,
-      "capability": "verificationReverify",
-      "param": "verify reverifyVars: string[] and verify personReverifyVars: string[] (names of $vars, 1..128 characters each, max 8 per list)",
-      "limit": 3,
-      "semantics": "A recipe that sends a red result back to the same verify node on purpose (a repair outside the candidate, a person who asked for the checks again) sets one of the named $vars to that result's receipt id (outputs.<verify>.receiptId of the red visit). personReverifyVars names the vars the recipe sets only from a person's own answer (an option of a question node); reverifyVars names every other request, such as a correction role that reports a repair outside the candidate. A var in either list makes the visit a requested one for the no-progress count. The next visit of the node on the same unchanged candidate is then a requested re-verification. If it fails with the same failure identity, the visit does not count toward the no-progress stop: noProgressCount stays where it was, the outcome is fail (never failed / verification_no_progress on that visit) and output.reverify = {requested: true, counted: false, requests, limit: 3}. Bounded: a stored value is honoured for one visit (the next red result has another receipt id, and a value already honoured is not honoured again), a repeat nobody asked for counts as before and still ends at the third identical failure, and at most 3 requests of one identical failure are honoured; a further request is counted (output.reverify.counted true). A changed candidate or failure identity starts a new count and a new allowance. If the requested visit passes and flakyConfirm is auto, the records carry flaky[].reason 'requested', requestedBy 'person' | 'recipe' and requestVar (the var that matched), and the project's flake record is not touched. A person's request (personReverifyVars) is outcome pass with flakyConfirmation {status: 'passed-on-reverify', requested: true, requestedBy: 'person', requestVar, ownedTest?, environmentFailure?}, flagged flaky_pass, never intermittent, also when the stored red result was an environment failure (environmentFailure: true). A request made through reverifyVars alone does not lift the owned-test rule: when the earlier failure named a test the change owns, or the ownership could not be measured, the visit stays outcome fail with output.intermittent[...] (records with requestedBy 'recipe'), so an agent's statement that it repaired something never certifies an intermittent test of the change; otherwise it is the same flagged pass with requestedBy 'recipe', and after an environment failure it is an ordinary pass with no flaky record. Without flakyConfirm a requested pass is an ordinary pass. Without the param, and with a var that names any other value, the node behaves exactly as before.",
-      "compatibility": "additive: older Cores reject the unknown param (also a phase 1 Core that advertises verificationFlakyConfirm without this flag), so a host sends reverifyVars or personReverifyVars only when runtime capabilities advertise verificationReverify (a Core that advertises it accepts both)",
-      "documentation": "docs/engine-v2/pieces.md#verify"
-    },
-    "verificationBaseline": {
-      "version": 1,
-      "capability": "verificationBaseline",
-      "param": "verify baseline: true; verify baselineFrom: <node id of a baseline verify>",
-      "semantics": "baseline: true states what the configured and detected checks say on the unchanged code. additionalCommandsFrom is ignored, no plan is a clean skip (outcome pass, output.skipped true), every command the first failure left out runs by itself and every red command runs once more, as scoped receipts. output.baseline is true and output.baselineFacts = {schemaVersion: 1, status: green | red | flaky | incomplete | skipped, source: executed | cache, candidateHash, recordedAt, commands[{key, repositoryId, command, cwd, classification: green | preexisting | flaky | unconfirmed | not-run, exitCode, durationMs, failureSet?, facts?}]}; output.baselineNote (also output.summary) is bounded text for prompts; output.baselineCache is hit | stored | miss. Outcome pass for green, flaky and skipped, fail for red and incomplete; output.valid is true only for green. A baseline never certifies ($verified stays as it was) and never counts toward no-progress. Confirmed facts are cached in project memory for 24 h under a key of the candidate manifest, plan, setup, resolved executables, check environment and platform; setup still runs on a hit. baselineFrom on a later verify adds output.baselineComparison[{key, repositoryId, command, cwd, classification: new | preexisting | unreliable-on-base | not-in-baseline, detail}] for each failed command (preexisting needs the identical failing set); it is context only and changes no outcome, receipt or certification.",
-      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise verificationBaseline",
-      "documentation": "docs/engine-v2/pieces.md#verify"
-    },
-    "verificationBaselineCached": {
-      "version": 1,
-      "capability": "verificationBaselineCached",
-      "param": "verify baselineRun: 'always' | 'cached' (default always); read only with baseline: true",
-      "semantics": "cached states a baseline already recorded for this same unchanged code (output.baselineCache hit, as always does) and otherwise runs no check, unless an earlier passing verification of the project took no more than 15 s for this same plan (then it measures, as always does): outcome pass, output.skipped true, output.notMeasured true, baselineFacts.status skipped with no commands, baselineCache miss and a baselineNote saying nothing is known to predate the change. Setup runs either way, and a setup that fails blocks as it does without the param. A baseline never certifies and never waives a failure, so the certifying verification is unchanged.",
-      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise verificationBaselineCached",
-      "documentation": "docs/engine-v2/pieces.md#verify"
-    },
-    "verificationFailureSet": {
-      "version": 1,
-      "capability": "verificationFailureSet",
-      "param": "verify failureSet: 'first' | 'complete' (default first)",
-      "semantics": "With complete, after a red plan the commands the first failure left out run once, each by itself, as scoped non-certifying evidence: output.additionalChecks = {commands[...bounded diagnostics], passed, failed, notRun[{repositoryId, command, reason}]}. A command known to take more than 60 s is not run, one with no known duration gets at most 60 s, the whole pass 180 s; an unfinished command is listed in notRun, never as passed or failed. The outcome, the receipt, output.commands and the no-progress fingerprint are those of the plan run.",
-      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise verificationFailureSet",
-      "documentation": "docs/engine-v2/pieces.md#verify"
-    },
-    "receiptCarry": {
-      "version": 1,
-      "capability": "receiptCarry",
-      "param": "openspec-archive carryReceipt: 'off' | 'compare' | 'trusted' (default off)",
-      "reasons": [
-        "unchanged",
-        "artifact_tree_only",
-        "no_verified_candidate",
-        "receipt_not_full",
-        "baseline_mismatch",
-        "scope_changed",
-        "artifact_root_outside_repository",
-        "changed_outside_artifact_tree",
-        "command_reads_artifact_tree",
-        "source_references_artifact_tree",
-        "unscannable_entry",
-        "scan_limit",
-        "scan_error",
-        "candidate_changed"
-      ],
-      "evidenceFlags": [
-        "carried_receipt",
-        "carry_compare_agreed",
-        "carry_compare_disagreed",
-        "carry_compare_inconclusive"
-      ],
-      "semantics": "With compare or trusted the archive records the candidate manifest before it writes and decides afterwards whether the full receipt that covered the candidate still covers the archived one. Eligible (reason unchanged or artifact_tree_only) only when a valid full receipt existed, every changed path lies under the artifact root's openspec tree, no command of the plan names that tree or declares it as an input, and a bounded scan of the candidate (50,000 files, 256 MiB, 10 s) finds no reference to it outside prose (.md, .mdx, .markdown, .rst, .adoc; never .txt) and agent instruction roots; any limit, error, symlink into the tree or submodule is not eligible. The archive output gains carried (true only for an eligible trusted carry), carry {mode, eligible, reason, tree?, changeCount?, changes?, offending?, scan?, receiptId?, carriedFrom?, fromCandidateHash?, candidateHash?, planHash? (present with receiptId), configuredPlanHash?} and candidateHash (the archived candidate). $verified is never carried: with trusted, an end node with requiresVerified accepts the archived candidate by re-reading the ledger (the run's own carried receipt, issued by an openspec-archive node for exactly the current candidate hash, resting on a still valid full receipt and not contradicted by any invalid receipt of that candidate, never one inherited through a fork). The completion then carries evidenceFlags ['carried_receipt'] and receiptCarry.carried {receiptId, carriedFrom, fromCandidateHash, candidateHash, planHash, changeCount}; planHash is always present there, and a carried receipt that names no plan is not accepted by any end node. With compare nothing is certified by the carry: the verification after the archive still runs and decides, and the completion of any end node carries carry_compare_agreed | carry_compare_disagreed | carry_compare_inconclusive with receiptCarry.comparison {result, mode, carriedReceiptId, receiptId, candidateHash, planHash, executedCommands, reusedCommands}. planHash identifies the verification plan independently of the checkout (the commands of the receipt in order, each directory relative to its repository); the carried receipt carries the same value for the plan it was computed for, so a host can tell a plan change on the very run that carries. planHash covers every command that ran, the ones a role proposed for this change (additionalCommandsFrom) included, so it differs from one change to the next whenever a proposal exists. configuredPlanHash is the same identity without those proposals (configured or inline checks and a repository's standard check): a verify node records it in the evidence of every receipt it writes, except for a plan made of proposals only, and the carried receipt, carry, receiptCarry.carried and receiptCarry.comparison repeat it when the full receipt has it (optional field; absent for a receipt no verify node wrote and for a plan with no command of the project's own). It is equal across changes while the project's own checks stay the same, so a host that earns trust per project binds it to configuredPlanHash and falls back to planHash when the field is absent. Counting agreements, promoting a project from compare to trusted and sampling are host policy; Core has none.",
-      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise receiptCarry; runtime-result.completion.evidenceFlags and completion.receiptCarry are absent unless a carry was used or compared",
-      "documentation": "docs/engine-v2/pieces.md#openspec-archive"
-    },
-    "archiveBinding": {
-      "version": 1,
-      "capability": "archiveBinding",
-      "param": "end archiveFrom: <openspec-archive node id>; end reviewedCandidate: <candidate hash>",
-      "semantics": "A success end that names its archive node completes only when the current candidate is the archived one (that node's output.candidateHash, published when carryReceipt is compare or trusted and either the node's recorded manifest proves that only the artifact tree moved, on any visit of the node, or an archive found already done passed the node's reviewedCandidate/approvedCandidate conditions on the current candidate) or the one named by reviewedCandidate; otherwise the completion is not ok with reason unreviewed_after_archive, so a correction made after the archive cannot be delivered on a verification alone.",
-      "compatibility": "additive: older Cores reject the unknown param, so a host sends it only when runtime capabilities advertise archiveBinding",
-      "documentation": "docs/engine-v2/pieces.md#end"
-    },
-    "archiveAlreadyDoneFirst": {
-      "version": 1,
-      "capability": "archiveAlreadyDoneFirst",
-      "semantics": "With allowArchived: true the node records the candidate manifest behind its own conditions before it writes. A change that is already archived then returns next with {change, archived, skipped: true} before requiresVerified, reviewedCandidate and approvedCandidate are judged only while that recorded manifest proves that every difference from the current candidate lies in the artifact tree, so a retried or resumed archive of the same run is idempotent. Without that proof (another run, a fork, any other file changed since) the conditions are judged on the current candidate and the node returns failed (reason unverified or candidate_changed) exactly as an earlier Core did, so the recipe verifies, reviews and approves the changed candidate again. The skip certifies nothing: a later end with requiresVerified still needs a receipt of the current candidate.",
-      "compatibility": "behaviour change under the existing allowArchived param for every host, limited to a retried or resumed archive whose candidate changed only inside the artifact tree: an earlier Core returned failed (reason unverified, or the bound-hash mismatch) for that retry",
-      "documentation": "docs/engine-v2/pieces.md#openspec-archive"
-    },
-    "requirementTrace": {
-      "version": 1,
-      "capability": "requirementTrace",
-      "nodeKind": "requirement-trace",
-      "params": {
-        "change": "required; the run's change name ({{run.changeId}})",
-        "mode": "optional static (default) | receipt",
-        "maxTestFiles": "optional integer 1..20000, test files scanned per repository",
-        "untestableFrom": "optional node id (its own capability, requirementTraceUntestable); that node's committed structured.untestable = [{requirement: '<capability>/<slug>', reason}] declares touched requirements no automated test can demonstrate"
-      },
-      "outcomes": "clean | attention | gaps | incomplete | failed (first match: scan truncated -> incomplete; gaps; other incompleteness -> incomplete; attention; clean)",
-      "output": "{schemaVersion: 1, change, mode, status, clean, candidateHash, requirements{touched, tagged, untested[{id,name}], hollow[{id,name,tests[{file,line,strength: asserting|hollow|skipped|not-analysed}]}], humanOnly[{id,name,task}], declaredUntestable[{id,name,reason}], testsNotAnalysed}, unknownTags[{tag,file,line,changed: boolean|null}], tests{deleted[], renamed[{from,to}], weakened[{file,findings[{kind: assertions-removed|tests-removed|skip-added|only-added, before, after}]}], notAnalysed[]}, scope{declared, outside[]}, receipt{id,kind}|null, demonstrated[{id,tests}], undemonstrated[{id,reason: no-test|not-executed|failed}], truncated, incomplete[scan-truncated|change-not-found|changes-unavailable|changes-truncated|changed-tests-limit|no-current-receipt], counts{untested,hollow,unknownTags,unknownTagsChanged,deleted,renamed,weakened,testsNotAnalysed,outsideScope,humanOnly,declaredUntestable,undemonstrated}, summary}",
-      "humanEscape": "a [human] task of tasks.md that names the requirement id",
-      "untestableEscape": "with untestableFrom, a touched requirement that no test tags and that the named node declared untestable with a non-empty reason is listed under requirements.declaredUntestable[{id, name, reason}] (counts.declaredUntestable) instead of untested: never a gap, never clean (status attention), shown to the reviewer as the author's claim. A requirement whose only tagged tests are hollow or skipped stays a gap. The host must add the optional untestable array to the structured schema of the role it names.",
-      "reviewer": "A reviewer role-turn is given, under 'Requirement trace (host-computed)', the summary of the committed requirement-trace output whose candidateHash equals the candidate under review (a receipt-mode trace before a static one); a trace of another candidate is dropped. The prompt states that a tag proves presence, not demonstration.",
-      "semantics": "A deterministic, read-only report with no provider turn; it never approves and never blocks by itself: routing is the definition. gaps are closable by the author; attention (deleted, renamed or weakened tests, files outside the declared scope, requirements declared untestable) and incomplete are for the reviewer and the person and must not be sent back to the author.",
-      "compatibility": "additive: an older Core rejects the unknown node kind, so a host places the node only when runtime capabilities advertise requirementTrace (nodeKindsVersion 10)",
-      "documentation": "docs/engine-v2/pieces.md#requirement-trace"
-    },
-    "requirementTraceUntestable": {
-      "version": 1,
-      "capability": "requirementTraceUntestable",
-      "param": "requirement-trace untestableFrom: <node id> (1..128 characters)",
-      "semantics": "The named node's committed structured.untestable = [{requirement: '<capability>/<slug>', reason}] declares touched requirements no automated test can demonstrate. A touched requirement that no test tags and that is declared with a non-empty reason is listed under requirements.declaredUntestable[{id, name, reason}] (counts.declaredUntestable) instead of untested: never a gap, never clean (status attention), shown to the reviewer as the author's claim. A requirement whose only tagged tests are hollow or skipped stays a gap. The host adds the optional untestable array to the structured schema of the role it names.",
-      "compatibility": "additive: older Cores reject the unknown param (also a Core that advertises requirementTrace without this flag), so a host sends untestableFrom only when runtime capabilities advertise requirementTraceUntestable",
-      "documentation": "docs/engine-v2/pieces.md#requirement-trace"
-    },
-    "reviewTriage": {
-      "version": 2,
-      "capability": "reviewTriage",
-      "applies": "every role-turn whose role has read access and whose structured output has boolean approved and array issues (a review); no param",
-      "semantics": "Core classifies each issue: a check outside the host plan (real device, simulator or emulator, manual pass, host verification that did not run a command), a request to revert or delete a lockfile the toolchain regenerates (with no other file named), an edit to the frozen proposal.md, design.md or delta specs, or a criterion the person withdrew in an answer recorded in $answers. An issue that also asks for code, tests or another file stays actionable. Version 2: the reviewer may mark a finding itself, as a string starting with [advice] (also [optional], [nit], [suggestion]) or [out-of-scope] (also [follow-up]), or as an object issue with actionable: false (kind out-of-scope, otherwise advice); a marked finding is non-actionable whatever its words. Non-actionable issues leave structured.issues and are listed in output.reviewNotes [{kind: host-only-check | regenerated-lockfile | frozen-artifact | withdrawn-criterion | advice | out-of-scope, issue, reason}] (a marked finding's issue has its tag removed); every kind except advice and out-of-scope is also appended to structured.brief.humanChecks when the review declares it (as 'Not a run issue (<reason>): <issue>'). When approved is false and every issue was non-actionable, the role is re-run once in the same node with the notes and told to re-judge without them; its review (triaged again, never re-run twice) is committed. A rejection with any actionable issue keeps approved, score and its actionable issues unchanged.",
-      "compatibility": "additive: the committed structured output keeps the host schema shape; an older Core returns the reviewer's issues unchanged, and a version 1 Core treats a marked finding as an ordinary issue, so a host asks the reviewer to mark findings only when runtime capabilities advertise reviewTriage >= 2",
-      "documentation": "docs/engine-v2/pieces.md#role-turn"
-    },
-    "environmentRepairSignal": {
-      "version": 1,
-      "capability": "environmentRepairSignal",
-      "applies": "every verify node; no param",
-      "semantics": "A failed verify output carries environmentFailure: true when the failure that survives the host's own environment repair still looks environmental (a missing tool or dependency in the output, or installed dependencies outside their declared ranges) and no host blocker or nondeterministic-output stop applies. A correction role that repairs the environment (installs into an ignored directory, writes an ignored env file) changes no candidate file, so a host recipe can verify again instead of treating the unchanged candidate as a stalled correction. The field is absent otherwise.",
-      "compatibility": "additive: an older Core omits the field, so a host reads it with exists()",
-      "documentation": "docs/engine-v2/pieces.md#verify"
-    },
-    "findingLocations": {
-      "version": 1,
-      "capability": "findingLocations",
-      "record": "acceptance.findingLocations[] = {finding, path, line?, endLine?}",
-      "location": "state.json acceptance.findingLocations in the run's pipeline directory, next to acceptance.findings (which stays string[])",
-      "semantics": "finding is the zero-based index into acceptance.findings; path is repository-relative with forward slashes (never absolute, never containing ..); line and endLine are 1-based and optional (endLine only with line, greater than it). Core drops a malformed anchor instead of failing the review, keeps at most 50 and one per finding, and never invents a location: a finding without an entry is unanchored.",
-      "compatibility": "additive: hosts ignore an absent field and render the finding unanchored; an older Core never emits it",
-      "documentation": "docs/agent-runtime.md#finding-locations"
-    },
-    "pauseRuns": {
-      "version": 1,
-      "capability": "pauseRuns",
-      "cli": "specrails-core runtime pause --context <json> | --run-dir <dir> [--request-id <id>] [--reason <token>]; engine 2 runs only; always exits 0 with one line {type: runtime-pause-result, runId, requestId, reason, outcome, status, createdAt?}",
-      "reason": "lowercase token matching ^[a-z][a-z0-9-]{0,63}$, default requested (Desktop's daily budget guard sends budget)",
-      "outcomes": [
-        "requested",
-        "paused",
-        "already-paused",
-        "not-running",
-        "terminal"
-      ],
-      "semantics": "requested: the run executes under a live lease; the idempotent inbox request (same request id and reason returns the original record, a different reason is control_conflict) lets every admitted attempt finish and commit, refuses the next admission, settles status paused and releases the lease (the run process exits 2). paused: an ownerless run still marked running is settled paused directly. already-paused, not-running (failed, interrupted, blocked) and terminal (succeeded, cancelled, completed) change nothing. A run of another Core package is refused with resume_incompatible.",
-      "status": "runtime status and runtime-result state.pause {requestId, reason, at} while a requested pause holds the run (no pendingInterrupts); events pause_requested {requestId, reason} and workflow_paused {requestId, reason}",
-      "resume": "runtime resume continues a paused run from its last committed step without repeating it and discards pause requests that arrived before the resume",
-      "documentation": "docs/agent-runtime.md#pausing-a-run"
-    },
-    "hostTasks": {
-      "version": 1,
-      "capability": "hostTasks",
-      "nodeKind": "host-task",
-      "params": {
-        "task": "required; ^[a-z0-9][a-z0-9.-]{0,63}$, the host-owned effect to perform (Desktop: pr.update-base, pr.checks, pr.sync, pr.rerun-failed)",
-        "input": "optional object; interpolated like every parameter",
-        "outcomes": "required; 1-8 unique outcome labels (^[a-z][a-z0-9-]{0,31}$), never failed; the node outcomes are these plus failed",
-        "effect": "required; read | write. A write terminal clears $verified; declare read for an effect that keeps the working tree (commit, push)",
-        "timeoutMs": "optional host hint copied to the request; Core cannot time a paused run",
-        "requiresVerified": "optional; when true and the current candidate is not verified the node ends failed (unverified_candidate) without pausing"
-      },
-      "interrupt": "pendingInterrupts[] item {id, nodePath, scopeId, attemptId, kind: host-task, value: {kind: host-task, task, input, outcomes, effect, timeoutMs?, candidate: {hash, verified, receiptId?}, nodePath, scopeId, attemptId}} in runtime-result and runtime status; the run exits 2 with no live process or lease",
-      "resume": "specrails-core runtime resume --context <json> | --run-dir <dir> --interrupt-id <id> --host-result <file>; the file is JSON {outcome, output?} with outcome declared or failed and output at most 262144 bytes, validated before it is persisted; --answer/--approve are invalid_resume for a host-task interrupt and --host-result for a human one; a durable answer is immutable (same result: no-op, different: answer_conflict)",
-      "output": "$outputs[node] = {task, outcome, result, candidateHash} (candidateHash measured on resume, after the host effect) with result deep-redacted (shared secret redaction); history line \"Host task <task>: <outcome>\"; outcome failed fails the node with host_task_failed",
-      "hostObligations": "resolve without a person, idempotently by interrupt id (a restart or fork may present the same interrupt again), and never present it as waiting for a human",
-      "documentation": "docs/engine-v2/pieces.md#host-task"
-    },
-    "configSchemaPath": "schemas/agent-runtime.schema.json",
-    "configSchemaExport": "specrails-core/schemas/agent-runtime.schema.json",
-    "projectConfigPath": ".specrails/agent-runtime.json",
     "minimumNode": "22.22.3",
     "platforms": [
       "darwin",
@@ -771,154 +58,8 @@
       "cli",
       "openai-compatible"
     ],
-    "programmaticRegistration": "ExecutorRegistry.register(id, executor); custom executors implement AgentExecutor.execute(request)",
-    "phases": [
-      "architect",
-      "developer",
-      "fixer",
-      "verify",
-      "reviewer",
-      "archive"
-    ],
-    "contextSchema": "execution.context; ownership.git must be host",
-    "statePath": "<backlogRoot>/.specrails/pipeline/<runId>/agent-workflow/<runId>/checkpoint.json",
-    "requestPath": "<backlogRoot>/.specrails/pipeline/<runId>/agent-runtime-request.json",
-    "exitCodes": {
-      "succeeded": 0,
-      "paused": 2,
-      "failedBlockedOrCancelled": 1
-    },
-    "recovery": "Explicit resume uses frozen configuration and revalidates Core evidence; interrupted writes require named recovery; grants persist until evidence invalidation.",
-    "delivery": "Core implements through archive; the host owns worktrees, commits, pushes, PRs and backlog delivery. A standalone continuation does not restart Desktop delivery.",
-    "specificationFormat": "Architect specs are OpenSpec delta specs authored through the official fast-forward skill (ADDED/MODIFIED/REMOVED/RENAMED requirements); existing requirements are preserved through delta semantics and merged into main specs by OpenSpec archive. Complete replacement specs are not fabricated.",
-    "compatibility": "Additive to integration schema 4 and execution context schema 1. Legacy workflows and profile v1 remain supported. Hosts must check RUNTIME_API_VERSION, not infer runtime support from Core major version.",
+    "programmaticRegistration": "createExecutorRegistry(providers) or ExecutorRegistry.register(id, executor); custom executors implement AgentExecutor.execute(request)",
     "documentation": "docs/agent-runtime.md",
-    "instructionsVersion": "19",
-    "workflowVersion": "7",
-    "engines": [
-      1,
-      2
-    ],
-    "engine": {
-      "version": 2,
-      "definitionSchema": "schemas/workflow-definition.schema.json",
-      "nodeKindsVersion": 10
-    },
-    "nodeKinds": [
-      "prompt",
-      "role-turn",
-      "decider",
-      "verify",
-      "shell",
-      "artifact-contract",
-      "openspec-validate",
-      "openspec-archive",
-      "condition",
-      "end",
-      "approval",
-      "question",
-      "gate",
-      "assign",
-      "implementation-step",
-      "component",
-      "map",
-      "implementation",
-      "join",
-      "derive-change",
-      "host-task",
-      "requirement-trace"
-    ],
-    "implementationSteps": {
-      "version": 1,
-      "kind": "implementation-step",
-      "ownership": "Host definitions compose phases and freeze role definitions; Core executes individual operations and evidence gates"
-    },
-    "engineStatePath": "<backlogRoot>/.specrails/pipeline/<runId>/agent-workflow/run.sqlite",
-    "frozenRequest": "agent-runtime-request.json carries workflow {id, version, source: builtin|definition, definitionHash, engine: 1|2}; resume and status select the engine from workflow.engine and a request without the block is a legacy (engine 1) run",
-    "builtins": [
-      {
-        "id": "specrails-implementation",
-        "version": "7",
-        "deprecated": true
-      }
-    ],
-    "developerTools": "The developer role runs with each CLI's autonomous edit+shell mode (claude --tools default --dangerously-skip-permissions with Agent/Task/Skill disallowed; codex workspace-write; gemini --yolo; kimi print mode). Architect and reviewer stay read-only. Claude roles load project settings only (--setting-sources project,local).",
-    "verificationPolicy": "Configured commands are optional. The architect proposes commands for repositories without one; repositories with no automated check are admitted and recorded in the receipt as unverifiedRepositories. Unchecked tasks return to the developer as feedback instead of failing the run.",
-    "sessionReuse": "Developer correction passes resume the previous provider session (claude --resume, codex exec resume, gemini --resume, kimi --session) with a short correction prompt; an unavailable session falls back to a fresh full turn. Structured roles get one repair turn in-session when their JSON is unusable.",
-    "structuredOutput": "Claude receives --json-schema and Codex --output-schema for architect/reviewer replies; other providers are parsed leniently.",
-    "resumeBudget": "An explicit resume resets the transition ceiling and grants the developer a fresh maxAttempts budget.",
-    "defaultImplementationEngine": true,
-    "deriveChange": {
-      "version": 1,
-      "capability": "deriveChange",
-      "nodeKind": "derive-change",
-      "role": "deriver",
-      "roleAssignment": "Core engine role: access read, artifacts all, openspecSkill openspec-ff-change; takes agents.architect's provider assignment; instructions are Core's and the id is reserved for custom roles",
-      "params": {
-        "change": "required; the run's frozen change name ({{run.changeId}})",
-        "summaryPath": "optional; file relative to <backlogRoot>/.specrails/pipeline/<runId>/, at most 32768 bytes, no symlinks or .. segments; absent or empty derives from the diff alone; optional front matter 'transcriptTurns: <n>'",
-        "feedback": "optional string (at most 32000 characters, normally {{run.latestFindings}}); when non-blank the deriver re-derives the existing change in place after a correction round, with the findings bounded to 8000 characters as untrusted fenced data under '## Re-derivation after a correction round'",
-        "adopt": "optional boolean (capability deriveAdopt): read only what moved since the change was last derived, and ask no model when nothing moved and the artifacts pass Core's checks (output.adopted)",
-        "timeoutMs": "optional",
-        "idleTimeoutMs": "optional"
-      },
-      "outcomes": [
-        "pass",
-        "fail"
-      ],
-      "diff": "change-scope changeSet: repositories[].baseSha (or HEAD at first measurement) to the working tree; untracked files present at the first measurement are pre-existing; .specrails/ and the change's own openspec/changes/<change>/ are excluded",
-      "emptyChangeSet": "node fails with error code empty_change_set before any provider call",
-      "derivationArtifact": "<backlogRoot>/.specrails/pipeline/<runId>/agent-workflow/artifacts/<scope-node digest>/derivation.json; the absolute path is output.derivationPath and the report is output.derivation",
-      "derivationFields": [
-        "schemaVersion",
-        "change",
-        "base",
-        "head",
-        "files",
-        "explained",
-        "unexplainedFiles",
-        "tasks",
-        "requirementsAdded",
-        "requirementsModified",
-        "confidence",
-        "transcriptTurnsUsed",
-        "repositories",
-        "unexplainedOmitted"
-      ],
-      "verificationProposals": "output.structured.verification (at most 20, architect schema); bind them with verify additionalCommandsFrom: <derive node id>",
-      "reviewer": "A reviewer role-turn in the same run receives derivation.json; every unexplained file is an issue",
-      "correctionLoop": "role-turn stance 'fixer' (write roles only; the built-in developer takes the FIXER instructions, rolePrompts.fixer and config.fixer in a fresh session). flow-spec routes a rejected review or a failing check to at most correctionLimit (2) rounds of fix then derive (feedback) then check then review; a fixer turn that leaves $outputs.fix.candidateHash equal to $outputs.check.candidateHash, or a spent budget, ends at end node changes-requested with reason 'Flow → Spec: the reviewer requested changes that <n> correction round(s) did not resolve. Latest findings: <findings>'",
-      "referenceDefinition": "src/agent-runtime/engine/__fixtures__/flow-spec.json"
-    },
-    "openRoles": {
-      "version": 1,
-      "builtinRoles": [
-        "architect",
-        "developer",
-        "reviewer"
-      ],
-      "configField": "roles",
-      "roleIdPattern": "^[a-z][a-z0-9-]{0,63}$",
-      "access": [
-        "read",
-        "write"
-      ],
-      "artifacts": [
-        "none",
-        "tasks-checkboxes",
-        "all"
-      ],
-      "instructions": [
-        "role",
-        "none"
-      ],
-      "customAgentLoop": "free",
-      "nativeCommandUnsupported": "native_command_unsupported"
-    },
-    "workflowAgentSteps": {
-      "version": 1,
-      "ownership": "Host-defined roles, schemas and gates; Core provides scoped artifact contracts and verified candidate guards"
-    },
     "sessions": {
       "version": 1,
       "protocolVersions": [
@@ -962,14 +103,15 @@
         "delegation",
         "flowSessions",
         "sessionBackgroundLimits",
-        "sessionFreshProvider"
+        "sessionFreshProvider",
+        "sessionEnv"
       ],
       "deliveries": [
         "queue",
         "steer",
         "interrupt"
       ],
-      "interruptDelivery": "session.send delivery 'interrupt' cuts the running turn (turn.completed status 'interrupted', partial text kept) and runs the input as the next turn, ahead of inputs queued before it; on an idle session it behaves like 'queue'. Drivers declare capabilities.interrupt 'native' (provider primitive) or 'emulated'; runtime api advertises flowSessions",
+      "interruptDelivery": "session.send delivery 'interrupt' cuts the running turn (turn.completed status 'interrupted', partial text kept) and runs the input as the next turn, ahead of inputs queued before it; on an idle session it behaves like 'queue'. Drivers declare capabilities.interrupt 'native' (provider primitive) or 'emulated'; initialize advertises flowSessions",
       "deferredMcpTools": "initialize drivers[].capabilities.deferredMcpTools (boolean, absent on older Cores): true when the driver defers MCP tool schemas until the model searches for them (Claude: ToolSearch kept in every --tools list), so attached MCP connectors cost almost no context until used",
       "backgroundLimits": "policy.limits.backgroundMaxMs caps autonomous work (continuation and system turns, background sub-agents) counted from the later of the last user input and the end of the last user turn; optional policy.limits.backgroundBudgetUsd caps the USD (billed or estimated) of autonomous turns and separately billed delegated sub-agents since the last user input. A cap reached with no turn and no tool call in flight retires the process at once; otherwise it is soft (provider.diagnostic code session.limit_reached) and the process retires when the turn ends; after policy.limits.limitGraceMs (default 600000) it retires at the first point no tool call is in flight, and a tool call still running toolInactivityMs later is cut. A user input clears a soft cap and restarts both caps. The retirement is session.process {state: retired, reason: limit, limit: {kind: time | budget, sinceLastUserTurnMs, spentUsd, limitMs? | budgetUsd?, turnCut, toolCut}}; after it Core starts no autonomous turn of its own until the next user input. stallMs still retires a background phase with no provider frame. Hosts send limitGraceMs, backgroundBudgetUsd and subagentHistory only when initialize advertises sessionBackgroundLimits (older Cores reject them)",
       "sizeBounds": "snapshot.subagents keeps running sub-agents plus the policy.limits.subagentHistory (default 100, 0-10000) most recently finished ones (and those snapshot.pendingInterruptions names, and ancestors of kept nodes); every event stays in the journal, so a host needing all sub-agents folds events. turn.tool.input and subagent.output.tool.input are capped at 16384 JSON characters and subagent.started.description at 4096 characters: keys, numbers, booleans and array lengths are kept and a cut string ends with '…[truncated from N chars]' (N = original length). Event shapes are unchanged",
@@ -981,7 +123,16 @@
       "freshSeed": "session.update freshSeed (string, 1..1048576 characters, only together with providerSession: 'fresh') is prefixed, followed by a blank line, to the first input the fresh provider session receives, whatever starts that first turn: a host input, or a turn Core starts with delegated sub-agent results (allowed as the first turn only with a seed and no host input waiting). It travels in session.updated changes (deferred and applied, not redacted, like systemPrompt); a pending seed lives in snapshot.pendingUpdate.freshSeed and an applied one, until delivered, in snapshot.freshSeed, so it survives a host restart. Repeated requests keep the latest seed; a request without one keeps the pending seed; on a session that is already fresh a different seed is applied (journaled) and the same one is a no-op. Delivery journals notice.seed {inputId, chars} (chars = seed length) before that input reaches the provider and clears snapshot.freshSeed; if the write fails the next input carries the seed. The journal keeps the host's input text without the seed",
       "turnFailure": "turn.completed failure (since 5.25; failed turns only, absent on older Cores and for any other failure): {kind: 'provider_unavailable', network: boolean} when the provider CLI's own failure sentence (the turn's error) names an outage of its service or of the network to it, with the same rule as failureClassification provider_unavailable; every driver. network is true when the API could not be reached or the connection dropped (DNS, refused, unreachable, timed out, reset), false when the service answered with an error (5xx, overloaded). The CLI's own retries are already spent: nothing about the work is wrong, and the host may run the turn again once the provider is reachable. Claude Code's own request retries are journaled as provider.diagnostic {level: warning, code: provider.retrying} with the HTTP status or 'no HTTP response', as Codex's already were",
       "consumption": "turn.completed usage.allAgents and subagent.usage consumed/context (since 5.26; optional, absent on older Cores): TokenCounts {inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens} with one meaning for every provider (inputTokens is fresh input only, never cache reads or writes; output includes reasoning; null = not reported, never estimated). usage.allAgents is every request of the provider process in the turn (main agent, native sub-agents, auxiliary calls): Claude the delta of result.modelUsage summed over models, session-cumulative across --resume, omitted when the baseline is unknown; Codex never sends it (main usage plus the children's consumed is the total). subagent.usage consumed is the sub-agent's cumulative itemized tokens (Claude: prompt side of each streamed request once per message id, outputTokens null; Codex: the child thread's total with cached input taken out of inputTokens); subagent.usage context is ContextUsage of the sub-agent's own window (Claude: progress total_tokens, windowTokens null until a result names its model; Codex: the child's last request and modelContextWindow). The snapshot keeps them on subagents[].consumed and subagents[].context.",
-      "rateLimits": "event provider.rate-limit {rateLimit: {status: allowed | allowed_warning | rejected, rateLimitType, resetsAt (ISO), utilization (0..1), windows: {<provider window id>: {utilization, resetsAt, windowMinutes?}}, overage: {status, inUse, disabledReason, resetsAt} | null}} carries the provider account's usage-limit state as last reported (a snapshot that replaces the previous one, journaled only on change, kept as snapshot.rateLimit); drivers declare initialize drivers[].capabilities.reportsRateLimits (claude: rate_limit_event, codex: account/rateLimits/updated; absent on older Cores)"
+      "rateLimits": "event provider.rate-limit {rateLimit: {status: allowed | allowed_warning | rejected, rateLimitType, resetsAt (ISO), utilization (0..1), windows: {<provider window id>: {utilization, resetsAt, windowMinutes?}}, overage: {status, inUse, disabledReason, resetsAt} | null}} carries the provider account's usage-limit state as last reported (a snapshot that replaces the previous one, journaled only on change, kept as snapshot.rateLimit); drivers declare initialize drivers[].capabilities.reportsRateLimits (claude: rate_limit_event, codex: account/rateLimits/updated; absent on older Cores)",
+      "sessionEnv": "session.open env (initialize and runtime api advertise sessionEnv: 1; older Cores reject the field): an object of extra environment variables for the provider process, merged over the inherited environment after Core prepares it (the given values win). Only PORT, SPECRAILS_RUN_PORT, SPECRAILS_RUN_PORT_RANGE_START, SPECRAILS_RUN_PORT_RANGE_END, SPECRAILS_BROWSE and SPECRAILS_BROWSE_EVIDENCE are accepted; any other key is refused with invalid_params naming it (detail.path env.<KEY>). Values are strings of at most 4096 characters without NUL or line breaks. The env belongs to the session: it is journaled with it and every later provider process of the session gets it (a fresh provider session, a resume after a host restart, a delegated sub-agent)",
+      "envKeys": [
+        "PORT",
+        "SPECRAILS_RUN_PORT",
+        "SPECRAILS_RUN_PORT_RANGE_START",
+        "SPECRAILS_RUN_PORT_RANGE_END",
+        "SPECRAILS_BROWSE",
+        "SPECRAILS_BROWSE_EVIDENCE"
+      ]
     },
     "slots": {
       "version": 1,
@@ -1022,27 +173,78 @@
       "verificationTurns": "Verification turns keep <home>/.specrails/verification-slots/slot-<n> and SPECRAILS_VERIFY_SLOTS; since this capability they are built on the same primitive and also queue first come, first served in its queue/ directory",
       "compatibility": "additive: a host writes class.json and puts its slot shim on PATH only when runtime capabilities advertise slots",
       "documentation": "docs/execution-slots.md"
+    },
+    "hostVerification": {
+      "version": 1,
+      "capability": "hostVerification",
+      "moduleExport": "./agent-runtime/verification",
+      "modulePath": "dist/agent-runtime/verification/index.js",
+      "typesPath": "dist/agent-runtime/verification/index.d.ts",
+      "functions": [
+        "verifyOnHost",
+        "measureHostBaseline",
+        "hostCandidateHash"
+      ],
+      "classes": [
+        "passed",
+        "new",
+        "preexisting",
+        "flaky",
+        "environment",
+        "not-run"
+      ],
+      "statuses": [
+        "passed",
+        "failed",
+        "environment",
+        "incomplete",
+        "cancelled"
+      ],
+      "description": "Verification a host calls directly: verifyOnHost(request) runs a project's checks (configured, or each repository's standard check), the checks an agent proposed and one proof per acceptance criterion on the current content of the checkouts, and classifies every command. The caller keeps the returned state and passes it back: content that already passed with the same plan is not verified again (reused: true), and a failure that repeats on unchanged content is counted (repeats). Evidence and scratch files are written under workspace.stateRoot, which must be outside every repository: nothing is written inside a checkout. measureHostBaseline(request) states what the project's own checks say on the unchanged code so a later failure can be told apart as preexisting.",
+      "cliOperation": "verify",
+      "cliCommand": "specrails-core runtime verify --stdin [--baseline | --identify]",
+      "transport": "One JSON request on stdin (the verifyOnHost request without signal, onProgress or the flakeHistory port; flakeHistory is an object keyed by command). JSON lines on stdout: {type: \"verification-progress\", line} any number of times, then {type: \"verification-result\", outcome, flakeHistory?} or, with --baseline, {type: \"verification-baseline\", outcome}. Exit 0 whenever the verification ran, whatever the checks said. SIGTERM or SIGINT cancels it. With --identify nothing runs: the answer is {type: \"verification-candidate\", candidateHash}, the identity of the content a verification would run on."
+    },
+    "rulesInventory": {
+      "version": 1,
+      "capability": "rulesInventory",
+      "cli": "specrails-core rules inventory [--root <repo>] [--artifact-root <dir>] [--provider <claude|codex|gemini|kimi> [--model <name>] [--effort <level>]] [--offline] [--reclassify] [--json]; exits 0 and always writes the inventory (classification problems are reported in classification.status); also accepted by node dist/agent-runtime/cli.js rules inventory …",
+      "path": "<artifactRoot>/.specrails/rules.json (--artifact-root, default --root)",
+      "schema": "{schemaVersion: 1, generatedAt, gates[{id, kind: lint | format | typecheck | test | architecture | hook | ci | spec, command, source}], rules[{id, text, source: '<file>:<line>', status: enforcedBy | automatable | humanOnly | unclassified, enforcedBy?, proposedCheck?}], classification {status: classified | cached | offline | unavailable | failed | empty, provider?, model?, reason?, classifiedAt?, usage?}}",
+      "gates": "deterministic discovery in the repository: package scripts (lint, format, typecheck, test, architecture, openspec), lint/format configs (ESLint, Biome, Prettier, Ruff, Black, mypy, golangci-lint, rustfmt, clippy, RuboCop), tsconfig strict, architecture tests and dependency-cruiser, git hooks (.husky, .githooks, pre-commit, lefthook), check-like run steps of .github/workflows, openspec validate",
+      "rules": "list items and strongly normative sentences of CLAUDE.md, AGENTS.md, CONTRIBUTING.md (also .github/ and docs/), outside code fences, tables and specrails-managed blocks; at most 200; id r-<12 hex> = hash of file and statement, stable across line moves",
+      "classification": "one provider call (agents.architect of .specrails/agent-runtime.json, read-only, no role instructions) classifies only rules without a cached classification; the model never adds, drops or rewrites a statement; offline, without configuration or on failure the rules stay unclassified",
+      "reviewer": "humanOnly rules are listed to the reviewer, who copies the ones the change could break into brief.humanChecks",
+      "verification": "with no host verification configured, the architect is offered the discovered gate commands as the default verification proposal for the artifact repository",
+      "claudeInstructions": "Claude Code installs get the sentinel-managed block (<!-- specrails-managed:start/end -->) in the root CLAUDE.md, like codex AGENTS.md, gemini GEMINI.md and kimi .kimi-code/AGENTS.md",
+      "documentation": "docs/agent-runtime.md#project-rules-inventory",
+      "classifier": "The caller names who classifies: --provider (one of the CLI providers), --model and --effort (a preference: a level the provider cannot confirm runs at the provider default). Without --provider no rule is classified and classification is {status: unavailable, reason: 'No provider given (--provider); N rule(s) left unclassified'}; --offline gives status offline. Gates are discovered either way. Capability rulesInventoryProvider: 1"
     }
   },
-  "execution": {
-    "schemaVersion": 1,
-    "contextEnv": "SPECRAILS_EXECUTION_CONTEXT",
-    "context": "Absolute JSON file: runId, backlogRoot, backlogPath?, artifactRoot, artifactRepositoryId, repositories[{id,name,path,baseSha?,scope?}], ownership{git,backlog,worktrees:host|core}, specs[{id,title,description,repositoryIds?,acceptanceCriteria?}]. scope (runtime capability repositoryScope) lists the checkout-relative directories a repository is confined to — a package registered inside a larger checkout: commands without cwd run in the first one, model-proposed checks stay inside it, edits outside it are undone after each developer/fixer turn and reviews judge the git change set against the run base.",
-    "runtime": ".specrails/runtime/pipeline.mjs",
-    "operations": [
+  "removed": {
+    "description": "What Core 7 no longer offers; each fails with a clear message instead of being unknown.",
+    "commands": [
       "init",
-      "status",
-      "phase",
-      "verify",
-      "acceptance",
-      "archive-check",
-      "preview",
-      "apply-preview"
+      "install-framework",
+      "swap-current",
+      "assemble",
+      "pipeline"
     ],
-    "statePath": "<backlogRoot>/.specrails/pipeline/<runId>/state.json",
-    "verification": "Successful argv-based commands captured by the runtime, bound to frozen scope, candidate files and relevant execution environment. Unknown or stale evidence cannot pass archive.",
-    "hostOwnership": "Host worktrees are used directly; host git/backlog are not mutated by Core delivery.",
-    "acceptance": "acceptance --request JSON records every exact frozen requirement, evidence, exception authority, check scope/limitations and findings. Required by reviewer done/archive-check; bound to scope, candidate and design.",
-    "completion": "status.completion separates implementation, validation (verified|with-exceptions|pending|blocked), archive and delivery (pending-host|complete|pending); status.phases includes observed durationMs and attempts."
+    "runtimeOperations": [
+      "validate",
+      "run",
+      "status",
+      "resume",
+      "prompts",
+      "capabilities",
+      "evidence",
+      "recovery",
+      "evaluate",
+      "workflows",
+      "fork",
+      "signal",
+      "cancel",
+      "pause"
+    ]
   }
 }

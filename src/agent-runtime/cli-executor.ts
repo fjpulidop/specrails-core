@@ -6,19 +6,19 @@ import { AgentLimitError, limitStopOf } from './limit-stop.js'
 import { claudeRateLimit, describeRateLimit, isRejected } from './provider-rate-limits.js'
 import type { RateLimitInfo } from './session/domain/types.js'
 import { toolEvent } from './tool-event.js'
-import { openSpecPrompt, openSpecPolicy, writeOpenSpecBridge } from './openspec.js'
-import { existsSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { sumCacheUsage, type CacheTokenUsage } from './efficiency-types.js'
 import { normalizeKimiCliModel } from './kimi-model.js'
-import { AgentExecutionError, unknownUsage, normalizeAgentRequest, requestPolicy, isBuiltinRole, type AgentEvent, type AgentExecutor, type AgentLimits, type AgentRequest, type AgentResult, type AgentUsage, type CliProvider } from './executor-types.js'
+import { AgentExecutionError, sumCacheUsage, unknownUsage, normalizeAgentRequest, type AgentEvent, type AgentExecutor, type AgentLimits, type AgentRequest, type AgentResult, type AgentUsage, type CacheTokenUsage, type CliProvider } from './executor-types.js'
 import { runCliProcess, type CliInvocation, type CliLivenessControl, type CliProcessRunner } from './cli-process.js'
 import { canonicalWorkspace } from './workspace-tools.js'
 import { parseStructuredText } from './openai-executor.js'
 import { executeKimiReadonlyAcp } from './kimi-acp.js'
 import { assertGeminiAdminPolicyAvailable, GEMINI_READONLY_POLICY } from './gemini-policy.js'
 
+/** A read-only Gemini invocation needs the CLI's enforced tool allowlist. */
+const GEMINI_READONLY_UNSUPPORTED = 'A read-only Gemini invocation requires --admin-policy support for an enforced read-only tool allowlist. Upgrade Gemini CLI or select another provider.'
 /** Claude's print-mode answer to `--resume <id>` when no transcript exists for that ID in this project. */
 const CLAUDE_SESSION_MISSING = /No conversation found with session ID/i
 
@@ -30,29 +30,26 @@ export interface CliExecutorOptions {
   env?: NodeJS.ProcessEnv
   /** Waits before re-running an invocation that failed before any work (tests shorten them). */
   transientRetryDelaysMs?: readonly number[]
-  /** `true` also re-runs an invocation whose provider process died at launch (opt-in: `resilience.launchRetry`, capability `launchRetry`). Unset or `false` keeps only the outage retry, as before the capability. */
+  /** `true` also re-runs an invocation whose provider process died at launch. Unset or `false` keeps only the outage retry. */
   launchRetry?: boolean
 }
 /**
- * THE launch retry (capability `launchRetry`). An invocation that failed before the provider
- * did any work is re-run after these waits, for every role and node, read or write:
+ * The launch retry. An invocation that failed before the provider did any work is re-run
+ * after these waits, read or write:
  *
  * - a provider outage that refuses the turn (Codex's account routing discovery, a dropped
  *   connection, a 5xx), which usually clears within a minute;
  * - a provider process that died at launch without reporting a failure in its own protocol
- *   (a failed MCP bridge handshake, an exit with no diagnostic).
+ *   (a failed MCP bridge handshake, an exit with no diagnostic), when `launchRetry` is on.
  *
  * "No work" is read from the invocation's own record, never from the error text: no model
  * turn, no tool call started, no reply text and no output token (`launchRecord`). Such an
- * invocation cannot have changed the candidate, so re-running it is safe for a write role too.
+ * invocation cannot have changed the checkout, so re-running it is safe for a writer too.
  * A turn that did any work is never re-run here, and neither is a deterministic failure
  * (sign-in, configuration, a usage limit): it would fail the same way after the waits.
  *
- * This layer owns the retry. When it is exhausted the error is typed `launch_failed`, or
- * `provider_unavailable` with the sentence of `outageRetriesSpentNote` for an outage, and the
- * engine's node retry does not retry either again (`nodeRetryAllowed`), so one failure is never
- * waited for by two layers. An outage that cut a turn after it did work is not retried here
- * (it carries no such sentence): a read node that opts in may run that turn again.
+ * When the retry is exhausted the error is typed `launch_failed`, or `provider_unavailable`
+ * with the sentence of `outageRetriesSpentNote` for an outage.
  */
 export const TRANSIENT_RETRY_DELAYS_MS: readonly number[] = [15_000, 45_000]
 
@@ -75,23 +72,18 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
-interface CliInvocationOptions { kimiAgentFile?: string; geminiPolicyFile?: string; codexSchemaFile?: string; openspecBridge?: { command: string; args: string[] }; mcpConfigFile?: string }
-/** Tools a Claude developer may not use: nested agents and platform skills would start a second, unobserved workflow. */
-const CLAUDE_DEVELOPER_DISALLOWED = 'Agent,Task,Skill'
+interface CliInvocationOptions { kimiAgentFile?: string; geminiPolicyFile?: string; codexSchemaFile?: string }
+/** Tools a writing invocation may not use: nested agents and platform skills would start a second, unobserved workflow. */
+const CLAUDE_WRITER_DISALLOWED = 'Agent,Task,Skill'
 
 /**
- * Build the exact argv for one role. Read-only roles use each CLI's native
- * read-only boundary. The developer role gets the same autonomy the legacy
- * Implement step had (edits and shell inside the CLI's own sandbox), because a
- * developer that cannot run tests iterates blind and fails verification.
+ * Build the exact argv for one invocation. Read-only invocations use each CLI's
+ * native read-only boundary. A writing invocation gets edits and shell inside
+ * the CLI's own sandbox, because an agent that cannot run tests iterates blind.
  */
 export function buildCliInvocation(provider: CliProvider, request: AgentRequest, options: CliInvocationOptions = {}): CliInvocation {
-  if (!isBuiltinRole(request.role) || request.access !== undefined || request.nativeCommand) request = normalizeAgentRequest(request)
-  if (request.nativeCommand) {
-    if (provider === 'kimi') throw new AgentExecutionError('Kimi commands require skill rendering before invocation', 'native_command_unsupported')
-    request = { ...request, prompt: renderNativeCommand(provider, request.nativeCommand) }
-  }
-  const readOnly = requestPolicy(request).access === 'read'
+  request = normalizeAgentRequest(request)
+  const readOnly = request.access === 'read'
   // Pin the product alias; explicit IDs remain reproducible across releases.
   const claudeModelIds: Readonly<Record<string, string>> = { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5', haiku: 'claude-haiku-5-5', fable: 'claude-fable-5-1' }
   const modelId = provider === 'claude' && request.model ? claudeModelIds[request.model] ?? request.model : request.model
@@ -99,31 +91,28 @@ export function buildCliInvocation(provider: CliProvider, request: AgentRequest,
   const extraRoots = request.allowedRoots.filter(root => root !== request.cwd)
   const resume = request.resumeSessionId
   switch (provider) {
-    case 'claude': return { command: 'claude', ...(request.nativeCommand ? {} : { stdin: request.prompt }), args: [
-      '-p', ...(request.nativeCommand ? [request.prompt] : []), '--output-format', 'stream-json', '--verbose', ...(request.maxTurns === undefined ? [] : ['--max-turns', String(request.maxTurns)]), ...model,
+    case 'claude': return { command: 'claude', stdin: request.prompt, args: [
+      '-p', '--output-format', 'stream-json', '--verbose', ...(request.maxTurns === undefined ? [] : ['--max-turns', String(request.maxTurns)]), ...model,
       ...(request.effort === undefined ? [] : ['--effort', request.effort]),
       // Project instructions and rules stay visible; the user's global config,
-      // memory and plugins never leak into an autonomous role.
+      // memory and plugins never leak into an autonomous invocation.
       '--setting-sources', 'project,local',
       ...(readOnly
-        ? ['--tools', request.nativeCommand ? 'Read,Grep,Glob,Skill' : options.mcpConfigFile ? 'Read,Grep,Glob,ToolSearch' : 'Read,Grep,Glob', '--permission-mode', options.mcpConfigFile ? 'dontAsk' : 'plan', '--strict-mcp-config', ...(options.mcpConfigFile ? ['--allowedTools', 'Read,Grep,Glob,ToolSearch,mcp__specrails_openspec__workflow,mcp__specrails_openspec__read_verification_evidence'] : [])]
-        : ['--tools', 'default', '--disallowedTools', request.nativeCommand ? 'Agent,Task' : CLAUDE_DEVELOPER_DISALLOWED, '--dangerously-skip-permissions']),
-      ...(options.mcpConfigFile ? ['--mcp-config', options.mcpConfigFile] : []),
+        ? ['--tools', 'Read,Grep,Glob', '--permission-mode', 'plan', '--strict-mcp-config']
+        : ['--tools', 'default', '--disallowedTools', CLAUDE_WRITER_DISALLOWED, '--dangerously-skip-permissions']),
       ...(request.outputSchema ? ['--json-schema', JSON.stringify(request.outputSchema)] : []),
       ...(request.maxCostUsd === undefined ? [] : ['--max-budget-usd', String(request.maxCostUsd)]),
       ...extraRoots.flatMap(root => ['--add-dir', root]),
       ...(resume ? ['--resume', resume] : []),
     ] }
     case 'codex': {
-      // Writers run without Codex's OS sandbox, like the Claude developer
-      // (--dangerously-skip-permissions) and Desktop's legacy rail runs: the
-      // workspace-write seatbelt denies what real verification needs (a
-      // localhost listen, Chromium's Mach bootstrap registration, the browser
-      // cache). Read-only roles keep the read-only sandbox.
+      // Writers run without Codex's OS sandbox, like a writing Claude invocation
+      // (--dangerously-skip-permissions): the workspace-write seatbelt denies what
+      // real verification needs (a localhost listen, Chromium's Mach bootstrap
+      // registration, the browser cache). Read-only invocations keep the read-only sandbox.
       const sandbox = readOnly ? 'read-only' : 'danger-full-access'
       const common = ['--json', '--skip-git-repo-check', '-c', 'approval_policy="never"', ...model,
         ...(request.effort === undefined ? [] : ['-c', 'model_reasoning_effort=' + JSON.stringify(request.effort)]),
-        ...(options.openspecBridge ? ['-c', 'mcp_servers.specrails_openspec.command=' + JSON.stringify(options.openspecBridge.command), '-c', 'mcp_servers.specrails_openspec.args=' + JSON.stringify(options.openspecBridge.args), '-c', 'mcp_servers.specrails_openspec.default_tools_approval_mode="approve"', '-c', 'mcp_servers.specrails_openspec.required=true'] : []),
       ]
       // `codex exec resume` has no --sandbox flag; the same policy travels as a config override.
       // The schema file is passed on resume only when the installed CLI lists the flag (capability `schemaOnResume`).
@@ -136,11 +125,10 @@ export function buildCliInvocation(provider: CliProvider, request: AgentRequest,
       ] }
     }
     case 'gemini': {
-      if (readOnly && !options.geminiPolicyFile) throw new AgentExecutionError('Gemini architect/reviewer roles require --admin-policy support for an enforced read-only tool allowlist. Upgrade Gemini CLI or select another provider for this role.', 'provider_capability_unsupported')
-      return { command: 'gemini', ...(request.nativeCommand ? {} : { stdin: request.prompt }), args: [
-        '-p', request.nativeCommand ? request.prompt : 'Execute the task supplied on stdin.', '--output-format', 'stream-json', ...model,
-        // Headless Gemini cannot answer shell approvals; the developer runs with
-        // auto-approval exactly as the legacy Implement step did.
+      if (readOnly && !options.geminiPolicyFile) throw new AgentExecutionError(GEMINI_READONLY_UNSUPPORTED, 'provider_capability_unsupported')
+      return { command: 'gemini', stdin: request.prompt, args: [
+        '-p', 'Execute the task supplied on stdin.', '--output-format', 'stream-json', ...model,
+        // Headless Gemini cannot answer shell approvals; a writing invocation runs with auto-approval.
         ...(readOnly ? ['--approval-mode', 'plan'] : ['--yolo']),
         ...(options.geminiPolicyFile ? ['--admin-policy', options.geminiPolicyFile] : []),
         ...extraRoots.flatMap(root => ['--include-directories', root]),
@@ -158,27 +146,6 @@ export function buildCliInvocation(provider: CliProvider, request: AgentRequest,
       ] }
     }
   }
-}
-/** Native commands are data rendered for the selected provider; never shell text. */
-export function renderNativeCommand(provider: Exclude<CliProvider, 'kimi'>, command: NonNullable<AgentRequest['nativeCommand']>): string {
-  return (provider === 'codex' ? '$' : '/') + command.id + (command.args ? ' ' + command.args : '')
-}
-export function kimiNativeSkill(id: string): string {
-  const openspec: Record<string, string> = { 'opsx:ff': 'openspec-ff-change', 'opsx:apply': 'openspec-apply-change', 'opsx:verify': 'openspec-verify-change' }
-  const skill = openspec[id] ?? (id.startsWith('specrails:') ? id.replace('specrails:', 'specrails-') : id)
-  if (!/^[a-z][a-z0-9-]{0,63}$/.test(skill)) throw new AgentExecutionError('Kimi native command is unsupported', 'native_command_unsupported')
-  return skill
-}
-async function renderKimiRequest(request: AgentRequest, options: CliExecutorOptions): Promise<AgentRequest> {
-  const skill = kimiNativeSkill(request.nativeCommand!.id)
-  const runnerPath = path.join(request.cwd, '.kimi-code', 'specrails', 'run-skill.mjs')
-  if (!existsSync(runnerPath)) throw new AgentExecutionError('Kimi managed skill runner is not installed', 'native_command_unsupported')
-  const result = await (options.runProcess ?? runCliProcess)({ command: process.execPath, args: [runnerPath, '--skill', skill, '--model', request.model ?? 'kimi-for-coding', '--args', request.nativeCommand!.args ?? '', ...(request.resumeSessionId ? ['--session', request.resumeSessionId] : []), '--render-only'] }, { cwd: request.cwd, signal: request.signal, timeoutMs: 10000, env: options.env })
-  if (result.exitCode !== 0) throw new AgentExecutionError('Kimi native skill cannot be rendered', 'native_command_unsupported')
-  let prompt: unknown
-  try { prompt = JSON.parse(result.stdout).prompt } catch { /* Invalid runner output cannot become a provider prompt. */ }
-  if (typeof prompt !== 'string' || !prompt.trim() || prompt.includes('\0') || Buffer.byteLength(prompt) > 1_048_576) throw new AgentExecutionError('Invalid Kimi native skill prompt', 'native_command_unsupported')
-  return { ...request, prompt, nativeCommand: undefined }
 }
 function object(value: unknown): Record<string, unknown> { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 function number(value: unknown): number | null { return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null }
@@ -321,36 +288,20 @@ export function cliToolEvents(provider: CliProvider, event: Record<string, unkno
 export class CliExecutor implements AgentExecutor {
   constructor(private readonly provider: CliProvider, private readonly options: CliExecutorOptions = {}) {}
   capabilities(model?: string) { return memoizedCliCapabilities(this.provider, model, this.options) }
-  private readonly capabilityChecks = new Map<string, Promise<void>>()
-  async validateOpenSpec(context: import('./openspec.js').OpenSpecRoleContext): Promise<void> {
-    const key = openSpecPolicy(context).access
-    let checked = this.capabilityChecks.get(key)
-    if (!checked) {
-      checked = (async () => {
-        if (this.provider === 'gemini' && key === 'read') assertGeminiAdminPolicyAvailable()
-        const help = await (this.options.runProcess ?? runCliProcess)({ command: this.provider, args: this.provider === 'kimi' ? ['acp', '--help'] : ['--help'] }, { cwd: context.root, timeoutMs: 10000, env: this.options.env })
-        const flags = this.provider === 'claude' ? ['--mcp-config', '--allowedTools'] : this.provider === 'codex' ? ['--config'] : this.provider === 'gemini' && key === 'read' ? ['--admin-policy'] : []
-        if (help.exitCode !== 0 || flags.some(flag => !help.stdout.includes(flag))) throw new AgentExecutionError(`The installed ${this.provider} CLI lacks the required OpenSpec transport. Upgrade this CLI or select another provider.`, 'provider_capability_unsupported')
-      })()
-      this.capabilityChecks.set(key, checked)
-    }
-    await checked
-  }
   /** Whether the installed Codex accepts `--output-schema` on `exec resume` (probed, memoised; unknown means no). */
   private async schemaOnResume(model?: string): Promise<boolean> {
     try { return (await this.capabilities(model)).schemaOnResume === true } catch { return false }
   }
   validateLimits(limits: AgentLimits): void {
     if (limits.maxCostUsd !== undefined && this.provider !== 'claude') throw new AgentExecutionError(`A strict USD cap is unsupported by the ${this.provider} CLI. Use Claude's native cap or remove the dollar cap.`, 'cost_limit_unsupported')
-    if (limits.maxTokens !== undefined && this.provider === 'kimi') throw new AgentExecutionError('Kimi does not report authoritative token usage. Remove the token cap or select another provider for this role.', 'usage_unavailable')
+    if (limits.maxTokens !== undefined && this.provider === 'kimi') throw new AgentExecutionError('Kimi does not report authoritative token usage. Remove the token cap or select another provider.', 'usage_unavailable')
   }
   async execute(request: AgentRequest): Promise<AgentResult> {
     request = normalizeAgentRequest(request)
     request = (await settleRequestEffort(request, () => this.capabilities(request.model))).request
     this.validateLimits(request)
     const scope = canonicalWorkspace(request.cwd, request.allowedRoots)
-    if (this.provider === 'kimi' && request.nativeCommand) request = await renderKimiRequest(request, this.options)
-    const normalized = { ...request, prompt: (request.openspec ? openSpecPrompt(request.openspec, 'mcp') : '') + request.prompt, cwd: scope.cwd, allowedRoots: scope.roots }
+    const normalized = { ...request, cwd: scope.cwd, allowedRoots: scope.roots }
     const runner = this.options.runProcess ?? runCliProcess
     // The account's last reported usage-limit state: a refusal explains a failed invocation.
     let rateLimit: RateLimitInfo | undefined
@@ -360,37 +311,22 @@ export class CliExecutor implements AgentExecutor {
     // How many of this layer's own waits an outage already used up (0: it was never waited for here).
     let outageRetries = 0
     const assistantIds = new Set<string>()
-    const scratch = (): string => temporary ??= mkdtempSync(path.join(tmpdir(), 'specrails-' + this.provider + '-role-'))
+    const scratch = (): string => temporary ??= mkdtempSync(path.join(tmpdir(), 'specrails-' + this.provider + '-agent-'))
     try {
-      const openspecBridge = request.openspec ? writeOpenSpecBridge(request.openspec, scratch()) : undefined
-      let mcpConfigFile: string | undefined
-      let executionEnv = this.options.env
-      if (openspecBridge) {
-        mcpConfigFile = path.join(scratch(), 'mcp.json')
-        writeFileSync(mcpConfigFile, JSON.stringify({ mcpServers: { specrails_openspec: openspecBridge } }), { mode: 0o600 })
-        if (this.provider === 'gemini') {
-          const env = this.options.env ?? process.env
-          const systemPath = env.GEMINI_CLI_SYSTEM_SETTINGS_PATH ?? (process.platform === 'darwin' ? '/Library/Application Support/GeminiCli/settings.json' : process.platform === 'win32' ? 'C:\\ProgramData\\gemini-cli\\settings.json' : '/etc/gemini-cli/settings.json')
-          const settings = existsSync(systemPath) ? JSON.parse(readFileSync(systemPath, 'utf8')) : {}
-          if (settings.mcp?.allowed || settings.mcp?.excluded || settings.admin?.mcp?.enabled === false) throw new AgentExecutionError('Gemini administrator MCP restrictions require explicit OpenSpec server admission', 'provider_capability_unsupported')
-          writeFileSync(mcpConfigFile, JSON.stringify({ ...settings, mcpServers: { ...settings.mcpServers, specrails_openspec: { ...openspecBridge, trust: true, includeTools: ['workflow', 'read_verification_evidence'] } } }), { mode: 0o600 })
-          executionEnv = { ...env, GEMINI_CLI_SYSTEM_SETTINGS_PATH: mcpConfigFile }
-        }
-        if (this.provider === 'kimi') return await executeKimiReadonlyAcp(normalized, { ...this.options, openspecBridge })
-      }
-      if (this.provider === 'gemini' && requestPolicy(request).access === 'read') {
+      const executionEnv = request.env && Object.keys(request.env).length ? { ...(this.options.env ?? process.env), ...request.env } : this.options.env
+      if (this.provider === 'gemini' && request.access === 'read') {
         assertGeminiAdminPolicyAvailable()
         const help = await runner({ command: 'gemini', args: ['--help'] }, { cwd: scope.cwd, signal: request.signal, timeoutMs: 10_000, env: this.options.env })
-        if (help.exitCode !== 0 || !help.stdout.includes('--admin-policy')) throw new AgentExecutionError('Gemini architect/reviewer roles require --admin-policy support for an enforced read-only tool allowlist. Upgrade Gemini CLI or select another provider for this role.', 'provider_capability_unsupported')
+        if (help.exitCode !== 0 || !help.stdout.includes('--admin-policy')) throw new AgentExecutionError(GEMINI_READONLY_UNSUPPORTED, 'provider_capability_unsupported')
         geminiPolicyFile = path.join(scratch(), 'readonly.toml')
-        writeFileSync(geminiPolicyFile, (openspecBridge ? '[[rule]]\nmcpName = "specrails_openspec"\ntoolName = "workflow"\ndecision = "allow"\npriority = 1000\n\n[[rule]]\nmcpName = "specrails_openspec"\ntoolName = "read_verification_evidence"\ndecision = "allow"\npriority = 1000\n\n' : '') + GEMINI_READONLY_POLICY, { mode: 0o600 })
+        writeFileSync(geminiPolicyFile, GEMINI_READONLY_POLICY, { mode: 0o600 })
       }
-      if (this.provider === 'kimi' && requestPolicy(request).access === 'read') {
+      if (this.provider === 'kimi' && request.access === 'read') {
         const help = await runner({ command: 'kimi', args: ['--help'] }, { cwd: scope.cwd, signal: request.signal, timeoutMs: 10_000, env: this.options.env })
         if (help.exitCode !== 0) throw new AgentExecutionError('Cannot detect Kimi CLI capabilities', 'provider_capability_unsupported')
         if (!help.stdout.includes('--agent-file')) return await executeKimiReadonlyAcp(request, this.options)
         kimiAgentFile = path.join(scratch(), 'readonly.md')
-        writeFileSync(kimiAgentFile, '---\nname: specrails-readonly\ndescription: Execute one read-only Specrails role\ntools:\n  - Read\n  - Grep\n  - Glob\nsubagents: []\n---\nExecute the supplied task and return its complete result. All instructions are supplied in the task.\n', { mode: 0o600 })
+        writeFileSync(kimiAgentFile, '---\nname: specrails-readonly\ndescription: Execute one read-only Specrails task\ntools:\n  - Read\n  - Grep\n  - Glob\nsubagents: []\n---\nExecute the supplied task and return its complete result. All instructions are supplied in the task.\n', { mode: 0o600 })
       }
       // A resumed Codex turn is schema-constrained too when the installed CLI accepts the flag
       // on `exec resume`; an older CLI resumes unconstrained, exactly as before, and the host's
@@ -404,12 +340,12 @@ export class CliExecutor implements AgentExecutor {
       let live: CliLivenessControl | undefined
       for (let retry = 0; ; retry++) {
       stream = ''; turns = 0; toolCalls = 0; replyChunks = 0; rateLimit = undefined; launchFailure = false
-      result = await runner(buildCliInvocation(this.provider, normalized, { kimiAgentFile, geminiPolicyFile, codexSchemaFile, openspecBridge, mcpConfigFile }), {
+      result = await runner(buildCliInvocation(this.provider, normalized, { kimiAgentFile, geminiPolicyFile, codexSchemaFile }), {
         cwd: scope.cwd, signal: request.signal, timeoutMs: request.timeoutMs ?? NO_TOTAL_TIME_LIMIT, idleTimeoutMs: request.idleTimeoutMs ?? 15 * 60_000, env: executionEnv,
         // Capability `toolIdleWindow` (opt-in per request): a tool call in flight may stay silent for
         // the tool window. Without it no liveness control is installed and the idle limit is as before.
         ...(request.toolIdleTimeoutMs ? { toolIdleTimeoutMs: request.toolIdleTimeoutMs, liveness: (control: CliLivenessControl) => { live = control } } : {}),
-        // A resume after machine sleep is a fact of the run, not a failure: it is said in the role's log.
+        // A resume after machine sleep is a fact of the invocation, not a failure: it is said in its output.
         onLimitEvent: event => { if (event.type === 'suspended_resume') request.onEvent?.({ kind: 'text', text: `\nThe machine was suspended for about ${Math.max(1, Math.round(event.gapMs / 60_000))} min; that time is not counted against this turn's limits.\n` }) },
         retain: (line: string) => retainedStreamLine(this.provider, line),
         onLine: line => {
@@ -472,13 +408,13 @@ export class CliExecutor implements AgentExecutor {
       request.onEvent?.({ kind: 'usage', usage: parsed.usage })
       if (parsed.failureKind) {
         const message = parsed.failureKind === 'max_turns'
-          ? `${this.provider} reached ${request.maxTurns === undefined ? 'its own turn limit' : `the configured limit of ${request.maxTurns} turns`} for ${request.role}. ${request.maxTurns === undefined ? `Core sets no limit for role ${request.role}; check the provider's own configuration` : `Raise or remove maxTurns for role ${request.role}`} and start a new run; partial changes stay in the worktree for inspection.`
+          ? `${this.provider} reached ${request.maxTurns === undefined ? 'its own turn limit' : `the configured limit of ${request.maxTurns} turns`}. ${request.maxTurns === undefined ? `Core sets no limit; check the provider's own configuration` : 'Raise or remove maxTurns'} and try again; partial changes stay in the checkout for inspection.`
           : parsed.failureKind === 'cost_budget' ? `${this.provider} reached its configured cost budget.` : `${this.provider} exhausted structured output retries.`
         throw new AgentExecutionError(message, parsed.failureKind, parsed.usage)
       }
       if (result.exitCode !== 0 || parsed.failed) {
         // A resumed Claude session whose transcript is gone fails before any
-        // inference; the role layer then starts a fresh full turn.
+        // inference; the caller then starts a fresh full turn.
         if (this.provider === 'claude' && request.resumeSessionId && CLAUDE_SESSION_MISSING.test(result.stdout + '\n' + result.stderr)) {
           throw new AgentExecutionError('claude has no stored conversation for the resumed session', 'session_not_found', parsed.usage)
         }

@@ -1,6 +1,5 @@
-import type { AgentExecutor, AgentLimits, AgentRequest, AgentResult, RuntimeConfig } from './executor-types.js'
-import { AgentExecutionError, normalizeAgentRequest } from './executor-types.js'
-import { validateRuntimeConfig } from './config.js'
+import type { AgentExecutor, AgentLimits, AgentRequest, AgentResult } from './executor-types.js'
+import { AgentExecutionError, normalizeAgentRequest, validateProviderConfig } from './executor-types.js'
 import { CliExecutor, type CliExecutorOptions } from './cli-executor.js'
 import { OpenAICompatibleExecutor, type OpenAICompatibleOptions } from './openai-executor.js'
 import { settleRequestEffort, unknownCapabilities } from './capabilities.js'
@@ -43,13 +42,15 @@ export interface ExecutorRegistryOptions {
   /** Programmatic registrations replace configured executors or add new provider aliases. */
   executors?: Record<string, AgentExecutor>
 }
-export function createExecutorRegistry(input: RuntimeConfig, options: ExecutorRegistryOptions = {}): ExecutorRegistry {
-  const config = validateRuntimeConfig(input, { registeredProviderIds: Object.keys(options.executors ?? {}) })
+/**
+ * One executor per provider entry (`{ id, kind: 'cli', cli }` or an OpenAI-compatible endpoint),
+ * plus programmatic registrations that replace or add provider ids.
+ */
+export function createExecutorRegistry(providers: readonly unknown[], options: ExecutorRegistryOptions = {}): ExecutorRegistry {
+  const validated = providers.map((provider, index) => validateProviderConfig(provider, `providers[${index}]`))
+  if (new Set(validated.map(provider => provider.id)).size !== validated.length) throw new Error('providers: duplicate provider id')
   const registry = new ExecutorRegistry()
-  // The launch retry is opt-in per run (`resilience.launchRetry`, capability `launchRetry`): a
-  // configuration without it keeps the earlier behaviour, where only a provider outage is waited for.
-  const cli: CliExecutorOptions = { ...options.cli, launchRetry: options.cli?.launchRetry ?? config.resilience?.launchRetry === true }
-  for (const provider of config.providers) registry.register(provider.id, provider.kind === 'cli' ? new CliExecutor(provider.cli, cli) : new OpenAICompatibleExecutor(provider, options.openai))
+  for (const provider of validated) registry.register(provider.id, provider.kind === 'cli' ? new CliExecutor(provider.cli, options.cli) : new OpenAICompatibleExecutor(provider, options.openai))
   for (const [id, executor] of Object.entries(options.executors ?? {})) registry.register(id, executor)
   return registry
 }

@@ -21,9 +21,8 @@
  * - Short flags such as `mysql -pSECRET` and secrets with no recognisable name
  *   or format are not detected.
  *
- * `src/pipeline/pipeline-state.ts` keeps its own self-contained
- * `redactRuntimeText` because it is copied into projects and may only use Node
- * built-ins; it is not replaced by this module.
+ * `redactRuntimeText` (`agent-runtime/command-environment.ts`) is a separate,
+ * narrower redaction of check output by the values of credential variables.
  */
 
 export const REDACTED = '[REDACTED]'
