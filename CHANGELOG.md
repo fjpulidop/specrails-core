@@ -1,5 +1,54 @@
 # Changelog
 
+## [7.0.0](https://github.com/fjpulidop/specrails-core/compare/v6.15.0...v7.0.0) (2026-12-20)
+
+
+### ⚠ BREAKING CHANGES
+
+* the engine, the installer (`init`, `install-framework`, `swap-current`, `assemble`, `pipeline`), the old runtime operations and the `./agent-runtime/engine` and `./schemas/*` exports are removed.
+
+### Features
+
+* Core is sessions, host verification, slots and rules inventory ([5b80788](https://github.com/fjpulidop/specrails-core/commit/5b807889b8532c0da4d544cfc0ba7c416731fcf5))
+* **derive:** a complete change manifest and the session's decisions, checked by the host ([5ce84e1](https://github.com/fjpulidop/specrails-core/commit/5ce84e1e6665268441d82055a84829c1f91f859a))
+* **derive:** adopt a change that was derived before, reading only what moved ([864c7f8](https://github.com/fjpulidop/specrails-core/commit/864c7f8803c0c7db1ba5e627c4518c2ab9a8b1f6))
+* **derive:** adopt a change the session kept current itself ([7f6867a](https://github.com/fjpulidop/specrails-core/commit/7f6867a1956c9df289c55ea6d1e97595b3cb9cdd))
+* **derive:** keep the decision ids the host assigns ([5179dd9](https://github.com/fjpulidop/specrails-core/commit/5179dd99db2efaaa02b44a85403c98b63dc89059))
+* Desktop level for automatic Core updates; an unreachable provider is a typed outage (contract 5.25) ([e3f28b8](https://github.com/fjpulidop/specrails-core/commit/e3f28b8db5e04bd532f465a664eea61b73937b5b))
+* **release:** declare the lowest Desktop level a Core works with ([3def91d](https://github.com/fjpulidop/specrails-core/commit/3def91d991c2649a89bd646d5488d6b5d71b9648))
+* **sessions:** a provider that cannot be reached is a typed outage (contract 5.25) ([6b37d20](https://github.com/fjpulidop/specrails-core/commit/6b37d20b448b360f351d7b4417a2b7cf2b1e2a3a))
+* **sessions:** consumption by agent, in one token meaning for every provider (contract 5.26) ([6dd681e](https://github.com/fjpulidop/specrails-core/commit/6dd681efe0e78c1ca0be562d22dbce4ab4a0175d))
+* **sessions:** consumption by agent, in one token meaning for every provider (contract 5.26) ([e6ba229](https://github.com/fjpulidop/specrails-core/commit/e6ba2299cbf705c0d87398c4ccef469ba63b3eae))
+* **sessions:** fresh provider session on request, with a seed (contract 5.24) ([ee7226f](https://github.com/fjpulidop/specrails-core/commit/ee7226f1edd15f690faefd6f5bf6f190fac706de))
+* **sessions:** fresh provider session on request, with a seed (contract 5.24) ([9d9fc79](https://github.com/fjpulidop/specrails-core/commit/9d9fc7993bacf6d2a9e8e6788306cfc3181e935c))
+* **verification:** a host names the paths of a checkout that are not the work ([dcdc611](https://github.com/fjpulidop/specrails-core/commit/dcdc611ed72073b51d287066d48156ae10181b4f))
+* **verification:** runtime verify, host verification for another process ([ce8dacd](https://github.com/fjpulidop/specrails-core/commit/ce8dacdf8bd36c3f84c0399e692903180dd3b447))
+* **verification:** verify --identify names the content without running ([bcc785a](https://github.com/fjpulidop/specrails-core/commit/bcc785a960612a9a562c1f5f016d66a1f45cc2ef))
+* **verification:** verify on the host as a plain function ([b1bc886](https://github.com/fjpulidop/specrails-core/commit/b1bc886e5c90b667736d364facbf94383c00b968))
+
+
+### Bug Fixes
+
+* **roles:** charge a resumed turn its own cost, not the session's total ([d0125f0](https://github.com/fjpulidop/specrails-core/commit/d0125f001e4dc3a149b7670ec2fb139154009605))
+* **runtime:** a turn that opens large files no longer ends with output_limit ([67f3add](https://github.com/fjpulidop/specrails-core/commit/67f3add4114f9fa3192c98b8d7b29edd6b6df063))
+* **sessions:** a Claude turn reports the main agent's model ([32bf709](https://github.com/fjpulidop/specrails-core/commit/32bf709c872128e7ad4187ba180725607c7613ff))
+* **trace:** a stale tag counts against a change only when the change wrote it ([1204e70](https://github.com/fjpulidop/specrails-core/commit/1204e70049c027b6e5be708f8f1d0b8921a7ef33))
+* **trace:** find tagged tests in languages no file-name shape covers ([350b0b9](https://github.com/fjpulidop/specrails-core/commit/350b0b92e223d1158f3d619e81c5350e5f44d2e6))
+* **verification:** one command can prove several criteria ([b112f48](https://github.com/fjpulidop/specrails-core/commit/b112f48ca9a8e4ac2deb4078fa8740a695a9e7ea))
+* **verify:** run a proposed script with the interpreter it names ([217af94](https://github.com/fjpulidop/specrails-core/commit/217af948fe4dad53f8bbcf49416aa78e6d3e4e9d))
+
+
+### Documentation
+
+* **engine:** the change manifest, decision coverage and test discovery by tag ([e3a101b](https://github.com/fjpulidop/specrails-core/commit/e3a101be3b3e6a32ebdf5f03838f9cc81277f438))
+* **sessions:** fresh provider sessions in the architecture, journal, driver and Desktop guides ([b5345cf](https://github.com/fjpulidop/specrails-core/commit/b5345cf7cef536175c8fe171a026bfbdfcba01f9))
+
+
+### Miscellaneous
+
+* **contract:** schema 5.27 for the derive `adopt` param ([db4eafb](https://github.com/fjpulidop/specrails-core/commit/db4eafbf4b43a2e48ba8736426b157321712295d))
+* promote staging to main ([e04568f](https://github.com/fjpulidop/specrails-core/commit/e04568fadf67868ebd4c8e57ebce7ee4ab129a71))
+
 ## [6.15.0](https://github.com/fjpulidop/specrails-core/compare/v6.14.0...v6.15.0) (2026-12-12)
 
 
