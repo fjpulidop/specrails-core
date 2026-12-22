@@ -361,10 +361,10 @@ describe('Claude Opus generation', () => {
   it.each(['architect', 'developer', 'reviewer'] as const)('pins the alias for %s, including resumed invocations', role => {
     for (const resumeSessionId of [undefined, 'existing-session']) {
       const args = buildCliInvocation('claude', request({ role, model: 'opus', resumeSessionId })).args
-      expect(args[args.indexOf('--model') + 1]).toBe('claude-opus-5-5')
+      expect(args[args.indexOf('--model') + 1]).toBe('claude-opus-5-6')
     }
   })
-  it.each(['claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-sonnet-5', 'custom-model'])('preserves explicit choice %s', model => {
+  it.each(['claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5', 'custom-model'])('preserves explicit choice %s', model => {
     const args = buildCliInvocation('claude', request({ model })).args
     expect(args[args.indexOf('--model') + 1]).toBe(model)
   })
@@ -398,10 +398,10 @@ describe('turn limits', () => {
 })
 
 describe('Claude Sonnet generation', () => {
-  it.each(['architect', 'developer', 'reviewer'] as const)('pins Sonnet 5.5 for %s, including resumed invocations', role => {
+  it.each(['architect', 'developer', 'reviewer'] as const)('pins Sonnet 5.6 for %s, including resumed invocations', role => {
     for (const resumeSessionId of [undefined, 'existing-session']) {
       const args = buildCliInvocation('claude', request({ role, model: 'sonnet', resumeSessionId })).args
-      expect(args[args.indexOf('--model') + 1]).toBe('claude-sonnet-5-5')
+      expect(args[args.indexOf('--model') + 1]).toBe('claude-sonnet-5-6')
     }
   })
   it('pins Haiku 5.5 for the haiku alias', () => {
