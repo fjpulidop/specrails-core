@@ -1,5 +1,23 @@
 # Changelog
 
+## [7.1.0](https://github.com/fjpulidop/specrails-core/compare/v7.0.0...v7.1.0) (2026-12-22)
+
+
+### Features
+
+* **models:** move Opus and Sonnet to Claude 5.6 ([0985e68](https://github.com/fjpulidop/specrails-core/commit/0985e68779d950a8fe97af153c9b5ce10e009387))
+* **models:** move Opus and Sonnet to Claude 5.6 and Fable to 5.2 ([a05ef11](https://github.com/fjpulidop/specrails-core/commit/a05ef11fdbb9f9acb4ebb237bfcd4febf51274ad))
+
+
+### Bug Fixes
+
+* **models:** run Fable 5.2 for the fable alias ([f3b3b03](https://github.com/fjpulidop/specrails-core/commit/f3b3b0380a1226bb398c50f63211ca9b4255e561))
+
+
+### Miscellaneous
+
+* promote staging to main ([30e8ca9](https://github.com/fjpulidop/specrails-core/commit/30e8ca9f9ad2d31f9d61e5e39cf4dcacbbe425ba))
+
 ## [7.0.0](https://github.com/fjpulidop/specrails-core/compare/v6.15.0...v7.0.0) (2026-12-20)
 
 
