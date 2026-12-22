@@ -361,10 +361,10 @@ describe('Claude Opus generation', () => {
   it.each(['architect', 'developer', 'reviewer'] as const)('pins the alias for %s, including resumed invocations', role => {
     for (const resumeSessionId of [undefined, 'existing-session']) {
       const args = buildCliInvocation('claude', request({ role, model: 'opus', resumeSessionId })).args
-      expect(args[args.indexOf('--model') + 1]).toBe('claude-opus-5-5')
+      expect(args[args.indexOf('--model') + 1]).toBe('claude-opus-5-6')
     }
   })
-  it.each(['claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-sonnet-5', 'custom-model'])('preserves explicit choice %s', model => {
+  it.each(['claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5', 'custom-model'])('preserves explicit choice %s', model => {
     const args = buildCliInvocation('claude', request({ model })).args
     expect(args[args.indexOf('--model') + 1]).toBe(model)
   })
@@ -398,19 +398,19 @@ describe('turn limits', () => {
 })
 
 describe('Claude Sonnet generation', () => {
-  it.each(['architect', 'developer', 'reviewer'] as const)('pins Sonnet 5.5 for %s, including resumed invocations', role => {
+  it.each(['architect', 'developer', 'reviewer'] as const)('pins Sonnet 5.6 for %s, including resumed invocations', role => {
     for (const resumeSessionId of [undefined, 'existing-session']) {
       const args = buildCliInvocation('claude', request({ role, model: 'sonnet', resumeSessionId })).args
-      expect(args[args.indexOf('--model') + 1]).toBe('claude-sonnet-5-5')
+      expect(args[args.indexOf('--model') + 1]).toBe('claude-sonnet-5-6')
     }
   })
   it('pins Haiku 5.5 for the haiku alias', () => {
     const args = buildCliInvocation('claude', request({ model: 'haiku' })).args
     expect(args[args.indexOf('--model') + 1]).toBe('claude-haiku-5-5')
   })
-  it('pins Fable 5.1 for the fable alias and keeps an explicit Fable 5 id', () => {
+  it('pins Fable 5.2 for the fable alias and keeps an explicit Fable 5 id', () => {
     const pinned = buildCliInvocation('claude', request({ model: 'fable' })).args
-    expect(pinned[pinned.indexOf('--model') + 1]).toBe('claude-fable-5-1')
+    expect(pinned[pinned.indexOf('--model') + 1]).toBe('claude-fable-5-2')
     const explicit = buildCliInvocation('claude', request({ model: 'claude-fable-5' })).args
     expect(explicit[explicit.indexOf('--model') + 1]).toBe('claude-fable-5')
   })
