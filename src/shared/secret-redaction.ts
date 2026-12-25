@@ -100,8 +100,8 @@ const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{0,20}:\/\/[^\s:/@]{1,256}:)([^\s/@]
  */
 const OPENS = String.raw`(?=[!#-&(-/:-@[-^{-~]{0,8}[\w\xc0-\u1fff\u3040-\ud7ff])`
 
-/** A value in quotes or backticks. One that opens and is not closed on its line takes what is left of it. */
-const QUOTED = String.raw`"[^"\n]{0,4096}"|'[^'\n]{0,4096}'|(?<ticks>\x60{1,3})${OPENS}(?:[^\x60\n]|${TICK_INSIDE}){1,4096}(?<!\s)\k<ticks>(?!\w)|(?:["']|\x60{1,3})${OPENS}[^\n]{1,4096}`
+/** A value in quotes or backticks. One that is not closed on its line ends at the next space: it may be an apostrophe. */
+const QUOTED = String.raw`"[^"\n]{0,4096}"|'[^'\n]{0,4096}'|(?<ticks>\x60{1,3})${OPENS}(?:(?!\k<ticks>)[^\n]|(?<=\w)(?=\k<ticks>\w)\x60){1,4096}(?<!\s)\k<ticks>(?!\w)|(?:["']|\x60{1,3})${OPENS}\S{1,4096}`
 
 /**
  * `--token v`, `--api-key=v`, `--password "v"`: the flag name must END with the
@@ -135,6 +135,16 @@ function replaceValue(value: string): string {
 }
 
 /**
+ * The mark after a name closes what the one before it opened, so it opens no value: "the `password:`s of the file",
+ * `split('token=')`. A shell joins a word to a quote, so `'password='x` has one.
+ */
+function closesName(text: string, name: number, value: number): boolean {
+  const opened = /(?:["']|\x60+)$/.exec(text.slice(Math.max(0, name - 4), name))?.[0]
+  const mark = /^(?:["'](?!\w)|\x60+)/.exec(text.slice(value, value + 4))?.[0]
+  return mark !== undefined && mark === opened
+}
+
+/**
  * Values assigned to secret names. A name that is not secret, and a value that
  * stays, take nothing with them: what follows is read again, so
  * `url: https://h/?access_token=x` and `note="password: x"` do not hide the name
@@ -147,6 +157,7 @@ function redactAssignments(text: string): string {
   for (let match = ASSIGNED_NAME.exec(text); match; match = ASSIGNED_NAME.exec(text)) {
     if (!isSecretName(match[2]!)) continue
     const start = ASSIGNED_VALUE.lastIndex = ASSIGNED_NAME.lastIndex
+    if (closesName(text, match.index, start)) continue
     const value = ASSIGNED_VALUE.exec(text)?.[0]
     if (value === undefined) continue
     const end = AFTER_SCHEME.lastIndex = start + value.length
@@ -200,10 +211,12 @@ export function redactSecrets(text: string): string {
   for (const pattern of KNOWN_FORMATS) result = result.replace(pattern, REDACTED)
   const last = Math.max(0, result.length - CUT_KEY_WINDOW)
   result = result.slice(0, last) + result.slice(last).replace(CUT_KEY, REDACTED)
-  result = result.replace(AUTHORIZATION_HEADER, (_match, prefix: string, scheme: string | undefined) => `${prefix}${scheme ?? ''}${REDACTED}`)
+  result = result.replace(AUTHORIZATION_HEADER, (match, prefix: string, scheme: string | undefined, at: number, whole: string) =>
+    closesName(whole, at, at + prefix.length - 1) ? match : `${prefix}${scheme ?? ''}${REDACTED}`)
   result = result.replace(BEARER, (_match, prefix: string) => `${prefix}${REDACTED}`)
   result = result.replace(URL_CREDENTIALS, (_match, prefix: string, _password: string, at: string) => `${prefix}${REDACTED}${at}`)
-  result = result.replace(SECRET_FLAG, (_match, lead: string, flag: string, separator: string, value: string) => `${lead}${flag}${separator}${replaceValue(value)}`)
+  result = result.replace(SECRET_FLAG, (match, lead: string, flag: string, separator: string, value: string, _ticks, at: number, whole: string) =>
+    closesName(whole, at + lead.length, at + match.length - value.length) ? match : `${lead}${flag}${separator}${replaceValue(value)}`)
   return redactAssignments(result)
 }
 
@@ -212,7 +225,7 @@ export function redactSecrets(text: string): string {
  * end of a private key block, the rest of a quoted value, of a token, of a name,
  * of the password in a URL, a key after its scheme.
  */
-const CONTINUATIONS = ['-----END PRIVATE KEY-----', 'PRIVATE KEY-----', 'x"', "x'", 'x`', 'x'.repeat(16), ':x', 'x@x', ':x@x', `AKIA${'X'.repeat(16)}`]
+const CONTINUATIONS = ['-----END PRIVATE KEY-----', 'PRIVATE KEY-----', 'x"', "x'", 'x`', 'x``', 'x```', 'x'.repeat(16), ':x', 'x@x', ':x@x', `AKIA${'X'.repeat(16)}`]
   .map((next) => ({ next, redacted: redactSecrets(next) }))
 
 /** Redacting `head` and what follows it apart gives the same as redacting them together, whatever follows. */

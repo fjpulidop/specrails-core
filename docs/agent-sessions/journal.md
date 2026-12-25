@@ -115,7 +115,9 @@ sent, so an idempotent retry of the same input still matches.
   `xapp-…`, `AKIA…`/`ASIA…`, `AIza…`, JSON Web Tokens) and
   `-----BEGIN … PRIVATE KEY-----` blocks, including a truncated block without
   its END line. A value may be in quotes or backticks, and its name in bold
-  (`**Password:** …`); a quote that is not closed takes the rest of its line.
+  (`**Password:** …`); a quote that is not closed on its line takes one word. The
+  mark that opens right before a name closes right after it, so what follows
+  `` `password:` `` or `split('token=')` is not a value.
 
 **Text that is being written** is redacted event by event, like everything else,
 so it is cut only where redacting the parts gives the same as redacting the whole
