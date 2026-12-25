@@ -13,6 +13,9 @@ import type { Clock, CloseReason, DriverEvent, DriverFactory, DriverInput, Drive
 import { OutputBuffer, type OutputLimits } from './output-buffer.js'
 import { SessionTimers } from './timers.js'
 
+/** A text that is silent for this long gives its last word: not every provider says where a text ends. */
+const QUIET_MS = 1_000
+
 export interface ActiveSessionDeps {
   journal: SessionJournal
   factory: DriverFactory
@@ -1321,6 +1324,8 @@ export class ActiveSession {
     if (ready.length > 0) this.commit(ready)
     if (this.output.hasPending()) this.timers.ensure('flush', this.deps.flushMs ?? 50, () => this.commit(this.output.flush()))
     else this.timers.cancel('flush')
+    if (this.output.isEmpty()) this.timers.cancel('quiet')
+    else this.timers.arm('quiet', QUIET_MS, () => this.commit(this.output.release()))
   }
 
   /**

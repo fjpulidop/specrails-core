@@ -562,6 +562,22 @@ describe('SessionService — text as it is written', () => {
     expect(ctx.service.snapshot(ctx.sessionId).openTurn?.text).toBe('It opens at nine and closes at six.')
   })
 
+  it('gives the last word of a text that nobody says is complete, a second after it came', async () => {
+    const ctx = await writing()
+    ctx.driver.emit(write('I will now wait for the te'))
+    ctx.clock.advance(999)
+    ctx.driver.emit(write('sts.'))
+    ctx.clock.advance(999)
+    expect(deltas(ctx.events(ctx.sessionId))).toEqual(['I will now wait for the '])
+    ctx.clock.advance(1)
+    expect(deltas(ctx.events(ctx.sessionId))).toEqual(['I will now wait for the ', 'tests.'])
+    ctx.clock.advance(60_000)
+    ctx.driver.emit(write(' They pass.', undefined, true))
+    ctx.clock.advance(50)
+    expect(deltas(ctx.events(ctx.sessionId))).toEqual(['I will now wait for the ', 'tests.', ' They pass.'])
+    expect(ctx.service.snapshot(ctx.sessionId).openTurn?.text).toBe('I will now wait for the tests. They pass.')
+  })
+
   it('writes no more often than its gathering time, however many pieces come', async () => {
     const ctx = await writing()
     for (let index = 0; index < 100; index++) { ctx.driver.emit(write('word ', 'm1')); ctx.clock.advance(5) }

@@ -254,6 +254,8 @@ for 50 ms, and nothing is sent twice.
   A word without its end, `password:` without its value or a private key without
   its END line wait for the rest, for the end of the message, or for the turn to
   end, whichever way it ends ([secret redaction](journal.md#secret-redaction)).
+  A word that can be no part of a secret also comes after a second of silence:
+  not every provider says that a message is over.
 - **An answer that is cut.** What was sent is never taken back. When the provider
   writes the answer again, only what goes on from it is sent, or all of it as
   another message when it says something else.

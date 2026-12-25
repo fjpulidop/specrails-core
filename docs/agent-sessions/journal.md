@@ -124,10 +124,11 @@ sent, so an idempotent retry of the same input still matches.
 so it is cut only where redacting the parts gives the same as redacting the whole
 (`redactableLength`). `application/output-buffer.ts` asks for that place at every
 flush and keeps the rest until the text goes on or is complete, or its turn
-ends, whichever way it ends. The text of a sub-agent is not cut: it is one event,
-when it is complete or when the sub-agent ends. What the buffer keeps is in the
-memory of the host, like the text of the last 50 ms: a host that is killed loses
-it.
+ends, whichever way it ends. After a second of silence it also gives a word that
+can be no part of a secret; what follows is redacted together with that word. The
+text of a sub-agent is not cut: it is one event, when it is complete or when the
+sub-agent ends. What the buffer keeps is in the memory of the host, like the text
+of the last 50 ms: a host that is killed loses it.
 
 **Text that was cut** can end in the middle of a secret, and only who cut it
 knows: the output of a call that is longer than its limit, an answer that was

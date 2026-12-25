@@ -246,6 +246,14 @@ export function redactCutText(text: string): string {
   return redacted.slice(0, from) + end
 }
 
+/** The start of a key of a known format. */
+const KEY_START = /\b(?:sk-|gh[pousr]_|github_pat_|glpat-|npm_|xox[abeoprs]-|xapp-|AKIA|ASIA|AIza|eyJ)/
+
+/** One word, perhaps without its end, that has no part of a secret in it. What follows it can still make one. */
+export function isPlainWord(text: string): boolean {
+  return !/\s/.test(text) && !KEY_START.test(text) && redactCutText(text) === text
+}
+
 /** The first `limit` characters of a text, redacted when there is more: only here is it known that they are cut. */
 export function cutText(text: string, limit: number): string {
   return text.length > limit ? redactCutText(text.slice(0, limit)) : text

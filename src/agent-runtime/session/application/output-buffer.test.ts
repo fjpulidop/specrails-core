@@ -134,6 +134,58 @@ describe('what waits', () => {
   })
 })
 
+describe('a silence', () => {
+  it('gives the word that waits, and later only what comes after it', () => {
+    const buffer = new OutputBuffer()
+    buffer.add(text('It opens at http://localhost', 'a'))
+    expect(deltas(buffer.flush())).toEqual(['It opens at '])
+    expect(buffer.release()).toEqual([text('http://localhost', 'a')])
+    expect(buffer.release()).toEqual([])
+    expect(buffer.hasPending()).toBe(false)
+    buffer.add(text(':3000', 'a'))
+    expect(buffer.flush()).toEqual([])
+    expect(buffer.release()).toEqual([text(':3000', 'a')])
+    buffer.add(text('/ and on your phone.', 'a'), true)
+    expect(buffer.flush()).toEqual([text('/ and on your phone.', 'a')])
+  })
+
+  it.each<[string, (buffer: OutputBuffer) => SessionEventBody[]]>([
+    ['is complete', (buffer) => [...buffer.add(text('', 'a'), true), ...buffer.flush()]],
+    ['is followed by another', (buffer) => { buffer.add(text('Again', 'b')); return buffer.flush() }],
+    ['ends with its turn', (buffer) => buffer.drainTurn('t1')],
+  ])('gives a word once when its text %s', (_name, end) => {
+    const buffer = new OutputBuffer()
+    buffer.add(text('Done.', 'a'))
+    expect(buffer.release()).toEqual([text('Done.', 'a')])
+    expect(end(buffer)).toEqual([])
+  })
+
+  it('gives nothing of a text that goes out whole', () => {
+    const whole = new OutputBuffer(undefined, true)
+    whole.add(text('Done.', 'a'))
+    whole.add(child('Done.'))
+    expect(whole.release()).toEqual([])
+    const written = new OutputBuffer()
+    written.add(child('Done.'))
+    expect(written.release()).toEqual([])
+  })
+
+  it.each([
+    ['a value that follows its name', ['The password:', ' hunter2', ' is old'], ['The ', 'password:', ' [REDACTED] is ', 'old']],
+    ['a value that is written little by little', ['password: hun', 'ter2', ' ok'], ['password: [REDACTED] ', 'ok']],
+    ['a value in quotes', ['password: "a b', ' c', '" ok'], ['password: "[REDACTED]" ', 'ok']],
+    ['a name in two pieces', ['pass', 'word=hunter2', ' ok'], ['pass', 'word=[REDACTED] ', 'ok']],
+    ['a key', ['It is sk-proj-abc', 'defghij1234567890KLMNOP', ' ok'], ['It is ', '[REDACTED] ', 'ok']],
+    ['a key that begins like a word', ['It is s', 'k-proj-abcdefghij1234567890 ok'], ['It is ', 's', '[REDACTED] ', 'ok']],
+    ['the password of a URL', ['postgres://admin', ':S3cret', '@db/shop', ' ok'], ['postgres://admin', ':[REDACTED]@db/shop ', 'ok']],
+    ['a private key', ['-----BEGIN', ' PRIVATE KEY-----\n', 'MIIabc\n', '-----END PRIVATE KEY-----\n', 'ok'], ['-----BEGIN', '[REDACTED]\n', 'ok']],
+  ])('never shows a part of %s', (_name, pieces, expected) => {
+    const buffer = new OutputBuffer()
+    const bodies = pieces.flatMap((piece) => [...buffer.add(text(piece, 'a')), ...buffer.flush(), ...buffer.release()])
+    expect(deltas([...bodies, ...buffer.drainTurn('t1')]).map(redactSecrets)).toEqual(expected)
+  })
+})
+
 describe('secrets', () => {
   /** The events as the journal keeps them, with a flush after every piece. */
   function written(pieces: string[]): string[] {
