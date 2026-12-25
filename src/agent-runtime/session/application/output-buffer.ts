@@ -54,6 +54,8 @@ export class OutputBuffer {
     const key = body.type === 'turn.output' && body.messageId !== undefined ? `${stream}:${body.messageId}` : stream
     const ready: SessionEventBody[] = []
     if (body.delta && this.store(target, body)) {
+      // The texts of a sub-agent have no id: what comes after one that is complete is another.
+      if (this.pending.get(key)?.ended) ready.push(...this.flush())
       // Another message begins: nothing else of the one before it comes.
       for (const [other, before] of this.pending) if (other !== key && before.target === target && before.body.channel === body.channel) before.ended ??= 'cut'
       const entry = this.pending.get(key)

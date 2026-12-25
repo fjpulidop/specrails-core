@@ -24,6 +24,13 @@ describe('what is joined', () => {
     expect(deltas(buffer.flush())).toEqual(['First the guide.', 'Then the prices.'])
   })
 
+  it('keeps two texts of a sub-agent apart, however close they come', () => {
+    const buffer = new OutputBuffer()
+    expect(buffer.add(child('Reading the guide.'), true)).toEqual([])
+    expect(buffer.add(child('Now the prices.'), true)).toEqual([child('Reading the guide.')])
+    expect(buffer.flush()).toEqual([child('Now the prices.')])
+  })
+
   it('joins what a driver sends without telling its messages apart', () => {
     const buffer = new OutputBuffer()
     buffer.add(text('It opens '))
@@ -99,13 +106,13 @@ describe('what waits', () => {
     expect(buffer.flush()).toEqual([text('ni', 'a'), text('It closes at six. ', 'b')])
   })
 
-  it('goes on waiting for a text of which more came after it was complete', () => {
+  it('waits again for a text of which more came after it was complete', () => {
     const buffer = new OutputBuffer()
     buffer.add(text('One.', 'a'), true)
-    buffer.add(text('Two', 'a'))
+    expect(buffer.add(text('Two', 'a'))).toEqual([text('One.', 'a')])
     expect(buffer.flush()).toEqual([])
     buffer.add(text('.', 'a'), true)
-    expect(deltas(buffer.flush())).toEqual(['One.Two.'])
+    expect(deltas(buffer.flush())).toEqual(['Two.'])
   })
 
   it('gives it with the end of its turn or of its sub-agent, and nothing of the others', () => {
