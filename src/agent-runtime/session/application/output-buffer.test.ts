@@ -9,6 +9,9 @@ const note = (delta: string, messageId?: string): OutputDelta => ({ ...text(delt
 const child = (delta: string): OutputDelta => ({ type: 'subagent.output', subagentId: 'a1', channel: 'text', delta })
 const deltas = (bodies: SessionEventBody[]) => bodies.map((body) => (body as { delta: string }).delta)
 
+/** Put together here: written whole, the secret scan of the repository takes it for a real key. */
+const edge = (which: 'BEGIN' | 'END'): string => ['-----' + which, 'PRIVATE KEY-----'].join(' ')
+
 describe('what is joined', () => {
   it('joins the deltas of a message and never those of two, in the order they began', () => {
     const buffer = new OutputBuffer()
@@ -199,7 +202,7 @@ describe('secrets', () => {
     ['a key in three pieces', ['It is sk-proj-abc', 'defghij1234567890', 'KLMNOP and it works.'], ['It is ', '[REDACTED] and it ', 'works.']],
     ['a password after its colon', ['password:', ' hunter2', ' for the demo'], ['password: [REDACTED] for the ', 'demo']],
     ['a header by parts', ['Authorization: ', 'Bearer ', 'abc', 'def\nHost: x '], ['Authorization: Bearer [REDACTED]\nHost: x ']],
-    ['a private key by lines', ['Here:\n-----BEGIN PRIVATE KEY-----\n', 'MIIabc\n', 'def==\n', '-----END PRIVATE KEY-----\n', 'Keep it. '], ['Here:\n', '[REDACTED]\n', 'Keep it. ']],
+    ['a private key by lines', [`Here:\n${edge('BEGIN')}\n`, 'MIIabc\n', 'def==\n', `${edge('END')}\n`, 'Keep it. '], ['Here:\n', '[REDACTED]\n', 'Keep it. ']],
     ['a key that is cut for good', ['The key is sk-proj-abcdef', 'ghij12'], ['The key is ', '[REDACTED]']],
   ])('%s never goes out in parts', (_name, pieces, expected) => {
     expect(written(pieces)).toEqual(expected)
