@@ -13,6 +13,12 @@ const usage: Usage = { inputTokens: 10, outputTokens: 5, cacheReadTokens: 1, cac
 const policy: SessionPolicy = { subagents: 'enabled', subagentRuntime: { mode: 'native' as const }, onSubagentsSettled: 'provider-native', tools: { mode: 'default' }, permissions: 'bypass', mcp: { servers: [], inheritUserScope: false }, limits: DEFAULT_LIMITS }
 
 describe('redactSessionEvent', () => {
+  it('hides the beginning of a secret at the end of a turn that was cut, and nothing at the end of one that was not', () => {
+    const ended = (status: 'completed' | 'interrupted' | 'stopped' | 'failed') => redactSessionEvent({ type: 'turn.completed', turnId: 't1', status, text: 'It is sk-proj-abcdef12', usage, at })
+    expect(ended('completed')).toMatchObject({ text: 'It is sk-proj-abcdef12' })
+    for (const status of ['interrupted', 'stopped', 'failed'] as const) expect(ended(status)).toMatchObject({ text: 'It is [REDACTED]' })
+  })
+
   it.each<[string, SessionEvent]>([
     ['input text', { type: 'input.accepted', inputId: 'i1', delivery: 'queue', text: `use ${SECRET}`, at }],
     ['turn output', { type: 'turn.output', turnId: 't1', channel: 'text', delta: `export TOKEN=${SECRET}`, at }],

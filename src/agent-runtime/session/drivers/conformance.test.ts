@@ -161,6 +161,27 @@ describe('executor-backed driver', () => {
       .toEqual(['Let me read it', 'started', 'completed', '\n\nIt is a booking app'])
   })
 
+  it.each([
+    ['records the end of a complete answer as it is', () => undefined, 'I made the branch sk-login-2024'],
+    ['records no beginning of a secret at the end of one that was cut', () => { throw new Error('The connection was lost') }, 'I made the branch [REDACTED]'],
+  ])('%s', async (_name, end, expected) => {
+    const executor: AgentExecutor = {
+      async execute(request) {
+        for (const text of ['I made the ', 'branch sk-login', '-2024']) request.onEvent?.({ kind: 'text', text })
+        end()
+        return { text: 'I made the branch sk-login-2024', usage: { inputTokens: 10, outputTokens: 2, costUsd: null } }
+      },
+    }
+    const journal = new MemoryJournal()
+    const service = new SessionService({ journal, drivers: catalogOf(new ExecutorDriverFactory(executorDescriptor('gemini', 'Gemini CLI'), executor)), clock: new FakeClock(), ids: new SequentialIds() })
+    const { sessionId } = await service.open({ driver: 'gemini', model: 'm', cwd: '/repo', policy: { subagents: 'disabled' } })
+    await service.send(sessionId, { inputId: 'u1', text: 'Make a branch', delivery: 'queue' })
+    await tick()
+    const events = journal.events(sessionId).map(({ event }) => event)
+    expect(events.flatMap((event) => (event.type === 'turn.output' ? [event.delta] : [])).join('')).toBe(expected)
+    expect(events.find((event) => event.type === 'turn.completed')).toMatchObject({ text: expected })
+  })
+
   it('starts a fresh provider session without resuming, and sends the system prompt again', async () => {
     const executor = new EchoExecutor()
     const service = new SessionService({ journal: new MemoryJournal(), drivers: catalogOf(new ExecutorDriverFactory(executorDescriptor('kimi', 'Kimi'), executor)), clock: new FakeClock(), ids: new SequentialIds() })

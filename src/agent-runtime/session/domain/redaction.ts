@@ -1,4 +1,4 @@
-import { redactSecrets, redactSecretsDeep } from '../../../shared/secret-redaction.js'
+import { redactCutText, redactSecrets, redactSecretsDeep } from '../../../shared/secret-redaction.js'
 import type { SessionEvent, ToolActivity } from './events.js'
 import type { SessionSnapshot } from './snapshot.js'
 
@@ -23,7 +23,7 @@ export function redactSessionEvent(event: SessionEvent): SessionEvent {
     case 'turn.image':
       return event.prompt === undefined ? event : { ...event, prompt: redactSecrets(event.prompt) }
     case 'turn.completed':
-      return { ...event, text: redactSecrets(event.text), ...(event.error === undefined ? {} : { error: redactSecrets(event.error) }) }
+      return { ...event, text: event.status === 'completed' ? redactSecrets(event.text) : redactCutText(event.text), ...(event.error === undefined ? {} : { error: redactSecrets(event.error) }) }
     case 'subagent.started':
       return { ...event, description: redactSecrets(event.description), ...(event.prompt === undefined ? {} : { prompt: redactSecrets(event.prompt) }) }
     case 'subagent.output':

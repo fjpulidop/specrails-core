@@ -129,6 +129,14 @@ when it is complete or when the sub-agent ends. What the buffer keeps is in the
 memory of the host, like the text of the last 50 ms: a host that is killed loses
 it.
 
+**Text that was cut** can end in the middle of a secret, and only who cut it
+knows: the output of a call that is longer than its limit, an answer that was
+stopped, that failed or that its provider left in the middle (`redactCutText`,
+`cutText`). Only there is the open end redacted too: a key of a known format
+without its last characters, a password in a URL without the `@` after it, all of
+a value in quotes that do not close. At the end of a complete text those are a
+branch called `sk-login-2024` and an apostrophe.
+
 **Trade-offs.** The rules prefer redacting too much over leaking: a value after
 a secret-like name is replaced even when it is code (`token = readToken()`
 shows `token = [REDACTED]()`). Ordinary words are kept: `author`, `authority`,
@@ -136,8 +144,9 @@ shows `token = [REDACTED]()`). Ordinary words are kept: `author`, `authority`,
 such as `true`, `null` or `string`, and `$VARIABLE` references. Known gaps:
 short flags such as `mysql -pSECRET`, names whose Markdown closes before the
 colon (`` `password`: x ``), cells of a table, a secret that the agent splits
-between two messages, and secrets with no recognisable name or format are not
-detected.
+between two messages, a key of which the cap of a call's input or of a
+description left only the beginning, and secrets with no recognisable name or
+format are not detected.
 
 **Cost.** Every pattern is bounded and linear in the input length; PEM blocks
 are located with `indexOf`. A 1 MB adversarial string redacts in milliseconds.

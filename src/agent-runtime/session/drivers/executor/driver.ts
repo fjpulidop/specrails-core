@@ -121,7 +121,7 @@ class ExecutorDriverSession implements DriverSession {
         this.sessionRef = result.sessionId
         this.sink({ kind: 'provider.ref', providerSessionRef: result.sessionId })
       }
-      if (result.text && !text) this.sink({ kind: 'turn.output', channel: 'text', delta: result.text })
+      this.sink({ kind: 'turn.output', channel: 'text', delta: text ? '' : result.text, ended: true })
       this.sink({ kind: 'turn.completed', status: 'completed', text: result.text, usage: reported(result.usage) })
     } catch (error) {
       if (this.closed) return

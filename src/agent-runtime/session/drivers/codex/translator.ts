@@ -1,3 +1,4 @@
+import { cutText } from '../../../../shared/secret-redaction.js'
 import type { ContextUsage, SubagentPhase, TokenCounts } from '../../domain/types.js'
 import type { ToolActivity } from '../../domain/events.js'
 import type { DriverEvent } from '../../ports.js'
@@ -25,7 +26,7 @@ const num = (value: unknown): number | null => (typeof value === 'number' && Num
 
 function preview(value: unknown, limit = 16_384): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value ?? '')
-  return text.length > limit ? `${text.slice(0, limit)}…` : text
+  return text.length > limit ? `${cutText(text, limit)}…` : text
 }
 
 function toolName(item: Json): string {
@@ -118,7 +119,7 @@ export class CodexTranslator {
     const threadId = str(params.threadId)
     if (method === 'error') {
       const message = str(obj(params.error).message) ?? 'Codex reported an error'
-      return [{ kind: 'diagnostic', level: 'warning', code: params.willRetry === true ? 'provider.retrying' : 'provider.error', message: message.slice(0, 2_000) }]
+      return [{ kind: 'diagnostic', level: 'warning', code: params.willRetry === true ? 'provider.retrying' : 'provider.error', message: cutText(message, 2_000) }]
     }
     // Account-wide, not per thread: the plan's usage windows.
     if (method === 'account/rateLimits/updated') {

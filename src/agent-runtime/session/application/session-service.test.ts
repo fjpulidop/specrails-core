@@ -541,7 +541,7 @@ describe('SessionService — output, recovery, eviction, shutdown', () => {
 })
 
 describe('SessionService — text as it is written', () => {
-  const write = (delta: string, messageId?: string, ended?: true) => ({ kind: 'turn.output' as const, channel: 'text' as const, delta, ...(messageId ? { messageId } : {}), ...(ended ? { ended } : {}) })
+  const write = (delta: string, messageId?: string, ended?: true | 'cut') => ({ kind: 'turn.output' as const, channel: 'text' as const, delta, ...(messageId ? { messageId } : {}), ...(ended ? { ended } : {}) })
   const deltas = (list: SessionEventBody[]) => of(list, 'turn.output').map((event) => event.delta)
 
   async function writing() {
@@ -676,6 +676,44 @@ describe('SessionService — text as it is written', () => {
     expect(of(events, 'turn.completed')[0]?.text).toBe(deltas(events).join(''))
     expect(ctx.published.map((envelope) => envelope.event)).toEqual(events)
     expect(JSON.stringify(events)).not.toMatch(/hunter|unter2|abcdefghij|KLMNOP/)
+  })
+
+  it.each([
+    ['The shop is at postgres://admin:a1b2', 'The shop is at postgres://admin:[REDACTED]'],
+    ['The key is sk-proj-abcdef12', 'The key is [REDACTED]'],
+    ['The password: "a1 b2', 'The password: "[REDACTED]"'],
+  ])('records no beginning of a secret when the turn is stopped: %s', async (text, expected) => {
+    const ctx = await writing()
+    ctx.driver.emit(write(text, 'm1'))
+    ctx.clock.advance(50)
+    await ctx.service.interrupt(ctx.sessionId)
+    ctx.driver.emit({ kind: 'turn.completed', status: 'stopped', text, usage: {} })
+    const events = ctx.events(ctx.sessionId)
+    expect(deltas(events).join('')).toBe(expected)
+    expect(of(events, 'turn.completed')[0]?.text).toBe(expected)
+  })
+
+  it('keeps the last word of a complete answer that looks like a key', async () => {
+    const ctx = await writing()
+    const text = 'I made the branch sk-login-2024'
+    ctx.driver.emit(write(text, 'm1', true), { kind: 'turn.completed', status: 'completed', text, usage: {} })
+    const events = ctx.events(ctx.sessionId)
+    expect(deltas(events)).toEqual([text])
+    expect(of(events, 'turn.completed')[0]?.text).toBe(text)
+  })
+
+  it('records no beginning of a secret where it shortens a text', async () => {
+    const ctx = await writing()
+    /** `limit` characters, and a key that begins in the last of them. */
+    const long = (limit: number) => `${'word '.repeat(limit / 5 - 4)}sk-proj-${'a1'.repeat(20)}`
+    ctx.driver.emit(
+      { kind: 'turn.image', imageId: 'i1', path: '/repo/a.png', mimeType: 'image/png', prompt: long(4_000) },
+      { kind: 'subagent.started', subagentId: 'a1', parentId: null, agentKind: 'foreground', description: 'Reads', prompt: long(8_000) },
+      { kind: 'subagent.result', subagentId: 'a1', summary: long(4_095) },
+      { kind: 'diagnostic', level: 'warning', code: 'provider.error', message: long(2_000) },
+    )
+    const texts = ctx.events(ctx.sessionId).flatMap((event) => event.type === 'turn.image' || event.type === 'subagent.started' ? [event.prompt] : event.type === 'subagent.result' ? [event.summary] : event.type === 'provider.diagnostic' ? [event.message] : [])
+    expect(texts.map((text) => text?.slice(-15))).toEqual(Array(4).fill('word [REDACTED]'))
   })
 })
 

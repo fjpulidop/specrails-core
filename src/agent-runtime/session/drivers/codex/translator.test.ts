@@ -88,6 +88,13 @@ describe('CodexTranslator text', () => {
   })
 })
 
+describe('CodexTranslator tool outputs', () => {
+  it('shortens a long one, without the beginning of a secret where it is', () => {
+    const events = rootTurn().notification('item/completed', { threadId: 'thread-1', item: { type: 'commandExecution', id: 'call-1', status: 'completed', aggregatedOutput: `${'word '.repeat(3_273)}sk-proj-${'a1'.repeat(20)} and more` } })
+    expect(events.at(-1)).toMatchObject({ kind: 'turn.tool', phase: 'completed', output: `${'word '.repeat(3_273)}[REDACTED]…` })
+  })
+})
+
 describe('CodexTranslator context usage', () => {
   // `thread/tokenUsage/updated` as codex-cli 0.160.1 app-server emits it.
   const tokenUsage = (threadId: string, last: number, total: number, window: number | null = 258_400) => ({

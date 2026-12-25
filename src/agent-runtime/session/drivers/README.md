@@ -33,7 +33,8 @@ test enforces this: no code outside `drivers/` compares ids with provider names.
 
 - `turn.output` and `subagent.output` carry only what is new. A driver that also gets the whole message adds what is left of it, never the whole again (`claude/streamed-text.ts`, `CodexTranslator`).
 - `messageId` is the provider's message, for the main agent's text and notes. Leave it out when the provider does not tell its messages apart.
-- `ended: true` says that a text is complete, with or without a last delta. Until then the application holds a sub-agent's text, and of the main agent's the word that may go on, because the rest of it could make it a secret: a driver sends it with every whole message and before the call that follows a text.
+- `ended: true` says that a text is complete, with or without a last delta. Until then the application holds a sub-agent's text, and of the main agent's the word that may go on, because the rest of it could make it a secret: a driver sends it with every whole message and before the call that follows a text, or else before the end of its turn.
+- `ended: 'cut'` says that nothing of a text follows because it was left in the middle. Its end is redacted as if it were the beginning of a secret, so a driver says it only when the provider does. A text that is still open when its turn ends counts as cut.
 - `activity` stands for a frame with nothing to show (the input of a call, a note that is being written), so that the inactivity limits know the provider is working.
 - `turn.tool-input` announces a call that is being written, once, when the provider says so.
 

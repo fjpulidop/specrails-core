@@ -1,3 +1,4 @@
+import { cutText } from '../../../../shared/secret-redaction.js'
 import type { ContextUsage, SubagentPhase, TokenCounts } from '../../domain/types.js'
 import type { DriverEvent } from '../../ports.js'
 import { claudeRateLimit } from '../../../provider-rate-limits.js'
@@ -335,16 +336,18 @@ export class ClaudeTranslator {
     else if (owner !== null) this.noteSubagentRequest(owner, message)
     const messageId = str(message?.id) ?? str(frame.uuid) ?? 'message'
     const content = (message?.content ?? []) as Frame[]
+    // The CLI also gives what there was of a text when the person stopped it, or when it stopped asking for the rest.
+    const ended = frame.aborted === true ? 'cut' : true
     const events: DriverEvent[] = []
     for (const block of Array.isArray(content) ? content : []) {
       const position = this.blocks.get(messageId) ?? 0
       if (owner === null) this.blocks.set(messageId, position + 1)
       if (block.type === 'text' && typeof block.text === 'string' && block.text) {
-        if (owner === null) events.push(...this.text.whole(messageId, block.text))
-        else events.push({ kind: 'subagent.output', subagentId: owner, channel: 'text', delta: block.text, ended: true })
+        if (owner === null) events.push(...this.text.whole(messageId, block.text, ended))
+        else events.push({ kind: 'subagent.output', subagentId: owner, channel: 'text', delta: block.text, ended })
       } else if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking && owner === null) {
         // Its place in the message tells a note from the one before it, even with nothing between them.
-        events.push(...this.text.settle(messageId), { kind: 'turn.output', channel: 'thinking', delta: block.thinking, messageId: `${messageId}:${position}`, ended: true })
+        events.push(...this.text.settle(messageId), { kind: 'turn.output', channel: 'thinking', delta: block.thinking, messageId: `${messageId}:${position}`, ended })
       } else if (block.type === 'tool_use') {
         const id = str(block.id)
         const name = str(block.name) ?? 'tool'
@@ -392,7 +395,7 @@ export class ClaudeTranslator {
       const id = str(block.tool_use_id)
       if (!id) continue
       const issuer = this.toolOwner.has(id) ? this.toolOwner.get(id)! : owner ?? null
-      const tool = { toolUseId: id, name: this.toolName.get(id) ?? 'tool', phase: 'completed' as const, output: textOf(block.content).slice(0, 16_384), ...(block.is_error === true ? { isError: true } : {}) }
+      const tool = { toolUseId: id, name: this.toolName.get(id) ?? 'tool', phase: 'completed' as const, output: cutText(textOf(block.content), 16_384), ...(block.is_error === true ? { isError: true } : {}) }
       events.push(issuer === null ? { kind: 'turn.tool', ...tool } : { kind: 'subagent.output', subagentId: issuer, channel: 'tool', tool })
     }
     return events

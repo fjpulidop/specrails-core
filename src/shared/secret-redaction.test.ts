@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { isSecretName, REDACTED, redactableLength, redactSecrets, redactSecretsDeep } from './secret-redaction.js'
+import { cutText, isSecretName, REDACTED, redactableLength, redactCutText, redactSecrets, redactSecretsDeep } from './secret-redaction.js'
 
 const GHP = 'ghp_' + 'A1b2C3d4E5'.repeat(4)
 
@@ -46,7 +46,6 @@ describe('redactSecrets', () => {
     ['jwt', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U', '[REDACTED]'],
     ['pem block', 'a\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\ndef==\n-----END RSA PRIVATE KEY-----\nafter', 'a\n[REDACTED]\nafter'],
     ['truncated pem', 'x -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAA', 'x [REDACTED]'],
-    ['truncated key', 'the key is ghp_A1b2C3d4E5', 'the key is [REDACTED]'],
     ['value in two backticks', 'password: ``a1`;b2`c d`` and more', 'password: ``[REDACTED]`` and more'],
     ['unclosed quote', 'password: "a1;b2 c\nuser: admin', 'password: "[REDACTED] c\nuser: admin'],
     ['unclosed flag value', "tool --password 'a1;b2 c", "tool --password '[REDACTED] c"],
@@ -87,6 +86,8 @@ describe('redactSecrets', () => {
     'next(l.split("password=")[1] for l in lines if "password=" in l)',
     "args.find((arg) => arg.startsWith('--token='))?.slice('--token='.length) // the rest",
     "headers.split('Authorization: ')[1] ?? headers.split('authorization: ')[1]",
+    'git checkout sk-login-2024',
+    'It is in locales/sk-SK-2024-10',
     '- `token`: the access token of the user',
     '',
   ])('leaves ordinary text alone: %j', (text) => expect(redactSecrets(text)).toBe(text))
@@ -122,11 +123,52 @@ describe('redactSecrets', () => {
   })
 })
 
+describe('a text that was cut', () => {
+  it.each([
+    ['a key', 'the key is ghp_A1b2C3d4E5', 'the key is [REDACTED]'],
+    ['a value in quotes', 'user: admin\npassword: "a1;b2 c', 'user: admin\npassword: "[REDACTED]"'],
+    ['a value in backticks', 'Its **password:** `a1;b2 c', 'Its **password:** `[REDACTED]`'],
+    ['a value in three backticks', 'password: ```a1;b2 c', 'password: ```[REDACTED]```'],
+    ['the value of a flag', "tool --password 'a1;b2 c", "tool --password '[REDACTED]'"],
+    ['the password of a URL', 'It is postgres://admin:S3cret-Pass', 'It is postgres://admin:[REDACTED]'],
+    ['a value after others', "a='b' token='$TOKEN' password=\"it's c", "a='b' token='$TOKEN' password=\"[REDACTED]\""],
+  ])('does not end with the beginning of %s', (_name, text, expected) => {
+    expect(redactCutText(text)).toBe(expected)
+    expect(redactSecrets(expected)).toBe(expected)
+  })
+
+  it.each([
+    'Forgot the password',
+    'It opens at http://localhost:3000',
+    'It opens at http://localhost:3000.',
+    'It is in https://example.com/docs:a',
+    'Use `password:` and `the',
+    "split('password='",
+    'password: "a1;b2 c\nuser: "admin',
+    'token="$TOKEN and',
+    'risk-assessment-2024',
+    '',
+  ])('keeps the end that is no secret: %j', (text) => expect(redactCutText(text)).toBe(redactSecrets(text)))
+
+  it('says so only when something was cut', () => {
+    expect(cutText('git checkout sk-login-2024', 26)).toBe('git checkout sk-login-2024')
+    expect(cutText('git checkout sk-login-2024 -f', 26)).toBe('git checkout [REDACTED]')
+    expect(cutText('It opens at nine.', 8)).toBe('It opens')
+  })
+
+  it('looks no further than a value can be long', () => {
+    const line = 'password="a b" '.repeat(70_000)
+    const started = performance.now()
+    expect(redactCutText(`${line}password="a b`)).toMatch(/ password="\[REDACTED\]"$/)
+    expect(performance.now() - started).toBeLessThan(500)
+  })
+})
+
 /**
  * Write `text` in pieces (`next` gives where each one ends) and redact it as it
- * is written: what can go goes, what is left goes at the end.
+ * is written: what can go goes, what is left goes at the end, which `last` redacts.
  */
-function redactWhileWritten(text: string, next: (at: number) => number): string[] {
+function redactWhileWritten(text: string, next: (at: number) => number, last = redactSecrets): string[] {
   const shown: string[] = []
   let pending = ''
   let tried = 0
@@ -139,7 +181,7 @@ function redactWhileWritten(text: string, next: (at: number) => number): string[
     pending = pending.slice(length)
     tried = pending.length
   }
-  return pending ? [...shown, redactSecrets(pending)] : shown
+  return pending ? [...shown, last(pending)] : shown
 }
 
 /** A generator that gives the same numbers for the same seed. */
@@ -223,8 +265,10 @@ describe('redactableLength', () => {
       let text = ''
       for (let count = 2 + random(14); count > 0; count--) text += random(2) ? parts[random(parts.length)]! : glue[random(glue.length)]!
       const size = 1 + random(12)
-      const pieces = redactWhileWritten(text, (at) => Math.min(at + 1 + random(size), text.length))
-      expect({ text, redacted: pieces.join('') }).toEqual({ text, redacted: redactSecrets(text) })
+      for (const last of [redactSecrets, redactCutText]) {
+        const pieces = redactWhileWritten(text, (at) => Math.min(at + 1 + random(size), text.length), last)
+        expect({ text, redacted: pieces.join('') }).toEqual({ text, redacted: last(text) })
+      }
     }
   })
 

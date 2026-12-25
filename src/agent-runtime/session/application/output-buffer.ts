@@ -1,4 +1,4 @@
-import { redactableLength } from '../../../shared/secret-redaction.js'
+import { redactableLength, redactCutText } from '../../../shared/secret-redaction.js'
 import type { SessionEventBody } from '../domain/events.js'
 import type { OutputChannel } from '../domain/types.js'
 
@@ -21,8 +21,8 @@ type Key = string
 interface Pending {
   target: Key
   body: OutputDelta
-  /** The text is complete: all of it can go. */
-  ended: boolean
+  /** Nothing of the text follows, so all of it can go. `'cut'`: it was left in the middle, perhaps of a secret. */
+  ended: true | 'cut' | undefined
   /** How much of the text there was when it was last asked where it can be cut. */
   tried: number
 }
@@ -47,21 +47,25 @@ export class OutputBuffer {
   /** `whole`: a text goes out once, when it is complete. Those of a sub-agent always do: hosts show each event as one. */
   constructor(private readonly limits: OutputLimits = DEFAULT_OUTPUT_LIMITS, private readonly whole = false) {}
 
-  /** Buffer a delta; `ended` = its text is complete. Returns events that must be committed now (size-based flush). */
-  add(body: OutputDelta, ended = false): SessionEventBody[] {
+  /** Buffer a delta; `ended` = nothing of its text follows. Returns events that must be committed now. */
+  add(body: OutputDelta, ended?: true | 'cut'): SessionEventBody[] {
     const target = body.type === 'turn.output' ? `turn:${body.turnId}` : `subagent:${body.subagentId}`
     const stream = `${target}:${body.channel}`
     const key = body.type === 'turn.output' && body.messageId !== undefined ? `${stream}:${body.messageId}` : stream
-    let entry = this.pending.get(key)
+    const ready: SessionEventBody[] = []
     if (body.delta && this.store(target, body)) {
       // Another message begins: nothing else of the one before it comes.
-      for (const [other, before] of this.pending) if (other !== key && before.target === target && before.body.channel === body.channel) before.ended = true
+      for (const [other, before] of this.pending) if (other !== key && before.target === target && before.body.channel === body.channel) before.ended ??= 'cut'
+      const entry = this.pending.get(key)
       if (entry) entry.body.delta += body.delta
-      else this.pending.set(key, entry = { target, body: { ...body }, ended, tried: 0 })
+      else this.pending.set(key, { target, body: { ...body }, ended: undefined, tried: 0 })
     }
-    if (!entry) return []
-    entry.ended = ended
-    return entry.body.delta.length - entry.tried >= this.limits.flushChars ? this.flush() : []
+    const entry = this.pending.get(key)
+    if (!entry) return ready
+    // Past its cap, nothing else of it is stored.
+    entry.ended = this.budgets.get(target)?.droppedEvents ? 'cut' : ended
+    if (entry.body.delta.length - entry.tried >= this.limits.flushChars) ready.push(...this.flush())
+    return ready
   }
 
   /** A flush may have something to give: text that arrived, or was completed, since the last one. */
@@ -74,11 +78,7 @@ export class OutputBuffer {
     const bodies: SessionEventBody[] = []
     for (const [key, entry] of this.pending) {
       const { body } = entry
-      const whole = this.whole || body.type === 'subagent.output'
-      const length = entry.ended ? body.delta.length : whole ? 0 : redactableLength(body.delta, entry.tried)
-      if (length > 0) bodies.push({ ...body, delta: body.delta.slice(0, length) })
-      body.delta = body.delta.slice(length)
-      entry.tried = body.delta.length
+      bodies.push(...this.take(entry, entry.ended ? body.delta.length : this.isWhole(body) ? 0 : redactableLength(body.delta, entry.tried)))
       if (!body.delta) this.pending.delete(key)
     }
     return bodies
@@ -92,6 +92,20 @@ export class OutputBuffer {
   /** What is left of the text of a sub-agent that stopped running, and its truncation report (and reset its budget). */
   drainSubagent(subagentId: string): SessionEventBody[] {
     return this.drain(`subagent:${subagentId}`)
+  }
+
+  private isWhole(body: OutputDelta): boolean {
+    return this.whole || body.type === 'subagent.output'
+  }
+
+  /** Take the first `length` characters of a text, and give what is not out of them. */
+  private take(entry: Pending, length: number): SessionEventBody[] {
+    const { body } = entry
+    const text = body.delta.slice(0, length)
+    const delta = entry.ended === 'cut' ? redactCutText(text) : text
+    body.delta = body.delta.slice(length)
+    entry.tried = body.delta.length
+    return delta ? [{ ...body, delta }] : []
   }
 
   /** Whether the delta fits its cap. Once one did not, none does: text with a hole would read as if it had none. */
@@ -113,7 +127,8 @@ export class OutputBuffer {
     const bodies: SessionEventBody[] = []
     for (const [key, entry] of this.pending) {
       if (entry.target !== target) continue
-      bodies.push(entry.body)
+      entry.ended ??= 'cut'
+      bodies.push(...this.take(entry, entry.body.delta.length))
       this.pending.delete(key)
     }
     const budget = this.budgets.get(target)

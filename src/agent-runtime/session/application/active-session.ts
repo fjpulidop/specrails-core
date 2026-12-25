@@ -1,3 +1,4 @@
+import { cutText } from '../../../shared/secret-redaction.js'
 import { SessionError, isSessionError } from '../domain/errors.js'
 import type { SessionEvent, SessionEventBody, SessionEventEnvelope, ToolActivity } from '../domain/events.js'
 import { fingerprint } from '../domain/fingerprint.js'
@@ -716,14 +717,14 @@ export class ActiveSession {
       case 'turn.image': {
         const turn = this.requireTurn()
         const { kind: _kind, ...image } = event
-        this.commit([{ type: 'turn.image', turnId: turn.turnId, ...image, ...(image.prompt ? { prompt: image.prompt.slice(0, 4_000) } : {}) }])
+        this.commit([{ type: 'turn.image', turnId: turn.turnId, ...image, ...(image.prompt ? { prompt: cutText(image.prompt, 4_000) } : {}) }])
         return
       }
       case 'turn.completed':
         return this.completeTurn(event.status, event.text, event.usage, event.error, event.context)
       case 'subagent.started':
         this.finishedSinceLastTurn.delete(event.subagentId)
-        this.commit([{ type: 'subagent.started', subagentId: event.subagentId, parentId: event.parentId, kind: event.agentKind, description: event.description, ...(event.agentType ? { agentType: event.agentType } : {}), ...(event.prompt ? { prompt: event.prompt.slice(0, 8_000) } : {}) }])
+        this.commit([{ type: 'subagent.started', subagentId: event.subagentId, parentId: event.parentId, kind: event.agentKind, description: event.description, ...(event.agentType ? { agentType: event.agentType } : {}), ...(event.prompt ? { prompt: cutText(event.prompt, 8_000) } : {}) }])
         this.afterSubagentChange()
         if (!nativeSubagentsAllowed(this.config.policy)) void this.blockSubagent(event.subagentId)
         return
@@ -748,14 +749,14 @@ export class ActiveSession {
         this.commit([{ type: 'subagent.usage', subagentId: event.subagentId, usage: this.subagentUsage(event.usage), ...(event.toolUses !== undefined ? { toolUses: event.toolUses } : {}), ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}), ...(event.consumed ? { consumed: event.consumed } : {}), ...(event.context ? { context: event.context } : {}) }])
         return
       case 'subagent.result':
-        this.commit([{ type: 'subagent.result', subagentId: event.subagentId, summary: event.summary.slice(0, 4_096) }])
+        this.commit([{ type: 'subagent.result', subagentId: event.subagentId, summary: cutText(event.summary, 4_096) }])
         return
       case 'roster':
         this.roster = [...event.liveSubagentIds]
         this.afterSubagentChange()
         return
       case 'diagnostic':
-        this.commit([{ type: 'provider.diagnostic', level: event.level, code: event.code, message: event.message.slice(0, 2_000) }])
+        this.commit([{ type: 'provider.diagnostic', level: event.level, code: event.code, message: cutText(event.message, 2_000) }])
         return
       case 'rate-limit':
         // One report per provider request: only a change is news.
@@ -930,7 +931,7 @@ export class ActiveSession {
 
   delegatedStarted(child: { subagentId: string; description: string; agentType: string; prompt: string; driver: string; model: string }): void {
     this.assertOpen()
-    this.commit([{ type: 'subagent.started', subagentId: child.subagentId, parentId: null, kind: 'background', agentType: child.agentType, description: child.description, prompt: child.prompt.slice(0, 8_000), delegated: { driver: child.driver, model: child.model } }])
+    this.commit([{ type: 'subagent.started', subagentId: child.subagentId, parentId: null, kind: 'background', agentType: child.agentType, description: child.description, prompt: cutText(child.prompt, 8_000), delegated: { driver: child.driver, model: child.model } }])
     this.afterSubagentChange()
   }
 
@@ -954,7 +955,7 @@ export class ActiveSession {
     this.commit([
       ...this.output.drainSubagent(subagentId),
       ...(outcome.usage ? [{ type: 'subagent.usage' as const, subagentId, usage: outcome.usage, billing: 'separate' as const }] : []),
-      ...(result ? [{ type: 'subagent.result' as const, subagentId, summary: result.slice(0, 4_096) }] : []),
+      ...(result ? [{ type: 'subagent.result' as const, subagentId, summary: cutText(result, 4_096) }] : []),
       { type: 'subagent.phase', subagentId, phase, ...(outcome.reason ? { reason: outcome.reason } : {}) },
     ])
     if (!outcome.collected && (result || phase !== 'idle')) {

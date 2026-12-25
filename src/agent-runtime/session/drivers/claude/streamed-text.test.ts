@@ -19,7 +19,7 @@ function stream(text: StreamedText, id: string, ...pieces: string[]): DriverEven
   return pieces.flatMap((piece) => text.grow(piece))
 }
 
-const out = (messageId: string, delta: string, ended?: true) => ({ kind: 'turn.output', channel: 'text', delta, messageId, ...(ended ? { ended } : {}) })
+const out = (messageId: string, delta: string, ended?: true | 'cut') => ({ kind: 'turn.output', channel: 'text', delta, messageId, ...(ended ? { ended } : {}) })
 
 describe('the text of a streamed message', () => {
   it('goes out piece by piece, and only its end is said when it arrives whole', () => {
@@ -122,38 +122,38 @@ describe('a text that was cut', () => {
     expect(seen(events)).toEqual([['a', 'It opens at nine and closes at six.']])
   })
 
-  it('is complete when the CLI gives up and closes it under an id of its own', () => {
+  it('ends there when the CLI gives up and closes it under an id of its own', () => {
     const text = new StreamedText()
     stream(text, 'a', 'It opens ')
-    expect(text.whole('cut_a', 'It opens ')).toEqual([out('a', '', true)])
+    expect(text.whole('cut_a', 'It opens ', 'cut')).toEqual([out('a', '', 'cut')])
     expect(text.whole('error', 'API Error: 529 Overloaded.')).toEqual([out('error', 'API Error: 529 Overloaded.', true)])
   })
 
-  it('is complete when the new answer says less', () => {
+  it('ends there when the new answer says less', () => {
     const text = new StreamedText()
     stream(text, 'a', 'It opens at nine')
-    expect([...stream(text, 'b', 'It opens'), ...text.whole('b', 'It opens')]).toEqual([out('a', '', true)])
+    expect([...stream(text, 'b', 'It opens'), ...text.whole('b', 'It opens')]).toEqual([out('a', '', 'cut')])
     expect(stream(text, 'c', 'It opens at ten.')).toEqual([out('c', 'It opens at ten.')])
   })
 
-  it('is complete when the new answer goes on with a note or a call', () => {
+  it('ends there when the new answer goes on with a note or a call', () => {
     const streamed = new StreamedText()
     stream(streamed, 'a', 'It opens ')
     streamed.begin('b')
-    expect(streamed.settle()).toEqual([out('a', '', true)])
+    expect(streamed.settle()).toEqual([out('a', '', 'cut')])
     expect(streamed.settle()).toEqual([])
     expect(streamed.grow('It opens at nine.')).toEqual([out('b', 'It opens at nine.')])
 
     const whole = new StreamedText()
     stream(whole, 'a', 'It opens ')
-    expect(whole.settle('b')).toEqual([out('a', '', true)])
+    expect(whole.settle('b')).toEqual([out('a', '', 'cut')])
     expect(whole.whole('b', 'It opens at nine.')).toEqual([out('b', 'It opens at nine.', true)])
   })
 
   it('is not over because of the blanks before what comes next', () => {
     const text = new StreamedText()
     const events = [...stream(text, 'a', 'It opens '), ...stream(text, 'b', '\n', '\n'), ...stream(text, 'c', '\n'), ...text.settle()]
-    expect(events).toEqual([out('a', 'It opens '), out('a', '', true)])
+    expect(events).toEqual([out('a', 'It opens '), out('a', '', 'cut')])
 
     const again = new StreamedText()
     expect([...stream(again, 'a', '\nIt opens '), ...stream(again, 'b', '\n', 'It opens at'), ...stream(again, 'c', '\n', '\n', 'It closes at six.')])

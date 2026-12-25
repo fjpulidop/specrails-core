@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { redactSecrets } from '../../../shared/secret-redaction.js'
+import { redactCutText, redactSecrets } from '../../../shared/secret-redaction.js'
 import type { SessionEventBody } from '../domain/events.js'
 import { OutputBuffer, type OutputDelta } from './output-buffer.js'
 
@@ -143,7 +143,24 @@ describe('secrets', () => {
     ['a key that is cut for good', ['The key is sk-proj-abcdef', 'ghij12'], ['The key is ', '[REDACTED]']],
   ])('%s never goes out in parts', (_name, pieces, expected) => {
     expect(written(pieces)).toEqual(expected)
-    expect(expected.join('')).toBe(redactSecrets(pieces.join('')))
+    expect(expected.join('')).toBe(redactCutText(pieces.join('')))
+  })
+
+  it.each<[string, (buffer: OutputBuffer) => SessionEventBody[]]>([
+    ['its driver says so', (buffer) => { buffer.add(text('', 'a'), 'cut'); return buffer.flush() }],
+    ['another message begins', (buffer) => { buffer.add(text('Again', 'b')); return buffer.flush() }],
+    ['its turn ends', (buffer) => buffer.drainTurn('t1')],
+    ['the rest of it does not fit', (buffer) => { buffer.add(text('3'.repeat(100), 'a')); buffer.add(text('', 'a'), true); return buffer.flush() }],
+  ])('hides the beginning of one at the end of a text that was cut: %s', (_name, end) => {
+    const buffer = new OutputBuffer({ flushChars: 1_000, turnCap: 100, subagentCap: 0 })
+    buffer.add(text('It is sk-proj-abcdef12', 'a'))
+    expect(end(buffer)).toEqual([text('It is [REDACTED]', 'a')])
+  })
+
+  it('hides nothing at the end of a text that is complete', () => {
+    const buffer = new OutputBuffer()
+    buffer.add(text('git checkout sk-login-2024', 'a'), true)
+    expect(deltas(buffer.flush()).map(redactSecrets)).toEqual(['git checkout sk-login-2024'])
   })
 })
 

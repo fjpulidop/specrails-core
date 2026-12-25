@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
+import { cutText } from '../../../../shared/secret-redaction.js'
 import type { DriverDescriptor } from '../../domain/types.js'
 import type { CloseReason, DriverEventSink, DriverFactory, DriverInput, DriverOpenSpec, DriverSession } from '../../ports.js'
 import { spawnResidentProcess, type ProcessSpawner, type ProviderProcess } from '../common/process.js'
@@ -137,7 +138,7 @@ export class ClaudeDriverFactory implements DriverFactory {
           if (closed) return
           let frame: Record<string, unknown>
           try { frame = JSON.parse(line) as Record<string, unknown> } catch {
-            sink({ kind: 'diagnostic', level: 'warning', code: 'provider.unparseable', message: line.slice(0, 500) })
+            sink({ kind: 'diagnostic', level: 'warning', code: 'provider.unparseable', message: cutText(line, 500) })
             return
           }
           for (const event of translator.translate(frame)) sink(event)

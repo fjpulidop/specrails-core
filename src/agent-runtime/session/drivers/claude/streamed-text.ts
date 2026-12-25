@@ -67,20 +67,22 @@ export class StreamedText {
     return this.send(current, current.streamed.slice(cut.streamed.length))
   }
 
-  /** A text of a message arrived whole. */
-  whole(id: string, text: string): DriverEvent[] {
+  /** A text of a message arrived whole, or as far as it came when the CLI says that it was cut. */
+  whole(id: string, text: string, ended: true | 'cut' = true): DriverEvent[] {
     const message = this.messages.get(id) ?? { id, messageId: null, streamed: '' }
     this.messages.set(id, message)
     const { streamed } = message
     const cut = this.leaveCut(message)
     message.streamed = ''
-    const known = cut && (after(text, cut.streamed) ?? (after(cut.streamed, text) === null ? null : ''))
-    if (cut && known !== null) {
-      message.messageId = cut.messageId
-      return this.send(message, known, true)
+    if (cut) {
+      const more = after(text, cut.streamed)
+      if (more !== null || after(cut.streamed, text) !== null) {
+        message.messageId = cut.messageId
+        return this.send(message, more ?? '', more === null ? 'cut' : ended)
+      }
     }
     const rest = after(text, streamed)
-    if (rest !== null) return this.send(message, rest, true)
+    if (rest !== null) return this.send(message, rest, ended)
     const ahead = after(streamed, text)
     if (ahead !== null) {
       message.streamed = ahead
@@ -90,14 +92,14 @@ export class StreamedText {
     message.messageId = null
     return [
       { kind: 'diagnostic', level: 'info', code: 'provider.text-changed', message: 'Claude Code changed a message after streaming it (a MessageDisplay hook does that): its messages are shown when they are whole from now on' },
-      ...this.send(message, text, true),
+      ...this.send(message, text, ended),
     ]
   }
 
   /** Message `id` goes on with something else, a note or a call: the text that was cut before it is not said again. */
   settle(id = this.current?.id): DriverEvent[] {
     const cut = this.leaveCut(id === undefined ? undefined : this.messages.get(id))
-    return cut ? this.send(cut, '', true) : []
+    return cut ? this.send(cut, '', 'cut') : []
   }
 
   /** The text that was cut before `message`, for the last time. A fallback that does not stream does not begin a message either. */
@@ -112,7 +114,7 @@ export class StreamedText {
     return cut
   }
 
-  private send(message: Message, delta: string, ended?: true): DriverEvent[] {
+  private send(message: Message, delta: string, ended?: true | 'cut'): DriverEvent[] {
     message.messageId ??= this.freeId(message.id)
     return [{ kind: 'turn.output', channel: 'text', delta, messageId: message.messageId, ...(ended ? { ended } : {}) }]
   }

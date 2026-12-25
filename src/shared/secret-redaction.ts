@@ -76,11 +76,6 @@ const KNOWN_FORMATS: RegExp[] = [
   /\beyJ[A-Za-z0-9_-]{8,4096}\.eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}/g,
 ]
 
-/** A key of those formats that the text ends in the middle of (a turn that was stopped, an output that was truncated). */
-const CUT_KEY = /\b(?:sk-|gh[pousr]_|github_pat_|glpat-|npm_|AIza)(?=[A-Za-z0-9_-]{0,512}\d)[A-Za-z0-9_-]{8,512}$/
-/** Longer than any key `CUT_KEY` finds, so that only the end of a text is searched for it. */
-const CUT_KEY_WINDOW = 600
-
 // Agents write Markdown: in the patterns that follow, the `**` that closes a name in bold and the backticks around
 // code are not the value. A backtick between two word characters is.
 const TICK_INSIDE = String.raw`(?<=\w)\x60(?=\w)`
@@ -216,8 +211,6 @@ export function redactSecrets(text: string): string {
   if (text.length === 0) return text
   let result = redactPem(text)
   for (const pattern of KNOWN_FORMATS) result = result.replace(pattern, REDACTED)
-  const last = Math.max(0, result.length - CUT_KEY_WINDOW)
-  result = result.slice(0, last) + result.slice(last).replace(CUT_KEY, REDACTED)
   result = result.replace(AUTHORIZATION_HEADER, (match, prefix: string, scheme: string | undefined, at: number, whole: string) =>
     closesName(whole, at, at + prefix.length - 1) ? match : `${prefix}${scheme ?? ''}${REDACTED}`)
   result = result.replace(BEARER, (_match, prefix: string) => `${prefix}${REDACTED}`)
@@ -225,6 +218,37 @@ export function redactSecrets(text: string): string {
   result = result.replace(SECRET_FLAG, (match, lead: string, flag: string, separator: string, value: string, _ticks, at: number, whole: string) =>
     closesName(whole, at + lead.length, at + match.length - value.length) ? match : `${lead}${flag}${separator}${replaceValue(value)}`)
   return redactAssignments(result)
+}
+
+/** A key of a known format without its end. */
+const CUT_KEY = /\b(?:sk-|gh[pousr]_|github_pat_|glpat-|npm_|AIza)(?=[A-Za-z0-9_-]{0,512}\d)[A-Za-z0-9_-]{8,512}$/
+/** The password of a URL without the `@` after it. A port is not one. */
+const CUT_PASSWORD = /\b([a-z][a-z0-9+.-]{0,20}:\/\/[^\s:/@]{1,256}:)(?!\d{1,5}\W*$)[^\s/@]{1,256}$/i
+/** What ends a value in quotes or backticks. */
+const CLOSINGS = ['"', "'", '`', '``', '```']
+/** Longer than a value and its name: nothing before it is part of a secret that is open at the end. */
+const CUT_WINDOW = 4_400
+
+/**
+ * `redactSecrets` for a text that was cut, which may end in the middle of a secret: a key without its last characters, a
+ * password without what closes it. In a text that is whole those are a branch called `sk-login-2024` and an apostrophe,
+ * so only who cuts a text can tell.
+ */
+export function redactCutText(text: string): string {
+  const redacted = redactSecrets(text)
+  const from = Math.max(redacted.lastIndexOf('\n') + 1, redacted.length - CUT_WINDOW)
+  const end = redacted.slice(from).replace(CUT_KEY, REDACTED).replace(CUT_PASSWORD, `$1${REDACTED}`)
+  const open = redactSecrets(end)
+  for (const closing of CLOSINGS) {
+    const closed = redactSecrets(end + closing)
+    if (closed !== open + closing && closed.endsWith(closing)) return redacted.slice(0, from) + closed
+  }
+  return redacted.slice(0, from) + end
+}
+
+/** The first `limit` characters of a text, redacted when there is more: only here is it known that they are cut. */
+export function cutText(text: string, limit: number): string {
+  return text.length > limit ? redactCutText(text.slice(0, limit)) : text
 }
 
 /**

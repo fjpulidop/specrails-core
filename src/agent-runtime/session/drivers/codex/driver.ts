@@ -1,3 +1,4 @@
+import { cutText } from '../../../../shared/secret-redaction.js'
 import type { DriverDescriptor } from '../../domain/types.js'
 import type { CloseReason, DriverEventSink, DriverFactory, DriverInput, DriverOpenSpec, DriverSession } from '../../ports.js'
 import { spawnResidentProcess, type ProcessSpawner, type ProviderProcess } from '../common/process.js'
@@ -138,7 +139,7 @@ export class CodexDriverFactory implements DriverFactory {
           if (ended) return
           let frame: Record<string, unknown>
           try { frame = JSON.parse(line) as Record<string, unknown> } catch {
-            sink({ kind: 'diagnostic', level: 'warning', code: 'provider.unparseable', message: line.slice(0, 500) })
+            sink({ kind: 'diagnostic', level: 'warning', code: 'provider.unparseable', message: cutText(line, 500) })
             return
           }
           peer?.receive(frame)

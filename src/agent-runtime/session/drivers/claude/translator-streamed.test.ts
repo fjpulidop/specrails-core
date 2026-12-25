@@ -154,6 +154,7 @@ describe('an answer that is cut', () => {
       result({ is_error: true, result: 'API Error: 529 Overloaded.' }),
     ])
     expect(said(events)).toEqual({ a: 'The guide says ', '0ed2da44': 'API Error: 529 Overloaded.' })
+    expect(of(events, 'turn.output').map(({ ended }) => ended).filter(Boolean)).toEqual(['cut', true])
     expect(of(events, 'turn.completed')[0]).toMatchObject({ status: 'failed' })
   })
 
@@ -166,7 +167,18 @@ describe('an answer that is cut', () => {
       result({ subtype: 'error_during_execution', is_error: true }),
     ], translator))
     expect(said(events)).toEqual({ a: 'One two ' })
+    expect(of(events, 'turn.output').map(({ ended }) => ended).filter(Boolean)).toEqual(['cut'])
     expect(of(events, 'turn.completed')[0]).toMatchObject({ status: 'stopped' })
+  })
+
+  it('says of a sub-agent too that its text was left in the middle', () => {
+    const events = translate([
+      INIT, whole('a', { type: 'tool_use', id: 'toolu_a', name: 'Agent', input: { prompt: 'Read it.' } }),
+      { type: 'system', subtype: 'task_started', task_id: 't1', tool_use_id: 'toolu_a', description: 'Reads', task_type: 'local_agent', session_id: 's' },
+      whole('b', { type: 'text', text: 'It opens at nine.' }, { parent_tool_use_id: 'toolu_a' }),
+      whole('c', { type: 'text', text: 'It clo' }, { parent_tool_use_id: 'toolu_a', aborted: true }),
+    ])
+    expect(of(events, 'subagent.output').map(({ delta, ended }) => [delta, ended])).toEqual([['It opens at nine.', true], ['It clo', 'cut']])
   })
 
   it('stays, apart from the message that takes its place', () => {
