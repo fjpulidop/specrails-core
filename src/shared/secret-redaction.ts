@@ -222,8 +222,8 @@ export function redactSecrets(text: string): string {
 
 /** A key of a known format without its end. */
 const CUT_KEY = /\b(?:sk-|gh[pousr]_|github_pat_|glpat-|npm_|AIza)(?=[A-Za-z0-9_-]{0,512}\d)[A-Za-z0-9_-]{8,512}$/
-/** The password of a URL without the `@` after it. A port is not one. */
-const CUT_PASSWORD = /\b([a-z][a-z0-9+.-]{0,20}:\/\/[^\s:/@]{1,256}:)(?!\d{1,5}\W*$)[^\s/@]{1,256}$/i
+/** The password of a URL without the `@` after it. A few digits after `localhost` or a name with a dot are a port. */
+const CUT_PASSWORD = /\b([a-z][a-z0-9+.-]{0,20}:\/\/(?!(?:localhost|[^\s:/@.]{1,128}\.[^\s:/@]{1,128}):\d{1,5}\W*$)[^\s:/@]{1,256}:)[^\s/@]{1,256}$/i
 /** What ends a value in quotes or backticks. */
 const CLOSINGS = ['"', "'", '`', '``', '```']
 /** Longer than a value and its name: nothing before it is part of a secret that is open at the end. */

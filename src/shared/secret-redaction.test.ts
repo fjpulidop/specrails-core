@@ -131,6 +131,7 @@ describe('a text that was cut', () => {
     ['a value in three backticks', 'password: ```a1;b2 c', 'password: ```[REDACTED]```'],
     ['the value of a flag', "tool --password 'a1;b2 c", "tool --password '[REDACTED]'"],
     ['the password of a URL', 'It is postgres://admin:S3cret-Pass', 'It is postgres://admin:[REDACTED]'],
+    ['a password of digits', 'It is postgres://admin:12345', 'It is postgres://admin:[REDACTED]'],
     ['a value after others', "a='b' token='$TOKEN' password=\"it's c", "a='b' token='$TOKEN' password=\"[REDACTED]\""],
   ])('does not end with the beginning of %s', (_name, text, expected) => {
     expect(redactCutText(text)).toBe(expected)
@@ -141,6 +142,7 @@ describe('a text that was cut', () => {
     'Forgot the password',
     'It opens at http://localhost:3000',
     'It opens at http://localhost:3000.',
+    'It opens at https://shop.example.com:8080',
     'It is in https://example.com/docs:a',
     'Use `password:` and `the',
     "split('password='",

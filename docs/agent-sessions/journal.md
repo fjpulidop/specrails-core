@@ -135,9 +135,10 @@ of the last 50 ms: a host that is killed loses it.
 knows: the output of a call that is longer than its limit, an answer that was
 stopped, that failed or that its provider left in the middle (`redactCutText`,
 `cutText`). Only there is the open end redacted too: a key of a known format
-without its last characters, a password in a URL without the `@` after it, all of
-a value in quotes that do not close. At the end of a complete text those are a
-branch called `sk-login-2024` and an apostrophe.
+without its last characters, a password in a URL without the `@` after it (a few
+digits after `localhost` or a name with a dot are a port), all of a value in
+quotes that do not close. At the end of a complete text those are a branch called
+`sk-login-2024` and an apostrophe.
 
 **Trade-offs.** The rules prefer redacting too much over leaking: a value after
 a secret-like name is replaced even when it is code (`token = readToken()`

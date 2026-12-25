@@ -178,6 +178,7 @@ describe('a silence', () => {
     ['a key', ['It is sk-proj-abc', 'defghij1234567890KLMNOP', ' ok'], ['It is ', '[REDACTED] ', 'ok']],
     ['a key that begins like a word', ['It is s', 'k-proj-abcdefghij1234567890 ok'], ['It is ', 's', '[REDACTED] ', 'ok']],
     ['the password of a URL', ['postgres://admin', ':S3cret', '@db/shop', ' ok'], ['postgres://admin', ':[REDACTED]@db/shop ', 'ok']],
+    ['a password that begins like a port', ['postgres://admin', ':12345', '6789@db/shop', ' ok'], ['postgres://admin', ':[REDACTED]@db/shop ', 'ok']],
     ['a private key', ['-----BEGIN', ' PRIVATE KEY-----\n', 'MIIabc\n', '-----END PRIVATE KEY-----\n', 'ok'], ['-----BEGIN', '[REDACTED]\n', 'ok']],
   ])('never shows a part of %s', (_name, pieces, expected) => {
     const buffer = new OutputBuffer()
