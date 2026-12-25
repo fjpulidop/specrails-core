@@ -42,10 +42,11 @@ a commit proportional to what it changed:
 - **Bounded snapshot.** The snapshot keeps every running sub-agent and the
   `policy.limits.subagentHistory` (default 100, 0–10000) most recently
   finished ones, plus any an interruption notice still names and the ancestors
-  of every kept node. Older finished sub-agents leave the snapshot; their
-  events stay in the journal. Pruning is part of the fold, so a snapshot plus
-  the events after it gives exactly the state of the whole log. A sub-agent a
-  provider restarts after it left the snapshot reappears as a new node.
+  of every kept node. Older finished sub-agents leave the snapshot when another
+  one finishes or a turn starts; their events stay in the journal. Pruning is
+  part of the fold, so a snapshot plus the events after it gives exactly the
+  state of the whole log. A sub-agent a provider restarts after it left the
+  snapshot reappears as a new node.
 - **Incremental redaction.** The fold keeps unchanged parts of the snapshot as
   the same objects, so only the sub-agents and open turn a batch touched are
   redacted again. The result is identical to a full redaction; a snapshot read

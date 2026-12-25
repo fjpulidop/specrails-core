@@ -235,12 +235,13 @@ export function applyEvent(state: SessionSnapshot, event: SessionEvent): Session
 
     case 'turn.started':
       if (state.openTurn) throw new SessionError('illegal_transition', `Turn ${state.openTurn.turnId} is still running`, { turnId: event.turnId })
-      return {
+      // Every piece of the turn's text commits the snapshot: a journal from before the limit does not carry all of them through it.
+      return pruneSubagents({
         ...state,
         openTurn: { turnId: event.turnId, origin: event.origin, inputIds: [...event.inputIds], startedAt: event.at, text: '' },
         turns: [...state.turns, { turnId: event.turnId, origin: event.origin, status: 'running' as const, startedAt: event.at, endedAt: null, usage: null }].slice(-SNAPSHOT_TURN_HISTORY),
         turnCount: state.turnCount + 1,
-      }
+      })
     case 'turn.output': {
       const turn = requireOpenTurn(state, event.turnId)
       return event.channel === 'text' ? { ...state, openTurn: { ...turn, text: turn.text + event.delta } } : state
