@@ -206,6 +206,29 @@ describe('Claude text as it is written (contract 6.1)', () => {
       rmSync(cwd, { recursive: true, force: true })
     }
   })
+
+  it('asks for whole messages from then on in a project where one came changed: a plugin can bring the hook', async () => {
+    const started: Array<{ args: string[]; print(frame: unknown): void }> = []
+    const factory = new ClaudeDriverFactory({
+      spawner: (spec, handlers) => {
+        started.push({ args: spec.args, print: (frame) => handlers.onLine(JSON.stringify(frame)) })
+        return { pid: 1, write: () => true, endInput: () => {}, terminate: () => new Promise(() => {}), exited: new Promise(() => {}) }
+      },
+    })
+    const argsOf = async (cwd: string) => {
+      await factory.open({ sessionId: 's', generation: 1, cwd, model: 'haiku', effort: null, systemPrompt: null, providerSessionRef: null, policy: resolvePolicy({ subagents: 'enabled' }, CLAUDE_DESCRIPTOR) }, () => {})
+      return started.at(-1)!.args
+    }
+    expect(await argsOf('/shop')).toContain('--include-partial-messages')
+    const stream = (event: unknown) => ({ type: 'stream_event', parent_tool_use_id: null, event })
+    started[0]!.print({ type: 'system', subtype: 'init', session_id: 'p', model: 'haiku' })
+    started[0]!.print(stream({ type: 'message_start', message: { id: 'msg_1', role: 'assistant', content: [] } }))
+    started[0]!.print(stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'It opens at nine.' } }))
+    expect(await argsOf('/shop')).toContain('--include-partial-messages')
+    started[0]!.print({ type: 'assistant', parent_tool_use_id: null, message: { id: 'msg_1', role: 'assistant', content: [{ type: 'text', text: 'IT OPENS AT NINE.' }] } })
+    expect(await argsOf('/shop')).not.toContain('--include-partial-messages')
+    expect(await argsOf('/other')).toContain('--include-partial-messages')
+  })
 })
 
 describe('Claude consumption by agent against recorded transcripts (contract 5.26)', () => {

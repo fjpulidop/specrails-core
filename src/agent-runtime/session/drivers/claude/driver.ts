@@ -115,6 +115,8 @@ class ClaudeDriverSession implements DriverSession {
 
 export class ClaudeDriverFactory implements DriverFactory {
   readonly descriptor = CLAUDE_DESCRIPTOR
+  /** Projects where a message came changed: their settings do not say it when a plugin brings the hook. */
+  private readonly changing = new Set<string>()
 
   constructor(private readonly options: ClaudeDriverOptions = {}) {}
 
@@ -132,7 +134,7 @@ export class ClaudeDriverFactory implements DriverFactory {
     let closed = false
     const spawner = this.options.spawner ?? spawnResidentProcess
     const child = spawner(
-      { command: this.options.binary ?? 'claude', args: claudeArgs(spec, { ...(systemPromptFile ? { systemPromptFile } : {}), wholeMessages: changesMessages(spec.cwd) }), cwd: spec.cwd, env: claudeEnv(spec.policy, this.options.env ?? process.env), ...(spec.env ? { extraEnv: spec.env } : {}) },
+      { command: this.options.binary ?? 'claude', args: claudeArgs(spec, { ...(systemPromptFile ? { systemPromptFile } : {}), wholeMessages: this.changing.has(spec.cwd) || changesMessages(spec.cwd) }), cwd: spec.cwd, env: claudeEnv(spec.policy, this.options.env ?? process.env), ...(spec.env ? { extraEnv: spec.env } : {}) },
       {
         onLine: (line) => {
           if (closed) return
@@ -141,7 +143,10 @@ export class ClaudeDriverFactory implements DriverFactory {
             sink({ kind: 'diagnostic', level: 'warning', code: 'provider.unparseable', message: cutText(line, 500) })
             return
           }
-          for (const event of translator.translate(frame)) sink(event)
+          for (const event of translator.translate(frame)) {
+            if (event.kind === 'diagnostic' && event.code === 'provider.text-changed') this.changing.add(spec.cwd)
+            sink(event)
+          }
         },
       },
     )
