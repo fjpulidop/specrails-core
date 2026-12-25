@@ -151,6 +151,32 @@ function seeded(seed: number): (below: number) => number {
   }
 }
 
+describe('the first line of a private key', () => {
+  const BEGIN = '-----BEGIN PRIVATE KEY-----'
+  const END = '-----END PRIVATE KEY-----'
+  const LINE = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC'.repeat(2)
+  const PROSE = 'Keep that file out of the repository, and give the server its path in the settings. '
+
+  it.each([
+    ['its file', [BEGIN, LINE, LINE, LINE, LINE, END].join('\n')],
+    ['its file without the end', [BEGIN, LINE, LINE, LINE, LINE].join('\n')],
+    ['one with headers', [BEGIN, 'Proc-Type: 4,ENCRYPTED', 'DEK-Info: DES-EDE3-CBC,0123456789ABCDEF', '', LINE, LINE, LINE, END].join('\n')],
+    ['a script', [BEGIN, LINE, LINE, LINE, END].map((line) => `echo "${line}" >> /etc/shop/tls/private.pem`).join('\n')],
+    ['a list', [BEGIN, LINE, LINE, LINE, END].map((line, index) => `${index + 1}. \`${line}\``).join('\n')],
+  ])('takes with it the key that comes after it in %s', (_name, text) => {
+    expect(redactSecrets(text)).not.toContain(LINE)
+    expect(redactWhileWritten(text, (at) => Math.min(at + 7, text.length)).join('')).toBe(redactSecrets(text))
+  })
+
+  it('takes nothing with it when a text only names it, and holds back no more than tells so', () => {
+    const text = `The file begins with \`${BEGIN}\`. ${PROSE.repeat(4)}It ends with \`${END}\`.`
+    expect(redactSecrets(text)).toBe(text.replace(BEGIN, '[REDACTED]'))
+    expect(redactWhileWritten(text, (at) => Math.min(at + 7, text.length)).join('')).toBe(redactSecrets(text))
+    expect(redactableLength(text.slice(0, 150))).toBe('The file begins with '.length)
+    expect(redactableLength(text.slice(0, 300))).toBeGreaterThan(290)
+  })
+})
+
 describe('redactableLength', () => {
   const PEM = '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1 c2\nGHIJ3k==\n-----END RSA PRIVATE KEY-----'
 
@@ -189,6 +215,7 @@ describe('redactableLength', () => {
       GHP, 'sk-proj-abcdefghij1234567890KLMNOP', 'AKIAABCDEFGHIJKLMNOP', 'hunter2', 'pa55wörd', '密码是', PEM, '-----BEGIN PRIVATE KEY-----',
       '-----END PRIVATE KEY-----', '-----BEGIN ', 'postgres://user:pa55@db/x', 'password', 'token', 'Authorization', 'Proxy-Authorization',
       'Bearer', 'Basic', '--token', '-secret', 'api_key', 'note', '$TOKEN', '[REDACTED]', 'the', 'canción', '你好世界', '👩‍💻', '\u00a0', '3.14',
+      'It opens at nine and closes at six, and never on a Sunday. '.repeat(2), 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC'.repeat(2),
     ]
     const glue = [' ', ' ', ' ', ' ', '  ', '\n', '\r\n', '\t', ': ', ':', '=', ' = ', '"', "'", '`', ',', ';', '.', '-', '/', '(', ')', '|', '**', ':** ', '         ']
     for (let seed = 1; seed <= 4_000; seed++) {

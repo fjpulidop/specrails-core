@@ -114,10 +114,11 @@ sent, so an idempotent retry of the same input still matches.
   `ghu_`/`ghs_`/`ghr_…`, `github_pat_…`, `glpat-…`, `npm_…`, `xox[abeoprs]-…`,
   `xapp-…`, `AKIA…`/`ASIA…`, `AIza…`, JSON Web Tokens) and
   `-----BEGIN … PRIVATE KEY-----` blocks, including a truncated block without
-  its END line. A value may be in quotes or backticks, and its name in bold
-  (`**Password:** …`); a quote that is not closed on its line takes one word. The
-  mark that opens right before a name closes right after it, so what follows
-  `` `password:` `` or `split('token=')` is not a value.
+  its END line. A first line with 200 characters after it and nothing of a key in
+  them is only named, and takes nothing with it. A value may be in quotes or
+  backticks, and its name in bold (`**Password:** …`); a quote that is not closed
+  on its line takes one word. The mark that opens right before a name closes right
+  after it, so what follows `` `password:` `` or `split('token=')` is not a value.
 
 **Text that is being written** is redacted event by event, like everything else,
 so it is cut only where redacting the parts gives the same as redacting the whole

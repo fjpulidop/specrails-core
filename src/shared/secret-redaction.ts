@@ -128,6 +128,10 @@ const AFTER_SCHEME = /[ \t]{1,8}\[REDACTED\]/y
 const KEPT_VALUES = new Set(['', 'true', 'false', 'null', 'undefined', 'none', 'string', 'number', 'boolean', 'unknown', 'any', 'required', 'optional'])
 
 const PEM_BEGIN = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/g
+/** A line of the body of a private key, or what ends it. */
+const PEM_BODY = /[A-Za-z0-9+/=]{32}|-----END /
+/** The body comes right after the first line of a key: one with this much after it and nothing of a body is only named. */
+const PEM_NEAR = 200
 
 function replaceValue(value: string): string {
   const quote = /^(?:["']|`{1,3})/.exec(value)?.[0] ?? ''
@@ -185,8 +189,11 @@ function redactPem(text: string): string {
     const bodyStart = begin + match[0].length
     if (nextEnd !== -1 && nextEnd < bodyStart) nextEnd = text.indexOf('-----END ', bodyStart)
     const endMarker = nextEnd
+    const near = text.slice(bodyStart, bodyStart + PEM_NEAR)
     let stop: number
-    if (endMarker >= 0 && endMarker - bodyStart <= MAX_PEM_BODY) {
+    if (near.length === PEM_NEAR && !PEM_BODY.test(near)) {
+      stop = bodyStart
+    } else if (endMarker >= 0 && endMarker - bodyStart <= MAX_PEM_BODY) {
       const close = text.indexOf('-----', endMarker + 9)
       stop = close >= 0 && close - endMarker <= 60 ? close + 5 : endMarker + 9
     } else {
