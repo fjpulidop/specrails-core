@@ -53,6 +53,21 @@ describe('the text of a streamed message', () => {
     expect(text.whole('a', ' Two.')).toEqual([out('a', '', true)])
   })
 
+  it('begins with its first word: blanks go out in front of it, and not at all when something else comes', () => {
+    const text = new StreamedText()
+    expect(stream(text, 'a', '\n', ' \n', 'It opens', ' ', 'at nine.')).toEqual([out('a', '\n \nIt opens'), out('a', ' '), out('a', 'at nine.')])
+    text.whole('a', 'It opens at nine.')
+    // A call.
+    expect([...text.grow('\n\n'), ...text.settle(), ...text.grow('It closes.')]).toEqual([out('a', 'It closes.')])
+    text.whole('a', 'It closes.')
+    // Another message, and another turn.
+    expect([...text.grow('\n\n'), ...stream(text, 'b', 'It costs 20.')]).toEqual([out('b', 'It costs 20.')])
+    text.whole('b', 'It costs 20.')
+    text.grow('\n\n')
+    text.reset()
+    expect(stream(text, 'c', 'Done.')).toEqual([out('c', 'Done.')])
+  })
+
   it('goes whole when nothing was streamed', () => {
     const text = new StreamedText()
     expect(text.whole('a', 'It opens at nine.')).toEqual([out('a', 'It opens at nine.', true)])
@@ -135,6 +150,16 @@ describe('a text that was cut', () => {
     expect(whole.whole('b', 'It opens at nine.')).toEqual([out('b', 'It opens at nine.', true)])
   })
 
+  it('is not over because of the blanks before what comes next', () => {
+    const text = new StreamedText()
+    const events = [...stream(text, 'a', 'It opens '), ...stream(text, 'b', '\n', '\n'), ...stream(text, 'c', '\n'), ...text.settle()]
+    expect(events).toEqual([out('a', 'It opens '), out('a', '', true)])
+
+    const again = new StreamedText()
+    expect([...stream(again, 'a', '\nIt opens '), ...stream(again, 'b', '\n', 'It opens at'), ...stream(again, 'c', '\n', '\n', 'It closes at six.')])
+      .toEqual([out('a', '\nIt opens '), out('a', 'at'), out('c', '\n\nIt closes at six.')])
+  })
+
   it('is not over because its own message goes on with a call', () => {
     const text = new StreamedText()
     stream(text, 'a', 'It opens ')
@@ -176,10 +201,11 @@ describe('any turn', () => {
       const expected: string[] = []
       let isCut = false
       const answered = (said: string, isWhole: boolean) => {
+        // Blanks are no text: the CLI does not repeat them whole.
+        if (!said.trim()) return
         const last = expected.at(-1)
         if (isCut && last !== undefined && (said.startsWith(last) || last.startsWith(said))) expected[expected.length - 1] = said.length > last.length ? said : last
-        else if (said) expected.push(said)
-        else return
+        else expected.push(said)
         isCut = !isWhole
       }
       for (let answers = 1 + next(4); answers > 0; answers--) {
@@ -203,7 +229,7 @@ describe('any turn', () => {
               events.push(...text.grow(answer.slice(at, at += size)))
             }
           }
-          if (tries === 0) events.push(...text.whole(isStreamed ? id : wholeId, answer))
+          if (tries === 0 && answer.trim()) events.push(...text.whole(isStreamed ? id : wholeId, answer))
           answered(answer.slice(0, length), tries === 0)
         }
       }

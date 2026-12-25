@@ -14,6 +14,7 @@ function after(text: string, start: string): string | null {
  * each part of it goes out once, whatever comes after. Pinned by the recorded
  * transcripts (Claude Code 2.1.356):
  * - a text arrives again whole, in an `assistant` frame, before its block ends;
+ *   one of nothing but blanks does not, because the CLI drops it;
  * - when the connection dies the text stays without its end, and the CLI asks
  *   again: the answer starts over under another id, streamed or only whole. When
  *   it gives up, the cut text arrives whole under an id the CLI makes up;
@@ -26,8 +27,8 @@ export class StreamedText {
   private current: Message | null = null
   /** The message that was cut before it: its text may be said again. */
   private cut: Message | null = null
-  /** How much of the cut text `current` has said again; nothing of `current` is out meanwhile. */
-  private repeated = 0
+  /** What `current` has written and is not out: blanks that no word follows yet, or the cut text said again. */
+  private held = ''
   /** What is streamed is not what the person has to see. */
   private changed = false
 
@@ -37,12 +38,13 @@ export class StreamedText {
     this.usedIds.clear()
     this.current = null
     this.cut = null
+    this.held = ''
   }
 
   /** The provider begins to write a message. An id that comes again is another message. */
   begin(id: string): void {
     if (this.current?.streamed) this.cut = this.current
-    this.repeated = 0
+    this.held = ''
     this.current = { id, messageId: null, streamed: '' }
     this.messages.set(id, this.current)
   }
@@ -51,17 +53,16 @@ export class StreamedText {
   grow(delta: string): DriverEvent[] {
     const { current, cut } = this
     if (!current || this.changed) return []
-    if (!cut) {
+    if (current.streamed) {
       current.streamed += delta
       return this.send(current, delta)
     }
-    if (cut.streamed.startsWith(delta, this.repeated)) {
-      this.repeated += delta.length
-      return []
-    }
+    this.held += delta
+    if (!this.held.trim() || cut?.streamed.startsWith(this.held)) return []
+    current.streamed = this.held
+    this.held = ''
     this.cut = null
-    current.streamed = cut.streamed.slice(0, this.repeated) + delta
-    if (!current.streamed.startsWith(cut.streamed)) return this.send(current, current.streamed)
+    if (!cut || !current.streamed.startsWith(cut.streamed)) return this.send(current, current.streamed)
     current.messageId = cut.messageId
     return this.send(current, current.streamed.slice(cut.streamed.length))
   }
@@ -103,6 +104,7 @@ export class StreamedText {
   private leaveCut(message: Message | undefined): Message | null {
     let { cut } = this
     this.cut = null
+    this.held = ''
     if (message !== this.current) {
       if (this.current?.streamed) cut = this.current
       this.current = null

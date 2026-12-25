@@ -95,6 +95,15 @@ describe('what is taken from a streamed message', () => {
     ])
   })
 
+  it('takes no text of nothing but blanks, which the CLI does not repeat whole', () => {
+    const events = translate([
+      INIT, begin('a'), whole('a', { type: 'thinking', thinking: 'First the guide.' }), open(1, { type: 'text', text: '' }), text(1, '\n'), text(1, '\n'), close(1),
+      open(2, { ...read('toolu_a'), input: {} }), whole('a', read('toolu_a')), close(2), END,
+    ])
+    expect(of(events, 'turn.output', 'turn.tool-input', 'turn.tool').map((event) => (event.kind === 'turn.output' ? event.delta : event.kind)))
+      .toEqual(['First the guide.', 'turn.tool-input', 'turn.tool'])
+  })
+
   it('tells messages apart when the provider gives them no id', () => {
     const unnamed = (frame: Frame, uuid: string): Frame => JSON.parse(JSON.stringify({ ...frame, uuid }).replaceAll('"id":"b",', '')) as Frame
     const events = translate([
