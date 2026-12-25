@@ -1,16 +1,20 @@
 import type { ContextUsage, SubagentPhase, TokenCounts } from '../../domain/types.js'
 import type { DriverEvent } from '../../ports.js'
 import { claudeRateLimit } from '../../../provider-rate-limits.js'
+import { StreamedText } from './streamed-text.js'
 
 /**
  * Anti-corruption layer for Claude Code `--output-format stream-json`.
  * Deterministic and free of I/O: one wire frame in, normalized events out.
- * Behaviour pinned by the recorded transcripts (Claude Code 2.1.285):
+ * Behaviour pinned by the recorded transcripts (Claude Code 2.1.285, and 2.1.356 for `stream_event`):
  * - `command_lifecycle` = per-input receipts; the CLI serializes turns itself;
  * - a turn runs from `system/init` to `result`; turns without a started input
  *   are the CLI's own continuations (result `origin.kind = task-notification`);
  * - sub-agents and their shells are `task_*` frames; their messages carry
- *   `parent_tool_use_id`; the same task id restarts after reporting completion.
+ *   `parent_tool_use_id`; the same task id restarts after reporting completion;
+ * - `stream_event` frames carry the main agent's messages while they are
+ *   written. Only its text and the start of its calls are taken from them:
+ *   notes, calls, usage and sub-agents come from the whole messages.
  */
 type Frame = Record<string, unknown>
 
@@ -24,7 +28,7 @@ const TASK_PHASE: Readonly<Record<string, SubagentPhase>> = Object.freeze({
 /** System subtypes that carry nothing the session model needs. */
 const IGNORED_SYSTEM = new Set(['thinking_tokens', 'task_summary', 'post_turn_summary', 'status', 'hook_response', 'hook_started'])
 // `control_response` acknowledges our interrupt (`still_queued` lists commands that survive it).
-const IGNORED_TYPES = new Set(['stream_event', 'keep_alive', 'control_response'])
+const IGNORED_TYPES = new Set(['keep_alive', 'control_response'])
 
 function str(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined
@@ -86,6 +90,9 @@ export class ClaudeTranslator {
   private readonly subagentModel = new Map<string, string>()
   /** Context window per model, from every `result.modelUsage` seen. */
   private readonly modelWindows = new Map<string, number>()
+  private readonly text = new StreamedText()
+  /** Content blocks seen of each main-agent message of the turn. */
+  private readonly blocks = new Map<string, number>()
 
   /** The driver wrote this input; its receipts and replays belong to us. */
   noteInput(inputId: string): void { this.written.add(inputId) }
@@ -99,6 +106,10 @@ export class ClaudeTranslator {
       case 'system': return this.system(frame)
       case 'command_lifecycle': return this.lifecycle(frame)
       case 'assistant': return this.assistant(frame)
+      case 'stream_event': {
+        const events = this.streamed(frame)
+        return events.length > 0 ? events : [{ kind: 'activity' }]
+      }
       case 'user': return this.user(frame)
       case 'result': return this.result(frame)
       case 'rate_limit_event': {
@@ -123,6 +134,8 @@ export class ClaudeTranslator {
           this.contextTokens = null
           this.messageModel = null
           this.compacted = false
+          this.text.reset()
+          this.blocks.clear()
         }
         this.initModel = str(frame.model) ?? this.initModel
         if (!this.turnOpen) {
@@ -293,20 +306,45 @@ export class ClaudeTranslator {
     return this.taskByToolUse.get(parent)
   }
 
+  /** A piece of the message the main agent is writing. */
+  private streamed(frame: Frame): DriverEvent[] {
+    if (!this.turnOpen || str(frame.parent_tool_use_id)) return []
+    const event = (frame.event ?? {}) as Frame
+    if (event.type === 'message_start') {
+      this.text.begin(str((event.message as Frame | undefined)?.id) ?? str(frame.uuid) ?? 'message')
+      return []
+    }
+    const block = event.content_block as Frame | undefined
+    if (event.type === 'content_block_start' && block?.type === 'tool_use') {
+      const toolUseId = str(block.id)
+      if (!toolUseId || this.toolName.has(toolUseId)) return []
+      const name = str(block.name) ?? 'tool'
+      this.toolName.set(toolUseId, name)
+      return [...this.text.settle(), { kind: 'turn.tool-input', toolUseId, name }]
+    }
+    const piece = event.type === 'content_block_start' ? block : event.type === 'content_block_delta' ? event.delta as Frame | undefined : undefined
+    const text = piece?.type === 'text' || piece?.type === 'text_delta' ? str(piece.text) : undefined
+    return text ? this.text.grow(text) : []
+  }
+
   private assistant(frame: Frame): DriverEvent[] {
     const owner = this.ownerOf(frame)
     if (owner === undefined) return this.unknown('assistant:unattributed-parent')
-    if (owner === null && frame.isSidechain !== true) this.noteContext(frame.message as Frame | undefined)
-    else if (owner !== null) this.noteSubagentRequest(owner, frame.message as Frame | undefined)
-    const content = ((frame.message as Frame | undefined)?.content ?? []) as Frame[]
+    const message = frame.message as Frame | undefined
+    if (owner === null && frame.isSidechain !== true) this.noteContext(message)
+    else if (owner !== null) this.noteSubagentRequest(owner, message)
+    const messageId = str(message?.id) ?? str(frame.uuid) ?? 'message'
+    const content = (message?.content ?? []) as Frame[]
     const events: DriverEvent[] = []
     for (const block of Array.isArray(content) ? content : []) {
+      const position = this.blocks.get(messageId) ?? 0
+      if (owner === null) this.blocks.set(messageId, position + 1)
       if (block.type === 'text' && typeof block.text === 'string' && block.text) {
-        events.push(owner === null
-          ? { kind: 'turn.output', channel: 'text', delta: block.text }
-          : { kind: 'subagent.output', subagentId: owner, channel: 'text', delta: block.text })
+        if (owner === null) events.push(...this.text.whole(messageId, block.text))
+        else events.push({ kind: 'subagent.output', subagentId: owner, channel: 'text', delta: block.text, ended: true })
       } else if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking && owner === null) {
-        events.push({ kind: 'turn.output', channel: 'thinking', delta: block.thinking })
+        // Its place in the message tells a note from the one before it, even with nothing between them.
+        events.push(...this.text.settle(messageId), { kind: 'turn.output', channel: 'thinking', delta: block.thinking, messageId: `${messageId}:${position}`, ended: true })
       } else if (block.type === 'tool_use') {
         const id = str(block.id)
         const name = str(block.name) ?? 'tool'
@@ -314,7 +352,8 @@ export class ClaudeTranslator {
         this.toolOwner.set(id, owner)
         this.toolName.set(id, name)
         const tool = { toolUseId: id, name, phase: 'started' as const, input: block.input }
-        events.push(owner === null ? { kind: 'turn.tool', ...tool } : { kind: 'subagent.output', subagentId: owner, channel: 'tool', tool })
+        if (owner === null) events.push(...this.text.settle(messageId), { kind: 'turn.tool', ...tool })
+        else events.push({ kind: 'subagent.output', subagentId: owner, channel: 'tool', tool })
       }
     }
     return events

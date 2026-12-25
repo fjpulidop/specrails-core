@@ -36,6 +36,8 @@ export interface SessionConfig {
   effort: string | null
   systemPrompt: string | null
   policy: SessionPolicy
+  /** Nobody reads this session while it writes (a delegated sub-agent): each of its texts is one event. */
+  wholeTexts?: boolean
 }
 
 /** What `session.update` can change: configuration, and a request for a fresh provider session. */
@@ -122,11 +124,13 @@ export class ActiveSession {
   /** Inputs written to the live process whose turn has not started yet (they die with it). */
   private readonly inFlightInputs = new Set<string>()
   /**
-   * Text the turn streams around its tool calls arrives as separate messages
-   * with no whitespace between them. `broken` = text was streamed and a tool
-   * call followed, so the next text starts a new paragraph.
+   * The turn's messages, and its text around a tool call, arrive with no
+   * whitespace between them. `broken` = text was streamed and a tool call
+   * followed, so the next text starts a new paragraph.
    */
   private textSegment: 'none' | 'open' | 'broken' = 'none'
+  /** The message the turn's last text belongs to, when the driver tells them apart. */
+  private textMessageId: string | undefined
   private finishedSinceLastTurn = new Set<string>()
   /** Finished delegated sub-agents whose results the agent has not received yet. */
   private readonly delegatedResults = new Map<string, { description: string; status: string; result: string }>()
@@ -161,7 +165,7 @@ export class ActiveSession {
     this.descriptor = deps.factory.descriptor
     this.generation = snapshot.process.generation
     this.timers = new SessionTimers(deps.clock)
-    this.output = new OutputBuffer(deps.outputLimits)
+    this.output = new OutputBuffer(deps.outputLimits, config.wholeTexts)
     this.lastUsedAt = deps.clock.now()
     const ref = snapshot.providerSessionRef
     this.baseline = ref ? deps.journal.baseline(ref) ?? UNKNOWN_BASELINE : FRESH_BASELINE
@@ -273,7 +277,7 @@ export class ActiveSession {
     }
     for (const id of result) {
       if (this.state.subagents[id]?.phase === 'running' || this.state.subagents[id]?.phase === 'idle') {
-        this.commit([{ type: 'subagent.phase', subagentId: id, phase: 'stopped', reason: 'host_request' }, ...this.output.drainSubagent(id)])
+        this.commit([...this.output.drainSubagent(id), { type: 'subagent.phase', subagentId: id, phase: 'stopped', reason: 'host_request' }])
       }
     }
     this.afterSubagentChange()
@@ -297,7 +301,7 @@ export class ActiveSession {
       this.commit([{ type: 'provider.diagnostic', level: 'warning', code: 'provider.stop_failed', message: `${subagentId}: ${(error as Error).message}` }])
     }
     if (this.state.subagents[subagentId]?.phase === 'running') {
-      this.commit([{ type: 'subagent.phase', subagentId, phase: 'stopped', reason: 'policy' }, ...this.output.drainSubagent(subagentId)])
+      this.commit([...this.output.drainSubagent(subagentId), { type: 'subagent.phase', subagentId, phase: 'stopped', reason: 'policy' }])
       this.afterSubagentChange()
     }
   }
@@ -657,6 +661,8 @@ export class ActiveSession {
     this.trackToolInFlight(event)
     this.markActivity()
     switch (event.kind) {
+      case 'activity':
+        return
       case 'process.started':
         if (event.version) this.commit([{ type: 'provider.diagnostic', level: 'info', code: 'provider_version', message: event.version }])
         return
@@ -691,12 +697,18 @@ export class ActiveSession {
         return this.startTurn(event.trigger, event.inputIds)
       case 'turn.output': {
         const turn = this.requireTurn()
-        this.commitBuffered(this.output.add({ type: 'turn.output', turnId: turn.turnId, channel: event.channel, delta: event.channel === 'text' ? this.separateTextSegment(event.delta) : event.delta }))
+        const { channel, messageId, ended } = event
+        const delta = channel === 'text' ? this.separateTextSegment(event.delta, messageId) : event.delta
+        this.commitBuffered(this.output.add({ type: 'turn.output', turnId: turn.turnId, channel, delta, ...(messageId === undefined ? {} : { messageId }) }, ended))
         return
       }
+      case 'turn.tool-input':
+        this.commit([{ type: 'turn.tool-input', turnId: this.requireTurn().turnId, toolUseId: event.toolUseId, name: event.name }])
+        return
       case 'turn.tool': {
         const turn = this.requireTurn()
-        if (this.textSegment === 'open') this.textSegment = 'broken'
+        // A call that ends while a message is being written does not cut the message.
+        if (this.textSegment === 'open' && (event.phase === 'started' || this.textMessageId === undefined)) this.textSegment = 'broken'
         const { kind: _kind, ...tool } = event
         this.commit([{ type: 'turn.tool', turnId: turn.turnId, ...tool }])
         return
@@ -719,15 +731,15 @@ export class ActiveSession {
         // Only work that finished while the agent was not in a turn is news to it (it saw the rest via its own tools).
         if (event.phase !== 'running' && !this.state.openTurn) this.finishedSinceLastTurn.add(event.subagentId)
         this.commit([
-          { type: 'subagent.phase', subagentId: event.subagentId, phase: event.phase, ...(event.reason ? { reason: event.reason } : {}) },
           ...(event.phase === 'running' ? [] : this.output.drainSubagent(event.subagentId)),
+          { type: 'subagent.phase', subagentId: event.subagentId, phase: event.phase, ...(event.reason ? { reason: event.reason } : {}) },
         ])
         if (event.phase !== 'running') this.forgetTools((owner) => owner === event.subagentId)
         this.afterSubagentChange()
         return
       case 'subagent.output':
         if (event.channel === 'text' && event.delta !== undefined) {
-          this.commitBuffered(this.output.add({ type: 'subagent.output', subagentId: event.subagentId, channel: 'text', delta: event.delta }))
+          this.commitBuffered(this.output.add({ type: 'subagent.output', subagentId: event.subagentId, channel: 'text', delta: event.delta }, event.ended))
         } else {
           this.commit([{ type: 'subagent.output', subagentId: event.subagentId, channel: event.channel, ...(event.delta !== undefined ? { delta: event.delta } : {}), ...(event.tool ? { tool: event.tool } : {}) }])
         }
@@ -765,6 +777,7 @@ export class ActiveSession {
     }
     this.finishedSinceLastTurn.clear()
     this.textSegment = 'none'
+    this.textMessageId = undefined
     this.freshAwaitingTurn = false
     for (const id of inputIds) this.inFlightInputs.delete(id)
     if (this.pendingInterrupt?.inputs.some((input) => inputIds.includes(input.inputId))) this.pendingInterrupt = null
@@ -786,12 +799,11 @@ export class ActiveSession {
     const status = reportedStatus === 'stopped' && cut ? 'interrupted' : reportedStatus
     this.freshCutTurnId = null
     // Commit buffered deltas first so a cut turn keeps the partial text it streamed.
-    if (this.output.hasPending()) { this.timers.cancel('flush'); this.commit(this.output.flush()) }
+    this.commitBuffered(this.output.drainTurn(turn.turnId))
     const text = reportedText || (status === 'interrupted' ? this.state.openTurn?.text ?? '' : '')
     const { usage, baselineOption } = this.turnUsage(reported)
     this.commit(
       [
-        ...this.output.drainTurn(turn.turnId),
         { type: 'turn.completed', turnId: turn.turnId, status, text, usage, ...(error ? { error } : {}), ...turnFailure(status, error ?? text), ...(context ? { context: { ...context } } : {}) },
         ...this.completeTurnInputs(turn.inputIds, turn.turnId),
       ],
@@ -924,7 +936,8 @@ export class ActiveSession {
 
   delegatedOutput(subagentId: string, event: { channel: 'text'; delta: string } | { channel: 'tool'; tool: ToolActivity }): void {
     if (this.state.status === 'closed' || this.state.subagents[subagentId]?.phase !== 'running') return
-    if (event.channel === 'text') this.commitBuffered(this.output.add({ type: 'subagent.output', subagentId, channel: 'text', delta: event.delta }))
+    // The child's session gives each of its texts whole.
+    if (event.channel === 'text') this.commitBuffered(this.output.add({ type: 'subagent.output', subagentId, channel: 'text', delta: event.delta }, true))
     else this.commit([{ type: 'subagent.output', subagentId, channel: 'tool', tool: event.tool }])
   }
 
@@ -1121,10 +1134,12 @@ export class ActiveSession {
     return { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason }
   }
 
-  private separateTextSegment(delta: string): string {
-    const separate = this.textSegment === 'broken' && !/^\s*\n/.test(delta)
+  private separateTextSegment(delta: string, messageId: string | undefined): string {
+    if (!delta) return delta
+    const apart = this.textSegment === 'broken' || (this.textSegment === 'open' && messageId !== this.textMessageId)
     this.textSegment = 'open'
-    return separate ? `\n\n${delta}` : delta
+    this.textMessageId = messageId
+    return apart && !/^\s*\n/.test(delta) ? `\n\n${delta}` : delta
   }
 
   private trackToolInFlight(event: DriverEvent): void {
@@ -1231,11 +1246,10 @@ export class ActiveSession {
   /** End whatever was running; used by retire and unexpected exits. */
   private endRunningWork(teardown: Teardown): void {
     // Commit buffered deltas first so the closed turn keeps its partial text.
-    if (this.output.hasPending()) { this.timers.cancel('flush'); this.commit(this.output.flush()) }
+    if (this.state.openTurn) this.commitBuffered(this.output.drainTurn(this.state.openTurn.turnId))
     const bodies: SessionEventBody[] = []
     const turn = this.state.openTurn
     if (turn) {
-      bodies.push(...this.output.drainTurn(turn.turnId))
       bodies.push({ type: 'turn.completed', turnId: turn.turnId, status: teardown.turnStatus, text: turn.text, usage: EMPTY_USAGE, ...(teardown.error ? { error: teardown.error } : {}) })
     }
     for (const node of Object.values(this.state.subagents)) {
@@ -1243,9 +1257,9 @@ export class ActiveSession {
       // provider process and end through their own session (or an explicit stop).
       if (node.delegated) continue
       if (node.phase === 'running' || node.phase === 'idle') {
+        bodies.push(...this.output.drainSubagent(node.subagentId))
         // Idle sub-agents are finished for the provider; only running ones were cut short.
         if (node.phase === 'running') bodies.push({ type: 'subagent.phase', subagentId: node.subagentId, phase: teardown.subagentPhase, reason: teardown.reason })
-        bodies.push(...this.output.drainSubagent(node.subagentId))
       }
     }
     // Inputs held for a fresh provider session never reached this process: they outlive it,
@@ -1314,7 +1328,7 @@ export class ActiveSession {
    */
   private commit(bodies: SessionEventBody[], options?: { baseline: { providerRef: string; value: UsageBaseline } }): void {
     const isDelta = (body: SessionEventBody) => body.type === 'turn.output' || (body.type === 'subagent.output' && body.channel === 'text')
-    const leading = bodies.some((body) => !isDelta(body)) && this.output.hasPending() ? this.output.flush() : []
+    const leading = bodies.some((body) => !isDelta(body)) ? this.output.flush() : []
     if (leading.length > 0) this.timers.cancel('flush')
     const all = [...leading, ...bodies]
     if (all.length === 0) return

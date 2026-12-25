@@ -208,7 +208,8 @@ Every event has `{ type, at }`, where `at` is an ISO-8601 commit time.
 | `input.accepted` | `inputId, delivery, text, attachments?` |
 | `input.state` | `inputId, state: 'queued' \| 'started' \| 'completed' \| 'rejected' \| 'interrupted', turnId?, reason?` |
 | `turn.started` | `turnId, origin: 'user' \| 'subagent' \| 'system', inputIds, trigger?: { subagentIds }` |
-| `turn.output` | `turnId, channel: 'text' \| 'thinking', delta` |
+| `turn.output` | `turnId, channel: 'text' \| 'thinking', delta, messageId?` — what is new of a message while it is written (see [Text as it is written](#text-as-it-is-written)) |
+| `turn.tool-input` | `turnId, toolUseId, name` — the agent is writing this call (see [Text as it is written](#text-as-it-is-written)) |
 | `turn.tool` | `turnId, toolUseId, name, phase: 'started' \| 'completed', input?, output?, isError?` |
 | `turn.image` | `turnId, imageId, path, mimeType, prompt?` — an image the provider generated in the turn, saved by the provider at the absolute local `path` (Codex `imageGeneration`). Image bytes never enter the journal; the host copies the file if it keeps it |
 | `turn.completed` | `turnId, status: 'completed' \| 'failed' \| 'stopped' \| 'interrupted', text, error?, failure?: TurnFailure, usage: Usage, context?: ContextUsage` |
@@ -230,6 +231,36 @@ descriptions at 4,096 characters; a cut string ends with
 snapshot's `subagents` holds running sub-agents and the most recently finished
 ones (`limits.subagentHistory`); a host that needs every sub-agent folds the
 events.
+
+### Text as it is written
+
+The main agent's text comes while the provider writes it (Codex always did;
+Claude since contract 6.1). A `turn.output` carries only what is new, gathered
+for 50 ms, and nothing is sent twice.
+
+- **Whose text it is.** Deltas with the same `messageId` are one text, also with
+  other events between them; another id is another message. The id is the
+  provider's, or that and `#2`, `#3`… when the provider uses one again. It is
+  absent on older Cores and with drivers that do not tell messages apart
+  (executor-backed ones).
+- **Between messages.** The text of a message starts with a blank line when the
+  turn already had text, for hosts that show a turn as one text. Hosts that show
+  each message apart drop it.
+- **Notes and sub-agents.** A `thinking` delta is a whole note with an id of its
+  own (`<message>:<block>`). `subagent.output` gives each text of a sub-agent
+  whole, native or delegated, also when the provider streams it.
+- **What waits.** A delta ends where nothing that follows can change what is
+  redacted of it: after a space, or between two characters that are not ASCII.
+  A word without its end, `password:` without its value or a private key without
+  its END line wait for the rest, for the end of the message, or for the turn to
+  end, whichever way it ends ([secret redaction](journal.md#secret-redaction)).
+- **An answer that is cut.** What was sent is never taken back. When the provider
+  writes the answer again, only what goes on from it is sent, or all of it as
+  another message when it says something else.
+- **Calls.** A call can take long to write (the content of a file).
+  `turn.tool-input` says so once, after the text before it and before its
+  `turn.tool`. The call may never come, when the answer is cut while it is
+  written: it is over with the next text, call or end of the turn. Claude only.
 
 `parentId: null` means the session's main agent. A sub-agent's phase can return
 from `idle` to `running`, because providers restart sub-agents. `subagents.settled`
@@ -472,7 +503,7 @@ With `policy.subagentRuntime.mode = 'delegated'` (initialize advertises
 `capabilities.delegation: 1`), Core launches sub-agents itself:
 
 - `session.delegate` opens a **child session** on the runtime's driver, model and effort. The child has the parent's cwd, env, permissions and MCP servers, and its sub-agents are disabled. It returns the sub-agent id at once. The parent journals `subagent.started` with `delegated: { driver, model }`.
-- The child's text and tools appear in the parent as `subagent.output`. Its final answer becomes `subagent.result`, its spend `subagent.usage` with `billing: 'separate'` (native sub-agents report `'included'`). The child session then closes.
+- The child's text (each one whole, in both sessions) and tools appear in the parent as `subagent.output`. Its final answer becomes `subagent.result`, its spend `subagent.usage` with `billing: 'separate'` (native sub-agents report `'included'`). The child session then closes.
 - `session.waitSubagents` returns finished results; those are never sent to the agent again. Results nobody waited for are delivered to the parent in a `system` turn once its sub-agents settle, for every driver, bounded by `limits.maxSettleHandoffs`.
 - Delegated children outlive the parent's provider process. They end with their own session, an explicit `session.stopSubagents`, or the parent's `session.close`. After a host restart they are recorded as interrupted and their child sessions are closed.
 - At most `subagentRuntime.maxConcurrent` (default 4) run at once; further delegations fail with `limit_reached`.

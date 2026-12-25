@@ -13,6 +13,7 @@ contracts are in [`docs/agent-sessions/`](../../../docs/agent-sessions/architect
 | Usage deltas and estimates | [`domain/usage.ts`](domain/usage.ts) |
 | Interruption notice | [`domain/interruption.ts`](domain/interruption.ts) |
 | Turn and process lifecycle, settlement, limits, teardown | [`application/active-session.ts`](application/active-session.ts) |
+| Gathering, caps and safe cuts of text that is being written | [`application/output-buffer.ts`](application/output-buffer.ts) |
 | Use cases, per-session serialization, resident cap, startup recovery | [`application/session-service.ts`](application/session-service.ts) |
 | Ports | [`ports.ts`](ports.ts) |
 | Providers | [`drivers/`](drivers/README.md) |

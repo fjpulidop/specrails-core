@@ -64,14 +64,23 @@ export type DriverEvent =
   | { kind: 'input.receipt'; inputId: string; state: 'queued' | 'started' | 'completed' | 'rejected'; reason?: string }
   /** `continuation` = the provider started a turn on its own (e.g. after a background sub-agent finished). */
   | { kind: 'turn.started'; trigger: 'input' | 'continuation'; inputIds: string[] }
-  | { kind: 'turn.output'; channel: OutputChannel; delta: string }
+  /**
+   * `messageId`: the provider's message the text belongs to, unique in the turn. `ended`: this text is complete and
+   * nothing of it follows (`delta` may be empty then); until it is said, the application holds back the end of it that
+   * could be part of a secret.
+   */
+  | { kind: 'turn.output'; channel: OutputChannel; delta: string; messageId?: string; ended?: true }
+  /** The provider is writing something that is not shown yet: it counts for the inactivity limits and for nothing else. */
+  | { kind: 'activity' }
+  /** The model began to write a tool call; its `turn.tool` follows when the input is whole. */
+  | { kind: 'turn.tool-input'; toolUseId: string; name: string }
   | ({ kind: 'turn.tool' } & ToolActivity)
   /** The provider generated an image and saved it locally (`path` is absolute). */
   | { kind: 'turn.image'; imageId: string; path: string; mimeType: string; prompt?: string }
   | { kind: 'turn.completed'; status: 'completed' | 'failed' | 'stopped'; text: string; error?: string; usage: ReportedUsage; context?: ContextUsage }
   | { kind: 'subagent.started'; subagentId: string; parentId: string | null; agentKind: SubagentKind; agentType?: string; description: string; prompt?: string }
   | { kind: 'subagent.phase'; subagentId: string; phase: SubagentPhase; reason?: string }
-  | { kind: 'subagent.output'; subagentId: string; channel: 'text' | 'tool'; delta?: string; tool?: ToolActivity }
+  | { kind: 'subagent.output'; subagentId: string; channel: 'text' | 'tool'; delta?: string; ended?: true; tool?: ToolActivity }
   /** Cumulative per-sub-agent usage as reported (the application derives deltas when needed). */
   | { kind: 'subagent.usage'; subagentId: string; usage: ReportedUsage; toolUses?: number; durationMs?: number; consumed?: TokenCounts; context?: ContextUsage }
   | { kind: 'subagent.result'; subagentId: string; summary: string }

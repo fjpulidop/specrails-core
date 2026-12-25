@@ -151,7 +151,7 @@ export class CodexTranslator {
         const itemId = str(params.itemId)
         if (!delta || !itemId || this.completedItems.has(itemId)) return []
         this.streamed.set(itemId, (this.streamed.get(itemId) ?? '') + delta)
-        return [{ kind: 'turn.output', channel: 'text', delta }]
+        return [{ kind: 'turn.output', channel: 'text', delta, messageId: itemId }]
       }
       case 'item/started':
       case 'item/completed':
@@ -271,7 +271,7 @@ export class CodexTranslator {
       const text = str(item.text) ?? ''
       const already = this.streamed.get(id) ?? ''
       const rest = text.startsWith(already) ? text.slice(already.length) : ''
-      if (rest) events.push(owner === null ? { kind: 'turn.output', channel: 'text', delta: rest } : { kind: 'subagent.output', subagentId: owner, channel: 'text', delta: rest })
+      if (text || already) events.push(owner === null ? { kind: 'turn.output', channel: 'text', delta: rest, messageId: id, ended: true } : { kind: 'subagent.output', subagentId: owner, channel: 'text', delta: rest, ended: true })
       if (owner === null) {
         this.rootText = this.rootText ? `${this.rootText}\n\n${text}` : text
         if (item.phase === 'final_answer') this.rootFinal = text

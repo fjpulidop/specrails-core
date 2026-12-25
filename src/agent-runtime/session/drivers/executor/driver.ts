@@ -103,6 +103,8 @@ class ExecutorDriverSession implements DriverSession {
             text += event.text
             this.sink({ kind: 'turn.output', channel: 'text', delta: event.text })
           } else if (event.kind === 'tool-start') {
+            // What was said before a call is complete.
+            this.sink({ kind: 'turn.output', channel: 'text', delta: '', ended: true })
             const id = `tool-${++this.toolSeq}`
             openTools.push(id)
             this.sink({ kind: 'turn.tool', toolUseId: id, name: event.tool ?? 'tool', phase: 'started', ...(event.detail ? { input: event.detail } : {}) })

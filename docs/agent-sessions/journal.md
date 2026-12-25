@@ -61,6 +61,12 @@ a commit proportional to what it changed:
 On a 23-hour mission journal (1,288 sub-agents, 2.4 MB snapshot) a commit
 went from 140–245 ms to 3–6 ms, and the snapshot to 0.29 MB.
 
+Text that is being written is gathered for 50 ms before each commit. An answer of
+4,100 words that Claude writes in 69 s takes 745 events (some eleven updates a
+second, as fast as its pieces come), 136 KB of events and 0.5 s of commits. The
+same answer as one event took 48 KB. Gathering for 100 ms saves a third of the
+events and leaves seven updates a second.
+
 ## Secret redaction
 
 Tool calls routinely carry credentials: environment dumps, `export TOKEN=...`,
@@ -111,16 +117,24 @@ sent, so an idempotent retry of the same input still matches.
   its END line. A value may be in quotes or backticks, and its name in bold
   (`**Password:** …`); a quote that is not closed takes the rest of its line.
 
+**Text that is being written** is redacted event by event, like everything else,
+so it is cut only where redacting the parts gives the same as redacting the whole
+(`redactableLength`). `application/output-buffer.ts` asks for that place at every
+flush and keeps the rest until the text goes on or is complete, or its turn
+ends, whichever way it ends. The text of a sub-agent is not cut: it is one event,
+when it is complete or when the sub-agent ends. What the buffer keeps is in the
+memory of the host, like the text of the last 50 ms: a host that is killed loses
+it.
+
 **Trade-offs.** The rules prefer redacting too much over leaking: a value after
 a secret-like name is replaced even when it is code (`token = readToken()`
 shows `token = [REDACTED]()`). Ordinary words are kept: `author`, `authority`,
 `authenticate`, `max_tokens`, `tokenizer`, bare `session`/`sessionId`, values
-such as `true`, `null` or `string`, and `$VARIABLE` references. Known gaps: a
-secret split across two streamed output deltas can leak the part after the
-split (the final `turn.completed.text` and the snapshot are redacted whole);
+such as `true`, `null` or `string`, and `$VARIABLE` references. Known gaps:
 short flags such as `mysql -pSECRET`, names whose Markdown closes before the
-colon (`` `password`: x ``), cells of a table, and secrets with no recognisable
-name or format are not detected.
+colon (`` `password`: x ``), cells of a table, a secret that the agent splits
+between two messages, and secrets with no recognisable name or format are not
+detected.
 
 **Cost.** Every pattern is bounded and linear in the input length; PEM blocks
 are located with `indexOf`. A 1 MB adversarial string redacts in milliseconds.

@@ -306,7 +306,8 @@ describe('interrupt delivery — host restart', () => {
     const snapshot = restarted.service.snapshot(sessionId)
     expect(snapshot.turns.map((item) => item.status)).toEqual(['interrupted'])
     expect(snapshot.inputs.i1?.state).toBe('interrupted')
-    expect(of(restarted.events(sessionId), 'turn.completed')[0]).toMatchObject({ text: 'partial work' })
+    // "work" was a word still being written: only the host that died had it.
+    expect(of(restarted.events(sessionId), 'turn.completed')[0]).toMatchObject({ text: 'partial ' })
     expect(restarted.factory.sessions).toHaveLength(0)
   })
 })

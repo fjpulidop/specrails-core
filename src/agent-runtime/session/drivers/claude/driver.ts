@@ -12,7 +12,7 @@ import { ClaudeTranslator } from './translator.js'
 export const CLAUDE_DESCRIPTOR: DriverDescriptor = Object.freeze({
   id: 'claude',
   displayName: 'Claude Code',
-  testedVersions: ['2.1.285'],
+  testedVersions: ['2.1.285', '2.1.356'],
   capabilities: Object.freeze({
     resident: true,
     nativeInputQueue: true,
@@ -42,6 +42,16 @@ export interface ClaudeDriverOptions {
 }
 
 const IMAGE_TYPES: Readonly<Record<string, string>> = Object.freeze({ '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' })
+
+/**
+ * A `MessageDisplay` hook changes what the person sees of a message, and it gets
+ * the whole message: with one in the project nothing is shown before it is whole.
+ */
+function changesMessages(cwd: string): boolean {
+  return ['settings.json', 'settings.local.json'].some((name) => {
+    try { return readFileSync(path.join(cwd, '.claude', name), 'utf8').includes('"MessageDisplay"') } catch { return false }
+  })
+}
 
 function userContent(input: DriverInput): unknown {
   const files = (input.attachments ?? []).filter((item) => item.kind === 'file' || !IMAGE_TYPES[path.extname(item.path).toLowerCase()])
@@ -121,7 +131,7 @@ export class ClaudeDriverFactory implements DriverFactory {
     let closed = false
     const spawner = this.options.spawner ?? spawnResidentProcess
     const child = spawner(
-      { command: this.options.binary ?? 'claude', args: claudeArgs(spec, systemPromptFile ? { systemPromptFile } : {}), cwd: spec.cwd, env: claudeEnv(spec.policy, this.options.env ?? process.env), ...(spec.env ? { extraEnv: spec.env } : {}) },
+      { command: this.options.binary ?? 'claude', args: claudeArgs(spec, { ...(systemPromptFile ? { systemPromptFile } : {}), wholeMessages: changesMessages(spec.cwd) }), cwd: spec.cwd, env: claudeEnv(spec.policy, this.options.env ?? process.env), ...(spec.env ? { extraEnv: spec.env } : {}) },
       {
         onLine: (line) => {
           if (closed) return

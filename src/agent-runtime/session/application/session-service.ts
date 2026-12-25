@@ -249,7 +249,7 @@ export class SessionService {
   private configFrom(snapshot: SessionSnapshot): SessionConfig {
     const record = this.options.journal.getSession(snapshot.sessionId)
     if (!snapshot.policy || !record) throw new SessionError('internal', `Session ${snapshot.sessionId} has no opening record`)
-    return { cwd: record.cwd, model: snapshot.model, effort: snapshot.effort, systemPrompt: snapshot.systemPrompt, policy: snapshot.policy, ...(record.env ? { env: record.env } : {}) }
+    return { cwd: record.cwd, model: snapshot.model, effort: snapshot.effort, systemPrompt: snapshot.systemPrompt, policy: snapshot.policy, ...(record.env ? { env: record.env } : {}), wholeTexts: record.metadata.delegated === true }
   }
 
   private deps(factory: NonNullable<ReturnType<DriverCatalog['get']>>) {

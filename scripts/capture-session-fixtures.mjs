@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Opt-in live re-capture of the session driver fixtures (never run in CI).
 //
-//   SPECRAILS_LIVE_PROVIDER_SMOKE=1 node scripts/capture-session-fixtures.mjs [claude|codex|all] [--out <dir>]
+//   SPECRAILS_LIVE_PROVIDER_SMOKE=1 node scripts/capture-session-fixtures.mjs [claude|codex|all|<fixture>] [--out <dir>]
 //
 // Runs the real provider CLIs with cheap models against an empty temporary
 // workspace, records every stdin/stdout line with relative timestamps, and
@@ -28,16 +28,24 @@ mkdirSync(outDir, { recursive: true })
 function sanitize(text, workspace) {
   return text
     .split(workspace).join('<TMP>')
+    // Claude Code names a folder of its own after the workspace's path.
+    .split(workspace.replace(/[^A-Za-z0-9]/g, '-')).join('<TMP>')
     .split(tmpdir()).join('<TMP>')
     .split(homedir()).join('<HOME>')
     .split(hostname()).join('<HOST>')
     .replace(/"installationId":"[^"]*"/g, '"installationId":"<ID>"')
+    .replace(/"credential_expires_at":"[^"]*"/g, '"credential_expires_at":"<DATE>"')
+    // The message's id again, in each of its pieces: the scan for secrets takes it for a key.
+    .replace(/"api_message_id":"[^"]*"/g, '"api_message_id":"<ID>"')
 }
 
-// `options.drop(json)` leaves out output frames that carry account or machine data and nothing the drivers read.
+// `options.files` are written to the workspace first. `options.drop(json)` leaves out output frames that carry account
+// or machine data and that the tests of the fixture do not need.
 function record(name, command, args, script, endAtMs, options = {}) {
+  if (!['all', command, name].includes(which)) return Promise.resolve()
   return new Promise((resolve) => {
     const workspace = mkdtempSync(path.join(tmpdir(), 'session-capture-'))
+    for (const [file, content] of Object.entries(options.files ?? {})) writeFileSync(path.join(workspace, file), content)
     const rows = []
     const t0 = Date.now()
     const child = spawn(command, args, { cwd: workspace, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' })
@@ -70,7 +78,7 @@ function record(name, command, args, script, endAtMs, options = {}) {
   })
 }
 
-const claudeArgs = (extra = []) => ['-p', '--model', claudeModel, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions', '--setting-sources', 'project,local', '--replay-user-messages', ...extra]
+const claudeArgs = (extra = []) => ['-p', '--model', claudeModel, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions', '--setting-sources', 'project,local', '--replay-user-messages', '--include-partial-messages', ...extra]
 const user = (uuid, content) => ({ type: 'user', uuid, message: { role: 'user', content }, parent_tool_use_id: null, session_id: '' })
 
 async function captureClaude() {
@@ -99,7 +107,18 @@ async function captureClaude() {
       }
     })
     setTimeout(() => write(user('u1', 'Use the Bash tool to run exactly `sleep 25`, then reply with exactly: A-DONE')), 500)
-  }, 120_000, { drop: (json) => json.type === 'stream_event' })
+  }, 120_000)
+  // Text, a call, text, a call, text: what the main agent streams.
+  await record('claude-streamed', 'claude', claudeArgs(['--strict-mcp-config', '--tools', 'Read']), ({ write, onFrame, end }) => {
+    onFrame((frame) => { if (frame.type === 'result') end() })
+    write(user('u1', 'Do this in order and do not skip the text between the steps. 1) Write one short sentence that says what you are going to look at. 2) Read notes.md. 3) Write one short sentence with what you found. 4) Read prices.md. 5) Write the answer: a short paragraph about the booking app, a list of the three prices and a code block in JavaScript that adds them up.'))
+  }, 60_000, {
+    drop: (json) => json.type === 'rate_limit_event',
+    files: {
+      'notes.md': '# Booking app\n\n- Opening hours: 9:00 to 18:00, Monday to Friday.\n- A booking can be cancelled up to 24 hours before.\n- Prices are in prices.md.\n',
+      'prices.md': '# Prices\n\n| Service | Price |\n| --- | --- |\n| Short visit | 20 |\n| Long visit | 45 |\n| Group visit | 90 |\n',
+    },
+  })
 }
 
 async function captureCodex() {
@@ -135,6 +154,6 @@ async function captureCodex() {
   await codex('codex-disabled', ['-c', 'features.multi_agent=false'], ["If you have a tool to spawn sub-agents, use it to run 'echo X'. If you do not have one, reply exactly NO_AGENT_TOOL and list your tool names."], 70_000)
 }
 
-if (which === 'claude' || which === 'all') await captureClaude()
-if (which === 'codex' || which === 'all') await captureCodex()
+await captureClaude()
+await captureCodex()
 console.log(`Fixtures written to ${outDir}. Review them, run the driver tests, and update reference/provider-findings.md if behaviour changed.`)

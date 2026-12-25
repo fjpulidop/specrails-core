@@ -19,6 +19,7 @@ It adapts to each driver's declared capabilities.
 | Steer into a running turn | yes | yes (`turn/steer`) | no |
 | Fresh provider session (`session.update { providerSession: 'fresh' }`) | next process without `--resume` | next process with `thread/start` instead of `thread/resume` | next invocation without a resume id, system prompt sent again |
 | Interrupt delivery (`capabilities.interrupt`) | `native`: `control_request interrupt`, then the input with `priority: 'now'` | `native`: `turn/interrupt`, then `turn/start` once the turn completed (Core holds the input) | `emulated`: the invocation is aborted, the input runs next and resumes the provider session |
+| Text as it is written (`turn.output`, `messageId`) | yes: `--include-partial-messages`, and the start of each call (`turn.tool-input`); whole messages when the project has a `MessageDisplay` hook, which changes them once written | yes: `item/agentMessage/delta` | as the executor gives it, without `messageId` |
 | Tool filtering (`policy.tools`) | yes; `read-only` is `--tools Read,Grep,Glob,ToolSearch`, plus `Agent,Task` when native sub-agents are allowed, with `Write,Edit,MultiEdit,NotebookEdit,Bash` denied so sub-agents stay read-only | no (refused) | no (refused) |
 | Billed USD | per session, cumulative; Core records per-turn deltas | none (estimated only with a host rate card) | as reported |
 | Tokens | per turn | cumulative per thread (deltas) | per turn |
@@ -36,14 +37,16 @@ it, marks it `stopped` with reason `policy` and journals a
 
 ## Behaviour verified against real CLIs
 
-The drivers are pinned by recorded transcripts of Claude Code 2.1.285 and
-2.1.299, and codex-cli 0.153.4 and 0.160.1. The ones that matter most:
+The drivers are pinned by recorded transcripts of Claude Code 2.1.285,
+2.1.299 and 2.1.356, and codex-cli 0.153.4 and 0.160.1. The ones that matter most:
 
 - **Claude:**
   - A sub-agent's status is re-entrant: it reports completion, then restarts when a shell it backgrounded finishes.
   - The parent agent may say a sub-agent is done before it is. Hosts should show the sub-agent's state, not the parent's prose.
   - A native sub-agent keeps the parent's `--tools` restriction (Claude Code 2.1.309: the general-purpose sub-agent of a `Read,Grep,Glob,Agent` session saw only those tools and could not write). An unknown name in `--tools`, such as the legacy `Task`, is ignored.
   - Tool search needs the `ToolSearch` built-in in `--tools`: a list without it loads every MCP tool schema up front, and neither `--allowedTools` nor `ENABLE_TOOL_SEARCH` restores deferral. With it, a haiku replica of a Desktop session deferred its connectors and the mid-turn cache rewrite fell from 14.8k to 2.5k tokens.
+  - With `--include-partial-messages` a text arrives twice: in pieces, and whole in an `assistant` frame with the same message id before its block ends. An answer that is cut in its first text is asked again under another id, from the beginning; one that is cut later goes on in another message, and the call it was writing never comes. A resumed session streams nothing old, and `/compact` does not stream its summary (2.1.356).
+  - An option the CLI does not know ends it at once (`error: unknown option`, exit 1). `--include-partial-messages` exists since 1.0.109, before other flags that Core always passed, so it asks for no newer CLI.
 - **Codex:**
   - A sub-agent keeps running after the parent's turn completes, as long as the resident process lives.
   - The parent only reacts when it calls `wait` or receives new input.

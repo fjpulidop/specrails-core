@@ -55,6 +55,39 @@ describe('CodexTranslator imageGeneration items', () => {
   })
 })
 
+describe('CodexTranslator text', () => {
+  const piece = (translator: CodexTranslator, threadId: string, itemId: string, delta: string) =>
+    translator.notification('item/agentMessage/delta', { threadId, turnId: 'turn-1', itemId, delta })
+  const whole = (translator: CodexTranslator, threadId: string, itemId: string, text: string) =>
+    translator.notification('item/completed', { threadId, item: { type: 'agentMessage', id: itemId, text, phase: 'commentary' } })
+
+  it('gives the pieces of a message with its id, and says when it is complete', () => {
+    const translator = rootTurn()
+    expect([...piece(translator, 'thread-1', 'msg-1', 'It opens '), ...piece(translator, 'thread-1', 'msg-1', 'at nine.')]).toEqual([
+      { kind: 'turn.output', channel: 'text', delta: 'It opens ', messageId: 'msg-1' },
+      { kind: 'turn.output', channel: 'text', delta: 'at nine.', messageId: 'msg-1' },
+    ])
+    expect(whole(translator, 'thread-1', 'msg-1', 'It opens at nine.')).toEqual([{ kind: 'turn.output', channel: 'text', delta: '', messageId: 'msg-1', ended: true }])
+    // The turn lists its messages again.
+    expect(whole(translator, 'thread-1', 'msg-1', 'It opens at nine.')).toEqual([])
+  })
+
+  it('gives what was not streamed of a message when it is complete', () => {
+    const translator = rootTurn()
+    piece(translator, 'thread-1', 'msg-1', 'It opens ')
+    expect(whole(translator, 'thread-1', 'msg-1', 'It opens at nine.')).toEqual([{ kind: 'turn.output', channel: 'text', delta: 'at nine.', messageId: 'msg-1', ended: true }])
+    expect(whole(translator, 'thread-1', 'msg-2', 'It closes at six.')).toEqual([{ kind: 'turn.output', channel: 'text', delta: 'It closes at six.', messageId: 'msg-2', ended: true }])
+    expect(whole(translator, 'thread-1', 'msg-3', '')).toEqual([])
+  })
+
+  it('says when a message of a child thread is complete', () => {
+    const translator = rootTurn()
+    translator.notification('item/completed', { threadId: 'thread-1', item: { type: 'subAgentActivity', id: 'activity-1', kind: 'started', agentThreadId: 'child-1', agentPath: '/root/reader' } })
+    expect(piece(translator, 'child-1', 'msg-1', 'It opens ')).toEqual([{ kind: 'subagent.output', subagentId: 'child-1', channel: 'text', delta: 'It opens ' }])
+    expect(whole(translator, 'child-1', 'msg-1', 'It opens at nine.')).toEqual([{ kind: 'subagent.output', subagentId: 'child-1', channel: 'text', delta: 'at nine.', ended: true }])
+  })
+})
+
 describe('CodexTranslator context usage', () => {
   // `thread/tokenUsage/updated` as codex-cli 0.160.1 app-server emits it.
   const tokenUsage = (threadId: string, last: number, total: number, window: number | null = 258_400) => ({

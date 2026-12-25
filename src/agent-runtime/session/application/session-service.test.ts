@@ -478,10 +478,10 @@ describe('SessionService — output, recovery, eviction, shutdown', () => {
   it('flushes buffered deltas on a timer', async () => {
     const ctx = setup()
     const { sessionId, driver } = await openAndSend(ctx)
-    driver.emit({ kind: 'turn.started', trigger: 'input', inputIds: ['u1'] }, { kind: 'turn.output', channel: 'text', delta: 'hi' })
+    driver.emit({ kind: 'turn.started', trigger: 'input', inputIds: ['u1'] }, { kind: 'turn.output', channel: 'text', delta: 'hi ' })
     expect(of(ctx.events(sessionId), 'turn.output')).toHaveLength(0)
     ctx.clock.advance(50)
-    expect(of(ctx.events(sessionId), 'turn.output').map((event) => event.delta)).toEqual(['hi'])
+    expect(of(ctx.events(sessionId), 'turn.output').map((event) => event.delta)).toEqual(['hi '])
   })
 
   it('marks work left running by a previous host as interrupted without starting providers', async () => {
@@ -537,6 +537,145 @@ describe('SessionService — output, recovery, eviction, shutdown', () => {
     await expect(ctx.service.send(sessionId, { inputId: 'u2', text: 'x', delivery: 'queue' })).rejects.toMatchObject({ code: 'session_closed' })
     expect(ctx.service.events(sessionId, 0, 2)).toMatchObject({ nextSeq: 2, hasMore: true })
     expect(ctx.service.list('closed').map((summary) => summary.sessionId)).toEqual([sessionId])
+  })
+})
+
+describe('SessionService — text as it is written', () => {
+  const write = (delta: string, messageId?: string, ended?: true) => ({ kind: 'turn.output' as const, channel: 'text' as const, delta, ...(messageId ? { messageId } : {}), ...(ended ? { ended } : {}) })
+  const deltas = (list: SessionEventBody[]) => of(list, 'turn.output').map((event) => event.delta)
+
+  async function writing() {
+    const ctx = setup()
+    const { sessionId, driver } = await openAndSend(ctx)
+    driver.emit({ kind: 'input.receipt', inputId: 'u1', state: 'started' }, { kind: 'turn.started', trigger: 'input', inputIds: ['u1'] })
+    return { ...ctx, sessionId, driver }
+  }
+
+  it('gives the pieces of a message with its id, and the last word when the message is complete', async () => {
+    const ctx = await writing()
+    for (const piece of ['It op', 'ens at ni', 'ne and clo']) { ctx.driver.emit(write(piece, 'm1')); ctx.clock.advance(50) }
+    ctx.driver.emit(write('ses at six.', 'm1', true))
+    ctx.clock.advance(50)
+    expect(of(ctx.events(ctx.sessionId), 'turn.output').map(({ delta, messageId }) => [delta, messageId])).toEqual([
+      ['It ', 'm1'], ['opens at ', 'm1'], ['nine and ', 'm1'], ['closes at six.', 'm1'],
+    ])
+    expect(ctx.service.snapshot(ctx.sessionId).openTurn?.text).toBe('It opens at nine and closes at six.')
+  })
+
+  it('writes no more often than its gathering time, however many pieces come', async () => {
+    const ctx = await writing()
+    for (let index = 0; index < 100; index++) { ctx.driver.emit(write('word ', 'm1')); ctx.clock.advance(5) }
+    expect(deltas(ctx.events(ctx.sessionId))).toEqual(Array(10).fill('word '.repeat(10)))
+  })
+
+  const crash = (driver: ScriptedDriverSession) => driver.emit({ kind: 'process.exited', exitCode: 1, signal: null })
+  it.each<[string, (ctx: Awaited<ReturnType<typeof writing>>) => unknown]>([
+    ['the turn ends', ({ driver }) => driver.emit({ kind: 'turn.completed', status: 'completed', text: 'It opens at nine', usage: {} })],
+    ['the turn is stopped', async ({ service, sessionId, driver }) => {
+      await service.interrupt(sessionId)
+      driver.emit({ kind: 'turn.completed', status: 'stopped', text: '', usage: {} })
+    }],
+    ['the provider ignores the stop', async ({ service, sessionId, clock }) => { await service.interrupt(sessionId); clock.advance(1_000) }],
+    ['the process dies', ({ driver }) => crash(driver)],
+    ['the turn is silent for too long', ({ clock }) => clock.advance(DEFAULT_LIMITS.turnInactivityMs)],
+    ['the session is closed', ({ service, sessionId }) => service.close(sessionId, 'conversation_deleted')],
+    ['the host stops', ({ service }) => service.shutdown()],
+  ])('gives the word it was holding when %s', async (_name, end) => {
+    const ctx = await writing()
+    ctx.driver.emit(write('It opens at ni', 'm1'))
+    ctx.clock.advance(50)
+    ctx.driver.emit(write('ne', 'm1'))
+    ctx.clock.advance(50)
+    expect(deltas(ctx.events(ctx.sessionId))).toEqual(['It opens at '])
+    await end(ctx)
+    await tick()
+    const events = ctx.events(ctx.sessionId)
+    expect(deltas(events)).toEqual(['It opens at ', 'nine'])
+    const types = events.map((event) => event.type)
+    expect(types.lastIndexOf('turn.output')).toBeLessThan(types.indexOf('turn.completed'))
+    expect(ctx.service.snapshot(ctx.sessionId).openTurn).toBeNull()
+  })
+
+  it.each<[string, (ctx: Awaited<ReturnType<typeof writing>>) => unknown]>([
+    ['it finishes', ({ driver }) => driver.emit({ kind: 'subagent.phase', subagentId: 'a1', phase: 'idle' })],
+    ['it is stopped', ({ service, sessionId, driver }) => { driver.stopResult = ['a1']; return service.stopSubagents(sessionId) }],
+    ['the process dies', ({ driver }) => crash(driver)],
+  ])('gives what a sub-agent was writing before saying that it ended, when %s', async (_name, end) => {
+    const ctx = await writing()
+    ctx.driver.emit(
+      { kind: 'subagent.started', subagentId: 'a1', parentId: null, agentKind: 'foreground', description: 'Reads' },
+      { kind: 'subagent.output', subagentId: 'a1', channel: 'text', delta: 'It opens at nine' },
+    )
+    ctx.clock.advance(50)
+    await end(ctx)
+    await tick()
+    const mine = ctx.events(ctx.sessionId).filter((event) => (event.type === 'subagent.output' || event.type === 'subagent.phase') && event.subagentId === 'a1')
+    expect(mine.map((event) => (event.type === 'subagent.output' ? event.delta : event.type))).toEqual(['It opens at nine', 'subagent.phase'])
+  })
+
+  it('leaves a blank line between two messages, and none inside one', async () => {
+    const ctx = await writing()
+    ctx.driver.emit(
+      write('It opens at nine.', 'm1', true),
+      write('It closes ', 'm2'), write('at six.', 'm2'), write('', 'm2', true),
+      write('\n\nAlready apart.', 'm3', true),
+      { kind: 'turn.completed', status: 'completed', text: 'done', usage: {} },
+    )
+    expect(of(ctx.events(ctx.sessionId), 'turn.output').map(({ delta, messageId }) => [messageId, delta])).toEqual([
+      ['m1', 'It opens at nine.'], ['m2', '\n\nIt closes at six.'], ['m3', '\n\nAlready apart.'],
+    ])
+  })
+
+  it('does not cut a message in two when a call that was running ends while it is written', async () => {
+    const ctx = await writing()
+    ctx.driver.emit(
+      write('Reading both.', 'm1', true),
+      { kind: 'turn.tool', toolUseId: 't1', name: 'Read', phase: 'started' },
+      write('The first ', 'm2'),
+      { kind: 'turn.tool', toolUseId: 't1', name: 'Read', phase: 'completed' },
+      write('is long.', 'm2', true),
+      { kind: 'turn.completed', status: 'completed', text: 'done', usage: {} },
+    )
+    expect(deltas(ctx.events(ctx.sessionId)).join('')).toBe('Reading both.\n\nThe first is long.')
+  })
+
+  it('records that a call is being written, after the text before it', async () => {
+    const ctx = await writing()
+    ctx.driver.emit(write('Let me look', 'm1', true), { kind: 'turn.tool-input', toolUseId: 't1', name: 'Bash' })
+    expect(ctx.events(ctx.sessionId).slice(-2)).toEqual([
+      expect.objectContaining({ type: 'turn.output', delta: 'Let me look' }),
+      expect.objectContaining({ type: 'turn.tool-input', turnId: 'turn-1', toolUseId: 't1', name: 'Bash' }),
+    ])
+    ctx.driver.emit({ kind: 'turn.completed', status: 'completed', text: 'done', usage: {} }, { kind: 'turn.tool-input', toolUseId: 't2', name: 'Bash' })
+    expect(of(ctx.events(ctx.sessionId), 'turn.tool-input')).toHaveLength(1)
+    expect(of(ctx.events(ctx.sessionId), 'provider.diagnostic').map((event) => event.code)).toEqual(['illegal_transition'])
+  })
+
+  it('counts what the provider writes and is not shown as activity, and records nothing of it', async () => {
+    const ctx = await writing()
+    const before = ctx.events(ctx.sessionId).length
+    for (let index = 0; index < 3; index++) {
+      ctx.clock.advance(DEFAULT_LIMITS.turnInactivityMs - 1)
+      ctx.driver.emit({ kind: 'activity' })
+    }
+    await tick()
+    expect(ctx.driver.closed).toBeNull()
+    expect(ctx.events(ctx.sessionId)).toHaveLength(before)
+    ctx.clock.advance(DEFAULT_LIMITS.turnInactivityMs)
+    await tick()
+    expect(of(ctx.events(ctx.sessionId), 'turn.completed')[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('inactivity') })
+  })
+
+  it('never records nor publishes a secret in parts', async () => {
+    const ctx = await writing()
+    const text = 'Use the password: hunter2 and the key sk-proj-abcdefghij1234567890KLMNOP, please.'
+    for (const character of text) { ctx.driver.emit(write(character, 'm1')); ctx.clock.advance(50) }
+    ctx.driver.emit(write('', 'm1', true), { kind: 'turn.completed', status: 'completed', text, usage: {} })
+    const events = ctx.events(ctx.sessionId)
+    expect(deltas(events).join('')).toBe('Use the password: [REDACTED] and the key [REDACTED], please.')
+    expect(of(events, 'turn.completed')[0]?.text).toBe(deltas(events).join(''))
+    expect(ctx.published.map((envelope) => envelope.event)).toEqual(events)
+    expect(JSON.stringify(events)).not.toMatch(/hunter|unter2|abcdefghij|KLMNOP/)
   })
 })
 

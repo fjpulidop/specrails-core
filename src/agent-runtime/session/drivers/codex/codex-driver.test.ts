@@ -9,7 +9,7 @@ import { SessionService } from '../../application/session-service.js'
 import type { SessionEventBody } from '../../domain/events.js'
 import { DEFAULT_LIMITS, resolvePolicy } from '../../domain/policy.js'
 import { FakeClock, SequentialIds } from '../../testing/fake-clock.js'
-import { FixtureReplayer } from '../../testing/fixture-replayer.js'
+import { FixtureReplayer, loadFixture, type FixtureRow } from '../../testing/fixture-replayer.js'
 import { MemoryJournal } from '../../testing/memory-journal.js'
 import { catalogOf } from '../../testing/scripted-driver.js'
 import { codexArgs, codexSandbox, declaredCodexMcpServers } from './argv.js'
@@ -19,7 +19,7 @@ import { JsonRpcPeer, RpcError } from './rpc.js'
 const fixture = (name: string) => fileURLToPath(new URL(`../../testing/fixtures/${name}.jsonl`, import.meta.url))
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 
-function setup(replayer: FixtureReplayer) {
+function setup(replayer: Pick<FixtureReplayer, 'spawner'>) {
   const journal = new MemoryJournal()
   const clock = new FakeClock()
   const factory = new CodexDriverFactory({ spawner: replayer.spawner, terminateGraceMs: 10, declaredMcpServers: ['blender', 'premiere-pro'] })
@@ -98,6 +98,51 @@ describe('Codex driver against recorded transcripts', () => {
     expect(of(ctx.events(sessionId), 'turn.completed')[0]?.text).toMatch(/^NO_AGENT_TOOL/)
     const threadStart = replayer.last.written.find((line) => line.method === 'thread/start') as { params: Record<string, unknown> }
     expect(threadStart.params).toMatchObject({ approvalPolicy: 'never', sandbox: 'workspace-write', model: 'gpt-5.6-luna' })
+  })
+})
+
+describe('Codex text as it is written (contract 6.1)', () => {
+  /** A setup whose clock advances with every line, as far as the application gathers text. */
+  function paced(replayer: FixtureReplayer): ReturnType<typeof setup> {
+    const ctx = setup({ spawner: (spec, handlers) => replayer.spawner(spec, { ...handlers, onLine: (line) => { handlers.onLine(line); ctx.clock.advance(50) } }) })
+    return ctx
+  }
+
+  it('records the pieces of a message with its id, and never a secret in parts', async () => {
+    // The recorded turn, saying something else.
+    const text = 'The password: hunter2 and the key sk-proj-abcdefghij1234567890KLMNOP are in .env, and both work.'
+    const rows = loadFixture(fixture('codex-disabled'))
+    const isPiece = (row: FixtureRow) => row.json?.method === 'item/agentMessage/delta'
+    const recorded = rows.filter(isPiece).map((row) => (row.json!.params as { delta: string }).delta).join('')
+    const first = rows.findIndex(isPiece)
+    const said = text.match(/.{1,3}/g)!.map((delta) => ({ ...rows[first]!, json: { ...rows[first]!.json, params: { ...rows[first]!.json!.params as object, delta } } }))
+    const replayer = new FixtureReplayer([
+      ...rows.slice(0, first), ...said,
+      ...rows.slice(first).filter((row) => !isPiece(row)).map((row) => JSON.parse(JSON.stringify(row).replaceAll(JSON.stringify(recorded), JSON.stringify(text))) as FixtureRow),
+    ])
+    const ctx = paced(replayer)
+    const { sessionId } = await ctx.service.open({ driver: 'codex', model: 'gpt-5.6-luna', cwd: '/repo', policy: { subagents: 'disabled' } })
+    await ctx.service.send(sessionId, { inputId: 'in-1', text: 'Where are they?', delivery: 'queue' })
+    await drain(replayer)
+
+    const pieces = of(ctx.events(sessionId), 'turn.output')
+    expect(pieces.map((event) => event.delta).join('')).toBe('The password: [REDACTED] and the key [REDACTED] are in .env, and both work.')
+    expect(of(ctx.events(sessionId), 'turn.completed')[0]?.text).toBe(pieces.map((event) => event.delta).join(''))
+    expect(pieces.length).toBeGreaterThan(8)
+    expect(new Set(pieces.map((event) => event.messageId))).toEqual(new Set(['msg_0d19fd78889afd52016ac61bab67b08191b51a0235df35b13a']))
+    expect(JSON.stringify(ctx.events(sessionId))).not.toMatch(/hunter|unter2|abcdefghij|KLMNOP/)
+  })
+
+  it('records each text of a sub-agent whole, though it arrives in pieces', async () => {
+    const replayer = FixtureReplayer.fromFile(fixture('codex-spawn-nowait'))
+    const ctx = paced(replayer)
+    const { sessionId } = await ctx.service.open({ driver: 'codex', model: 'gpt-5.6-luna', cwd: '/repo', policy: { subagents: 'enabled' } })
+    for (const inputId of ['in-1', 'in-2']) {
+      await ctx.service.send(sessionId, { inputId, text: 'Go on', delivery: 'queue' })
+      await drain(replayer)
+    }
+    const said = of(ctx.events(sessionId), 'subagent.output').flatMap((event) => event.delta ?? [])
+    expect(said).toEqual(['I’m running the requested command and will report the exact output.', 'The command output was:\n\n```text\nLATE_DONE\n```'])
   })
 })
 

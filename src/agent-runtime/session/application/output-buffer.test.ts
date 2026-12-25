@@ -1,0 +1,161 @@
+import { describe, expect, it } from 'vitest'
+
+import { redactSecrets } from '../../../shared/secret-redaction.js'
+import type { SessionEventBody } from '../domain/events.js'
+import { OutputBuffer, type OutputDelta } from './output-buffer.js'
+
+const text = (delta: string, messageId?: string): OutputDelta => ({ type: 'turn.output', turnId: 't1', channel: 'text', delta, ...(messageId ? { messageId } : {}) })
+const note = (delta: string, messageId?: string): OutputDelta => ({ ...text(delta, messageId), channel: 'thinking' } as OutputDelta)
+const child = (delta: string): OutputDelta => ({ type: 'subagent.output', subagentId: 'a1', channel: 'text', delta })
+const deltas = (bodies: SessionEventBody[]) => bodies.map((body) => (body as { delta: string }).delta)
+
+describe('what is joined', () => {
+  it('joins the deltas of a message and never those of two, in the order they began', () => {
+    const buffer = new OutputBuffer()
+    for (const delta of [text('It opens ', 'a'), text('at nine. ', 'a'), note('Now the prices. ', 'b:0'), text('It costs ', 'b'), text('20. ', 'b')]) buffer.add(delta)
+    expect(buffer.flush()).toEqual([text('It opens at nine. ', 'a'), note('Now the prices. ', 'b:0'), text('It costs 20. ', 'b')])
+    expect(buffer.flush()).toEqual([])
+  })
+
+  it('keeps two notes apart that come one after the other', () => {
+    const buffer = new OutputBuffer()
+    buffer.add(note('First the guide.', 'a:0'), true)
+    buffer.add(note('Then the prices.', 'a:1'), true)
+    expect(deltas(buffer.flush())).toEqual(['First the guide.', 'Then the prices.'])
+  })
+
+  it('joins what a driver sends without telling its messages apart', () => {
+    const buffer = new OutputBuffer()
+    buffer.add(text('It opens '))
+    buffer.add(child('Reading. '), true)
+    buffer.add(text('at nine. '))
+    expect(buffer.flush()).toEqual([text('It opens at nine. '), child('Reading. ')])
+  })
+
+  it('gives everything once it reaches the size limit', () => {
+    const buffer = new OutputBuffer({ flushChars: 10, turnCap: 1_000, subagentCap: 1_000 })
+    expect(buffer.add(child('Reading. '), true)).toEqual([])
+    expect(buffer.add(text('It opens '))).toEqual([])
+    expect(buffer.add(text('at nine. '))).toEqual([child('Reading. '), text('It opens at nine. ')])
+    expect(buffer.hasPending()).toBe(false)
+  })
+})
+
+describe('texts that are given whole', () => {
+  it('gives each one once, when it is complete', () => {
+    const buffer = new OutputBuffer({ flushChars: 10, turnCap: 1_000, subagentCap: 1_000 }, true)
+    expect(buffer.add(text('It opens ', 'a'))).toEqual([])
+    expect(buffer.add(text('at nine. ', 'a'))).toEqual([])
+    expect(buffer.flush()).toEqual([])
+    expect(buffer.hasPending()).toBe(false)
+    expect(buffer.add(text('Every day.', 'a'), true)).toEqual([text('It opens at nine. Every day.', 'a')])
+    buffer.add(text('It costs ', 'b'))
+    expect(buffer.drainTurn('t1')).toEqual([text('It costs ', 'b')])
+  })
+
+  it('gives those of a sub-agent so in any session', () => {
+    const buffer = new OutputBuffer()
+    buffer.add(child('Reading '))
+    expect(buffer.flush()).toEqual([])
+    buffer.add(child('the guide.'), true)
+    expect(buffer.flush()).toEqual([child('Reading the guide.')])
+  })
+})
+
+describe('what waits', () => {
+  it('holds the word that is being written until it is whole', () => {
+    const buffer = new OutputBuffer()
+    buffer.add(text('It opens at ni', 'a'))
+    expect(deltas(buffer.flush())).toEqual(['It opens at '])
+    // Asking again gives nothing: no timer has to run for it.
+    expect(buffer.hasPending()).toBe(false)
+    expect(buffer.flush()).toEqual([])
+    buffer.add(text('ne. And', 'a'))
+    expect(buffer.hasPending()).toBe(true)
+    expect(deltas(buffer.flush())).toEqual(['nine. '])
+  })
+
+  it('gives it when its text is complete, with or without more of it', () => {
+    const buffer = new OutputBuffer()
+    buffer.add(text('It opens at nine.', 'a'))
+    buffer.flush()
+    buffer.add(text('', 'a'), true)
+    expect(buffer.hasPending()).toBe(true)
+    expect(buffer.flush()).toEqual([text('nine.', 'a')])
+
+    buffer.add(text('And closes', 'b'))
+    buffer.add(text(' at six.', 'b'), true)
+    expect(deltas(buffer.flush())).toEqual(['And closes at six.'])
+    // The end of a text that is out says nothing.
+    expect(buffer.add(text('', 'b'), true)).toEqual([])
+    expect(buffer.hasPending()).toBe(false)
+  })
+
+  it('gives it when another message begins, in front of it', () => {
+    const buffer = new OutputBuffer()
+    buffer.add(text('It opens at ni', 'a'))
+    buffer.flush()
+    buffer.add(text('It closes at six. ', 'b'))
+    expect(buffer.flush()).toEqual([text('ni', 'a'), text('It closes at six. ', 'b')])
+  })
+
+  it('goes on waiting for a text of which more came after it was complete', () => {
+    const buffer = new OutputBuffer()
+    buffer.add(text('One.', 'a'), true)
+    buffer.add(text('Two', 'a'))
+    expect(buffer.flush()).toEqual([])
+    buffer.add(text('.', 'a'), true)
+    expect(deltas(buffer.flush())).toEqual(['One.Two.'])
+  })
+
+  it('gives it with the end of its turn or of its sub-agent, and nothing of the others', () => {
+    const buffer = new OutputBuffer()
+    buffer.add(text('nine', 'a'))
+    buffer.add(note('hm', 'b'))
+    buffer.add(child('done'))
+    expect(buffer.drainTurn('t1')).toEqual([text('nine', 'a'), note('hm', 'b')])
+    expect(buffer.drainTurn('t1')).toEqual([])
+    expect(buffer.drainSubagent('a1')).toEqual([child('done')])
+    expect(buffer.hasPending()).toBe(false)
+  })
+
+  it('holds a text that never has a space without asking again for each piece of it', () => {
+    const buffer = new OutputBuffer({ flushChars: 100, turnCap: 100_000, subagentCap: 0 })
+    for (let index = 0; index < 1_000; index++) expect(buffer.add(text('x1y2z3', 'a'))).toEqual([])
+    buffer.add(text('', 'a'), true)
+    expect(deltas(buffer.flush())).toEqual(['x1y2z3'.repeat(1_000)])
+  })
+})
+
+describe('secrets', () => {
+  /** The events as the journal keeps them, with a flush after every piece. */
+  function written(pieces: string[]): string[] {
+    const buffer = new OutputBuffer()
+    const bodies = pieces.flatMap((piece) => [...buffer.add(text(piece, 'a')), ...buffer.flush()])
+    return deltas([...bodies, ...buffer.drainTurn('t1')]).map(redactSecrets)
+  }
+
+  it.each([
+    ['a key in three pieces', ['It is sk-proj-abc', 'defghij1234567890', 'KLMNOP and it works.'], ['It is ', '[REDACTED] and it ', 'works.']],
+    ['a password after its colon', ['password:', ' hunter2', ' for the demo'], ['password: [REDACTED] for the ', 'demo']],
+    ['a header by parts', ['Authorization: ', 'Bearer ', 'abc', 'def\nHost: x '], ['Authorization: Bearer [REDACTED]\nHost: x ']],
+    ['a private key by lines', ['Here:\n-----BEGIN PRIVATE KEY-----\n', 'MIIabc\n', 'def==\n', '-----END PRIVATE KEY-----\n', 'Keep it. '], ['Here:\n', '[REDACTED]\n', 'Keep it. ']],
+    ['a key that is cut for good', ['The key is sk-proj-abcdef', 'ghij12'], ['The key is ', '[REDACTED]']],
+  ])('%s never goes out in parts', (_name, pieces, expected) => {
+    expect(written(pieces)).toEqual(expected)
+    expect(expected.join('')).toBe(redactSecrets(pieces.join('')))
+  })
+})
+
+describe('the cap', () => {
+  it('stores no text after the first that did not fit, and says how much', () => {
+    const buffer = new OutputBuffer({ flushChars: 1_000, turnCap: 12, subagentCap: 3 })
+    for (const delta of ['It opens ', 'at nine', ' .', ' ']) buffer.add(text(delta, 'a'))
+    buffer.add(child('done'))
+    expect(buffer.drainTurn('t1')).toEqual([text('It opens ', 'a'), { type: 'output.truncated', scope: { turnId: 't1' }, droppedEvents: 3, droppedBytes: 10 }])
+    expect(buffer.drainSubagent('a1')).toEqual([{ type: 'output.truncated', scope: { subagentId: 'a1' }, droppedEvents: 1, droppedBytes: 4 }])
+    // Its budget starts again with the next run.
+    buffer.add(child('ok'))
+    expect(buffer.drainSubagent('a1')).toEqual([child('ok')])
+  })
+})

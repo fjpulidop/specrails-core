@@ -29,6 +29,14 @@ test enforces this: no code outside `drivers/` compares ids with provider names.
 | `reportsRateLimits` | yes (`rate_limit_event` → `rate-limit`) | yes (`account/rateLimits/updated` → `rate-limit`) | no (an executor's `rate-limit` agent event is still forwarded) |
 | `usage` | USD session-cumulative, tokens per turn | no USD, tokens cumulative per thread | per turn |
 
+### Text as it is written
+
+- `turn.output` and `subagent.output` carry only what is new. A driver that also gets the whole message adds what is left of it, never the whole again (`claude/streamed-text.ts`, `CodexTranslator`).
+- `messageId` is the provider's message, for the main agent's text and notes. Leave it out when the provider does not tell its messages apart.
+- `ended: true` says that a text is complete, with or without a last delta. Until then the application holds a sub-agent's text, and of the main agent's the word that may go on, because the rest of it could make it a secret: a driver sends it with every whole message and before the call that follows a text.
+- `activity` stands for a frame with nothing to show (the input of a call, a note that is being written), so that the inactivity limits know the provider is working.
+- `turn.tool-input` announces a call that is being written, once, when the provider says so.
+
 ### Process ownership
 
 Resident drivers spawn through `common/process.ts`: cross-spawn, their own
@@ -44,6 +52,7 @@ driver must pass:
 - valid and coherent descriptor;
 - unenforceable policies refused;
 - ordered receipts and terminal turns;
+- the text a turn streams is the text it ends with, once;
 - usage reported per its declared semantics;
 - a fresh provider session on request: the next process opens without a provider session to resume and reports a new reference;
 - idempotent close with no events afterwards.
@@ -68,6 +77,7 @@ request ids and uuids. Tests never mock `child_process` and never call a provide
 ```sh
 SPECRAILS_LIVE_PROVIDER_SMOKE=1 node scripts/capture-session-fixtures.mjs claude
 SPECRAILS_LIVE_PROVIDER_SMOKE=1 node scripts/capture-session-fixtures.mjs codex
+SPECRAILS_LIVE_PROVIDER_SMOKE=1 node scripts/capture-session-fixtures.mjs claude-streamed   # one of them
 ```
 
 The script calls paid providers with cheap models, which costs a few cents.

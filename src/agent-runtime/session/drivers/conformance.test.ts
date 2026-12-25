@@ -54,6 +54,7 @@ class EchoExecutor implements AgentExecutor {
 
 const harnesses: Array<[string, ConformanceHarness]> = [
   ['claude', replayHarness('claude-disallowed', (replayer) => new ClaudeDriverFactory({ spawner: replayer.spawner, terminateGraceMs: 10 }), 'haiku', 'disabled')],
+  ['claude, streaming its messages', replayHarness('claude-streamed', (replayer) => new ClaudeDriverFactory({ spawner: replayer.spawner, terminateGraceMs: 10 }), 'haiku', 'enabled')],
   ['codex', replayHarness('codex-disabled', (replayer) => new CodexDriverFactory({ spawner: replayer.spawner, terminateGraceMs: 10, declaredMcpServers: [] }), 'gpt-5.6-luna', 'disabled')],
   ['executor', {
     model: 'gemini-2.5-flash',
@@ -139,6 +140,25 @@ describe('executor-backed driver', () => {
       ['second\n\nAttached files:\n- /repo/x.md', 'echo-session', 'read', 'high'],
     ])
     expect(events).toContainEqual({ kind: 'turn.tool', toolUseId: 'tool-1', name: 'read_file', phase: 'started', input: 'README.md' })
+  })
+
+  it('records all the text that comes before a call before it', async () => {
+    const executor: AgentExecutor = {
+      async execute(request) {
+        for (const text of ['Let me ', 'read it']) request.onEvent?.({ kind: 'text', text })
+        request.onEvent?.({ kind: 'tool-start', tool: 'read_file', detail: 'README.md' })
+        request.onEvent?.({ kind: 'tool-end', tool: 'read_file' })
+        request.onEvent?.({ kind: 'text', text: 'It is a booking app' })
+        return { text: 'It is a booking app', usage: { inputTokens: 10, outputTokens: 2, costUsd: null } }
+      },
+    }
+    const journal = new MemoryJournal()
+    const service = new SessionService({ journal, drivers: catalogOf(new ExecutorDriverFactory(executorDescriptor('gemini', 'Gemini CLI'), executor)), clock: new FakeClock(), ids: new SequentialIds() })
+    const { sessionId } = await service.open({ driver: 'gemini', model: 'm', cwd: '/repo', policy: { subagents: 'disabled' } })
+    await service.send(sessionId, { inputId: 'u1', text: 'What is it?', delivery: 'queue' })
+    await tick()
+    expect(journal.events(sessionId).flatMap(({ event }) => (event.type === 'turn.output' ? [event.delta] : event.type === 'turn.tool' ? [event.phase] : [])))
+      .toEqual(['Let me read it', 'started', 'completed', '\n\nIt is a booking app'])
   })
 
   it('starts a fresh provider session without resuming, and sends the system prompt again', async () => {
