@@ -108,7 +108,8 @@ sent, so an idempotent retry of the same input still matches.
   `ghu_`/`ghs_`/`ghr_…`, `github_pat_…`, `glpat-…`, `npm_…`, `xox[abeoprs]-…`,
   `xapp-…`, `AKIA…`/`ASIA…`, `AIza…`, JSON Web Tokens) and
   `-----BEGIN … PRIVATE KEY-----` blocks, including a truncated block without
-  its END line.
+  its END line. A value may be in quotes or backticks, and its name in bold
+  (`**Password:** …`); a quote that is not closed takes the rest of its line.
 
 **Trade-offs.** The rules prefer redacting too much over leaking: a value after
 a secret-like name is replaced even when it is code (`token = readToken()`
@@ -117,8 +118,9 @@ shows `token = [REDACTED]()`). Ordinary words are kept: `author`, `authority`,
 such as `true`, `null` or `string`, and `$VARIABLE` references. Known gaps: a
 secret split across two streamed output deltas can leak the part after the
 split (the final `turn.completed.text` and the snapshot are redacted whole);
-short flags such as `mysql -pSECRET` and secrets with no recognisable name or
-format are not detected.
+short flags such as `mysql -pSECRET`, names whose Markdown closes before the
+colon (`` `password`: x ``), cells of a table, and secrets with no recognisable
+name or format are not detected.
 
 **Cost.** Every pattern is bounded and linear in the input length; PEM blocks
 are located with `indexOf`. A 1 MB adversarial string redacts in milliseconds.

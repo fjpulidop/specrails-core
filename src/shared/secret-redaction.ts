@@ -15,11 +15,13 @@
  * identifiers and are not redacted; `session_token`, `session_secret`,
  * `session_key` and `session_cookie` are.
  *
- * Known limits (documented in docs/agent-sessions/journal.md):
- * - A secret split across two separately redacted strings (for example two
- *   streamed output deltas) can leak the part after the split.
- * - Short flags such as `mysql -pSECRET` and secrets with no recognisable name
- *   or format are not detected.
+ * A secret split across two separately redacted strings can leak the part after
+ * the split: text that is redacted while it is still being written is cut where
+ * `redactableLength` says.
+ *
+ * Known limits (documented in docs/agent-sessions/journal.md): short flags such
+ * as `mysql -pSECRET` and secrets with no recognisable name or format are not
+ * detected.
  *
  * `redactRuntimeText` (`agent-runtime/command-environment.ts`) is a separate,
  * narrower redaction of check output by the values of credential variables.
@@ -74,8 +76,17 @@ const KNOWN_FORMATS: RegExp[] = [
   /\beyJ[A-Za-z0-9_-]{8,4096}\.eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}/g,
 ]
 
+/** A key of those formats that the text ends in the middle of (a turn that was stopped, an output that was truncated). */
+const CUT_KEY = /\b(?:sk-|gh[pousr]_|github_pat_|glpat-|npm_|AIza)(?=[A-Za-z0-9_-]{0,512}\d)[A-Za-z0-9_-]{8,512}$/
+/** Longer than any key `CUT_KEY` finds, so that only the end of a text is searched for it. */
+const CUT_KEY_WINDOW = 600
+
+// Agents write Markdown: in the patterns that follow, the `**` that closes a name in bold and the backticks around
+// code are not the value. A backtick between two word characters is.
+const TICK_INSIDE = String.raw`(?<=\w)\x60(?=\w)`
+
 /** `Authorization: Bearer x`, `"authorization": "Basic x"`, `Proxy-Authorization=...`; keeps the scheme. */
-const AUTHORIZATION_HEADER = /\b((?:proxy-)?authorization["']?[ \t]{0,8}[:=][ \t]{0,8}["']?)((?:bearer|basic|token|digest|negotiate)[ \t]{1,8})?([^\s"'`,;]{1,4096})/gi
+const AUTHORIZATION_HEADER = new RegExp(String.raw`\b((?:proxy-)?authorization["']?[ \t]{0,8}[:=]\*{0,3}[ \t]{0,8}["'\x60]?)((?:bearer|basic|token|digest|negotiate)[ \t]{1,8})?(?:[^\s"'\x60,;]|${TICK_INSIDE}){1,4096}`, 'gi')
 
 /** A standalone `Bearer <token>` (the token must be long enough not to be prose). */
 const BEARER = /\b(bearer[ \t]{1,8})([A-Za-z0-9._~+/-]{16,4096}=*)/gi
@@ -84,28 +95,68 @@ const BEARER = /\b(bearer[ \t]{1,8})([A-Za-z0-9._~+/-]{16,4096}=*)/gi
 const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{0,20}:\/\/[^\s:/@]{1,256}:)([^\s/@]{1,256})(@)/gi
 
 /**
+ * A quote opens a value when a word comes after it, or a few marks and a word:
+ * in "use `password:` to set it" the backtick closes the name.
+ */
+const OPENS = String.raw`(?=[!#-&(-/:-@[-^{-~]{0,8}[\w\xc0-\u1fff\u3040-\ud7ff])`
+
+/** A value in quotes or backticks. One that opens and is not closed on its line takes what is left of it. */
+const QUOTED = String.raw`"[^"\n]{0,4096}"|'[^'\n]{0,4096}'|(?<ticks>\x60{1,3})${OPENS}(?:[^\x60\n]|${TICK_INSIDE}){1,4096}(?<!\s)\k<ticks>(?!\w)|(?:["']|\x60{1,3})${OPENS}[^\n]{1,4096}`
+
+/**
  * `--token v`, `--api-key=v`, `--password "v"`: the flag name must END with the
  * secret word, so `--password-stdin` or `--token-file` are left alone; a value
  * starting with `-` is the next flag, not a secret.
  */
-const SECRET_FLAG = /(^|[\s"'=])(--?(?:[a-z0-9]{1,24}[-_]){0,4}(?:token|api[-_]?key|apikey|password|passwd|passphrase|secret|private[-_]?key|access[-_]?key|auth|credentials?))(=|[ \t]{1,8})("[^"\n]{0,4096}"|'[^'\n]{0,4096}'|[^\s"'-][^\s"']{0,4095})/gi
+const SECRET_FLAG = new RegExp(String.raw`(^|[\s"'=])(--?(?:[a-z0-9]{1,24}[-_]){0,4}(?:token|api[-_]?key|apikey|password|passwd|passphrase|secret|private[-_]?key|access[-_]?key|auth|credentials?))(=|[ \t]{1,8})(${QUOTED}|[^\s"'\x60-](?:[^\s"'\x60]|${TICK_INSIDE}){0,4095})`, 'gi')
 
 /**
- * `NAME=value`, `NAME: value`, `"name": "value"`, `export NAME='v'` where the
- * name contains a secret word. The name starts at a non-name character so
- * matching is attempted only at word starts; `isSecretName` then refines it.
+ * `NAME=`, `NAME: `, `"name": `, `export NAME=`. The name starts at a non-name
+ * character so matching is attempted only at word starts; `isSecretName` then
+ * refines it.
  */
-const ASSIGNMENT = /(?<![A-Za-z0-9_.-])(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,127})\1([ \t]{0,4}[:=][ \t]{0,4})("[^"\n]{0,4096}"|'[^'\n]{0,4096}'|\[REDACTED\][^\s"',;&|<>(){}[\]]{1,4096}|(?![ \t]|\/\/)[^\s"',;&|<>(){}[\]]{1,4096})/g
+const ASSIGNED_NAME = /(?<![A-Za-z0-9_.-])(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,127})\1[ \t]{0,4}[:=]\*{0,3}[ \t]{0,4}/g
+
+/** The value after a secret name, unless it is a variable (`$TOKEN`). */
+const ASSIGNED_VALUE = new RegExp(String.raw`(?!["'\x60]{0,3}\$)(?:${QUOTED}|\[REDACTED\][^\s"'\x60,;&|<>(){}[\]]{1,4096}|(?![ \t]|\/\/)(?:[^\s"'\x60,;&|<>(){}[\]]|${TICK_INSIDE}){1,4096})`, 'y')
+
+/** `Authorization: Bearer [REDACTED]` was already handled: the scheme is not the value. */
+const SCHEME = /^(?:bearer|basic|token|digest|negotiate)$/i
+const AFTER_SCHEME = /[ \t]{1,8}\[REDACTED\]/y
 
 /** Values that are not secrets even after a secret-like name (types, flags, empty literals). */
 const KEPT_VALUES = new Set(['', 'true', 'false', 'null', 'undefined', 'none', 'string', 'number', 'boolean', 'unknown', 'any', 'required', 'optional'])
 
 const PEM_BEGIN = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/g
 
-function replaceValue(quoted: string): string {
-  if (quoted.startsWith('"') && quoted.endsWith('"') && quoted.length >= 2) return `"${REDACTED}"`
-  if (quoted.startsWith("'") && quoted.endsWith("'") && quoted.length >= 2) return `'${REDACTED}'`
-  return REDACTED
+function replaceValue(value: string): string {
+  const quote = /^(?:["']|`{1,3})/.exec(value)?.[0] ?? ''
+  return `${quote}${REDACTED}${value.length > 1 && value.endsWith(quote) ? quote : ''}`
+}
+
+/**
+ * Values assigned to secret names. A name that is not secret, and a value that
+ * stays, take nothing with them: what follows is read again, so
+ * `url: https://h/?access_token=x` and `note="password: x"` do not hide the name
+ * inside.
+ */
+function redactAssignments(text: string): string {
+  let out = ''
+  let cursor = 0
+  ASSIGNED_NAME.lastIndex = 0
+  for (let match = ASSIGNED_NAME.exec(text); match; match = ASSIGNED_NAME.exec(text)) {
+    if (!isSecretName(match[2]!)) continue
+    const start = ASSIGNED_VALUE.lastIndex = ASSIGNED_NAME.lastIndex
+    const value = ASSIGNED_VALUE.exec(text)?.[0]
+    if (value === undefined) continue
+    const end = AFTER_SCHEME.lastIndex = start + value.length
+    const bare = value.replace(/^(?:["']|`{1,3})|(?:["']|`{1,3})$/g, '')
+    if (bare === REDACTED || KEPT_VALUES.has(bare.toLowerCase())) continue
+    if (SCHEME.test(value) && AFTER_SCHEME.test(text)) continue
+    out += text.slice(cursor, start) + replaceValue(value)
+    cursor = ASSIGNED_NAME.lastIndex = end
+  }
+  return out + text.slice(cursor)
 }
 
 /** PEM private key blocks: BEGIN..END, or BEGIN plus its base64 body when END is missing (truncated output). */
@@ -147,19 +198,54 @@ export function redactSecrets(text: string): string {
   if (text.length === 0) return text
   let result = redactPem(text)
   for (const pattern of KNOWN_FORMATS) result = result.replace(pattern, REDACTED)
+  const last = Math.max(0, result.length - CUT_KEY_WINDOW)
+  result = result.slice(0, last) + result.slice(last).replace(CUT_KEY, REDACTED)
   result = result.replace(AUTHORIZATION_HEADER, (_match, prefix: string, scheme: string | undefined) => `${prefix}${scheme ?? ''}${REDACTED}`)
   result = result.replace(BEARER, (_match, prefix: string) => `${prefix}${REDACTED}`)
   result = result.replace(URL_CREDENTIALS, (_match, prefix: string, _password: string, at: string) => `${prefix}${REDACTED}${at}`)
   result = result.replace(SECRET_FLAG, (_match, lead: string, flag: string, separator: string, value: string) => `${lead}${flag}${separator}${replaceValue(value)}`)
-  result = result.replace(ASSIGNMENT, (match, quote: string, name: string, separator: string, value: string, offset: number, whole: string) => {
-    if (!isSecretName(name)) return match
-    const bare = value.replace(/^["']|["']$/g, '')
-    if (bare === REDACTED || KEPT_VALUES.has(bare.toLowerCase()) || bare.startsWith('$')) return match
-    // `Authorization: Bearer [REDACTED]` was already handled: do not take the scheme for the value.
-    if (whole.slice(offset + match.length, offset + match.length + 24).trimStart().startsWith(REDACTED)) return match
-    return `${quote}${name}${quote}${separator}${replaceValue(value)}`
-  })
-  return result
+  return redactAssignments(result)
+}
+
+/**
+ * What could come next and make a secret of text that is already written: the
+ * end of a private key block, the rest of a quoted value, of a token, of a name,
+ * of the password in a URL, a key after its scheme.
+ */
+const CONTINUATIONS = ['-----END PRIVATE KEY-----', 'PRIVATE KEY-----', 'x"', "x'", 'x`', 'x'.repeat(16), ':x', 'x@x', ':x@x', `AKIA${'X'.repeat(16)}`]
+  .map((next) => ({ next, redacted: redactSecrets(next) }))
+
+/** Redacting `head` and what follows it apart gives the same as redacting them together, whatever follows. */
+function standsAlone(head: string): boolean {
+  const redacted = redactSecrets(head)
+  return CONTINUATIONS.every((later) => redactSecrets(head + later.next) === redacted + later.redacted)
+}
+
+/** After a space, or between two characters that are not ASCII: no name, key or marker goes across it. */
+function isBetweenWords(text: string, at: number): boolean {
+  if (/\s/.test(text[at - 1]!)) return true
+  const before = text.charCodeAt(at - 1)
+  const next = text.charCodeAt(at)
+  return before > 0x7f && next > 0x7f && !(before >= 0xd800 && before <= 0xdbff && next >= 0xdc00 && next <= 0xdfff)
+}
+
+/** Places tried in one go: a text whose secret is still open (a private key without its end) must not cost its square. */
+const PLACES_TRIED = 32
+
+/**
+ * How much of a text that is still being written can be redacted and shown now
+ * (0 = nothing yet): what is left waits for what follows it. `text` starts where
+ * the last cut was, or where the text does; `after` is how much of it there was
+ * the last time it was tried.
+ */
+export function redactableLength(text: string, after = 0): number {
+  let left = PLACES_TRIED
+  for (let at = text.length; at > 0 && at >= after && left > 0; at--) {
+    if (!isBetweenWords(text, at)) continue
+    if (standsAlone(text.slice(0, at))) return at
+    left--
+  }
+  return 0
 }
 
 /**

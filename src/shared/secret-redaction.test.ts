@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { isSecretName, REDACTED, redactSecrets, redactSecretsDeep } from './secret-redaction.js'
+import { isSecretName, REDACTED, redactableLength, redactSecrets, redactSecretsDeep } from './secret-redaction.js'
 
 const GHP = 'ghp_' + 'A1b2C3d4E5'.repeat(4)
 
@@ -46,6 +46,16 @@ describe('redactSecrets', () => {
     ['jwt', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U', '[REDACTED]'],
     ['pem block', 'a\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\ndef==\n-----END RSA PRIVATE KEY-----\nafter', 'a\n[REDACTED]\nafter'],
     ['truncated pem', 'x -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAA', 'x [REDACTED]'],
+    ['truncated key', 'the key is ghp_A1b2C3d4E5', 'the key is [REDACTED]'],
+    ['unclosed quote', 'password: "a b c\nuser: admin', 'password: "[REDACTED]\nuser: admin'],
+    ['unclosed flag value', "tool --password 'a b c", "tool --password '[REDACTED]"],
+    ['name in bold', '**Password:** hunter2, **Authorization:** Bearer abc', '**Password:** [REDACTED], **Authorization:** Bearer [REDACTED]'],
+    ['value in backticks', 'password: `a b c`, then run `x --token `abc``', 'password: `[REDACTED]`, then run `x --token `[REDACTED]``'],
+    ['assignment in backticks', 'set `API_KEY=abc` and `Authorization: Bearer abc`', 'set `API_KEY=[REDACTED]` and `Authorization: Bearer [REDACTED]`'],
+    ['backtick inside a value', 'password=ab`cd --token ab`cd', 'password=[REDACTED] --token [REDACTED]'],
+    ['name inside a url', 'url: https://x/cb?access_token=abc&page=1', 'url: https://x/cb?access_token=[REDACTED]&page=1'],
+    ['name inside a quoted value', 'note="password: abc" key=1', 'note="password: [REDACTED]" key=1'],
+    ['name after a variable', "token='$TOKEN' password='abc'", "token='$TOKEN' password='[REDACTED]'"],
   ])('redacts %s', (_name, input, expected) => expect(redactSecrets(input)).toBe(expected))
 
   it('redacts several secrets in one string', () => {
@@ -66,6 +76,8 @@ describe('redactSecrets', () => {
     'docker login --password-stdin -u me',
     'sessionId=abc-123 session=open',
     'key = 42',
+    'Use `password:` to set it, `API_KEY=` for the key and `--token=` for the token.',
+    '- `token`: the access token of the user',
     '',
   ])('leaves ordinary text alone: %j', (text) => expect(redactSecrets(text)).toBe(text))
 
@@ -83,6 +95,9 @@ describe('redactSecrets', () => {
   it.each([
     ['plain', 'a'.repeat(1 << 20)],
     ['assignments', 'a=b '.repeat(1 << 18)],
+    ['glued assignments', 'a=b='.repeat(1 << 18)],
+    ['kept values', 'token=$T '.repeat(1 << 17)],
+    ['open backticks', 'token=`'.repeat(150_000)],
     ['secret assignments', 'token=x '.repeat(1 << 17)],
     ['unterminated quotes', 'token="'.repeat(150_000)],
     ['flags', '--token '.repeat(131_072)],
@@ -94,6 +109,120 @@ describe('redactSecrets', () => {
     const started = performance.now()
     redactSecrets(input)
     expect(performance.now() - started).toBeLessThan(3_000)
+  })
+})
+
+/**
+ * Write `text` in pieces (`next` gives where each one ends) and redact it as it
+ * is written: what can go goes, what is left goes at the end.
+ */
+function redactWhileWritten(text: string, next: (at: number) => number): string[] {
+  const shown: string[] = []
+  let pending = ''
+  let tried = 0
+  for (let at = 0; at < text.length;) {
+    const end = next(at)
+    pending += text.slice(at, end)
+    at = end
+    const length = redactableLength(pending, tried)
+    if (length > 0) shown.push(redactSecrets(pending.slice(0, length)))
+    pending = pending.slice(length)
+    tried = pending.length
+  }
+  return pending ? [...shown, redactSecrets(pending)] : shown
+}
+
+/** A generator that gives the same numbers for the same seed. */
+function seeded(seed: number): (below: number) => number {
+  let state = seed
+  return (below) => {
+    state = (Math.imul(state, 1_103_515_245) + 12_345) & 0x7fffffff
+    return (state >>> 8) % below
+  }
+}
+
+describe('redactableLength', () => {
+  const PEM = '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1 c2\nGHIJ3k==\n-----END RSA PRIVATE KEY-----'
+
+  it.each([
+    ['github token', `It is ${GHP} as I said`, 'A1b2C3d4E5'],
+    ['openai key', 'It is sk-proj-abcdefghij1234567890KLMNOP as I said', 'efghij123'],
+    ['aws key', 'It is AKIAABCDEFGHIJKLMNOP as I said', 'EFGHIJ'],
+    ['google key', 'k=AIzaSyA-1234567890abcdefghijklmnopqrstu; next', '567890abc'],
+    ['slack token', 'xoxb-1234567890-abcdefghij and more', '567890-abc'],
+    ['jwt', 'It is eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N as I said', 'dozjgNryP4'],
+    ['password', 'The password: hunter2, and the user is admin', 'unter'],
+    ['password in quotes', 'The password: "correct horse battery" is good', 'horse'],
+    ['password in backticks', 'Its **password:** `correct horse battery`. Change it', 'horse'],
+    ['assignment', 'Run export API_KEY=abc123def && ./run now', 'bc123de'],
+    ['flag', 'Run gh auth login --token abc123def --hostname x', 'bc123de'],
+    ['authorization', 'Send Authorization: Bearer abc123def and go', 'bc123de'],
+    ['authorization in a command', 'curl -H "Authorization: Basic abc123def" https://x and go', 'bc123de'],
+    ['bearer', 'Send Bearer abcdefghijklmnop1234 and go', 'ghijklmnop'],
+    ['url', 'Open postgres://user:pa55word@db:5432/x and go', 'a55wor'],
+    ['key in a url', 'url: https://x/cb?access_token=abc123def&page=1 and go', 'bc123de'],
+    ['private key', `Here it is:\n\n${PEM}\n\nKeep it safe`, 'IBAAKCAQ'],
+    ['private key without its end', 'Here it is:\n-----BEGIN PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1 c2\nGHIJ3k', 'IBAAKCAQ'],
+  ])('never lets a %s out in pieces, wherever it is cut', (_name, text, secret) => {
+    const whole = redactSecrets(text)
+    expect(whole).not.toContain(secret)
+    for (let cut = 1; cut < text.length; cut++) {
+      expect(redactWhileWritten(text, (at) => (at < cut ? cut : text.length)).join('')).toBe(whole)
+    }
+    for (const size of [1, 2, 3, 7]) {
+      expect(redactWhileWritten(text, (at) => Math.min(at + size, text.length)).join('')).toBe(whole)
+    }
+  })
+
+  it('gives the same as redacting the whole text, whatever it is and however it is cut', () => {
+    const parts = [
+      GHP, 'sk-proj-abcdefghij1234567890KLMNOP', 'AKIAABCDEFGHIJKLMNOP', 'hunter2', 'pa55wörd', '密码是', PEM, '-----BEGIN PRIVATE KEY-----',
+      '-----END PRIVATE KEY-----', '-----BEGIN ', 'postgres://user:pa55@db/x', 'password', 'token', 'Authorization', 'Proxy-Authorization',
+      'Bearer', 'Basic', '--token', '-secret', 'api_key', 'note', '$TOKEN', '[REDACTED]', 'the', 'canción', '你好世界', '👩‍💻', '\u00a0', '3.14',
+    ]
+    const glue = [' ', ' ', ' ', ' ', '  ', '\n', '\r\n', '\t', ': ', ':', '=', ' = ', '"', "'", '`', ',', ';', '.', '-', '/', '(', ')', '|', '**', ':** ', '         ']
+    for (let seed = 1; seed <= 4_000; seed++) {
+      const random = seeded(seed)
+      let text = ''
+      for (let count = 2 + random(14); count > 0; count--) text += random(2) ? parts[random(parts.length)]! : glue[random(glue.length)]!
+      const size = 1 + random(12)
+      const pieces = redactWhileWritten(text, (at) => Math.min(at + 1 + random(size), text.length))
+      expect({ text, redacted: pieces.join('') }).toEqual({ text, redacted: redactSecrets(text) })
+    }
+  })
+
+  it.each([
+    ['a word that may go on', 'It opens at ni', 'It opens at '],
+    ['a finished line', 'It opens at nine.\n', 'It opens at nine.\n'],
+    ['a name and its separator', 'Use the password: ', 'Use the '],
+    ['a value that may go on', 'Use the password: hunter2', 'Use the '],
+    ['a finished value', 'Use the password: hunter2 ', 'Use the password: hunter2 '],
+    ['an open quote', 'Use password="a b ', 'Use '],
+    ['a scheme without its key', 'Send Authorization: Bearer ', 'Send '],
+    ['a flag without its value', 'Run x --token ', 'Run x '],
+    ['an open private key', 'Here it is: -----BEGIN PRIVATE KEY-----\nMIIEpA\nIBAAKC\n', 'Here it is: '],
+    ['ordinary text about secrets', 'The token is in the file, and the password too, ', 'The token is in the file, and the password too, '],
+    ['a language without spaces', '它在早上九点开', '它在早上九点'],
+    ['the first of two halves of a character', '你好👩'.slice(0, -1), '你好'],
+    ['a text without a space', 'aGVsbG8gd29ybGQ', ''],
+    ['nothing', '', ''],
+  ])('says what can go of %s', (_name, text, expected) => {
+    expect(text.slice(0, redactableLength(text))).toBe(expected)
+  })
+
+  it('looks only at what was not tried before', () => {
+    expect(redactableLength('password: hunter2', 'password: '.length)).toBe(0)
+    expect(redactableLength('password: hunter2 and', 'password: hunter2'.length)).toBe('password: hunter2 '.length)
+  })
+
+  it.each([
+    ['private key', '-----BEGIN PRIVATE KEY-----\n' + 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n'.repeat(490)],
+    ['quote', 'password="' + 'a b '.repeat(1_000)],
+    ['line without a space', 'a'.repeat(1 << 20)],
+  ])('does not get slow while a %s stays open', (_name, text) => {
+    const started = performance.now()
+    expect(redactableLength(text)).toBe(0)
+    expect(performance.now() - started).toBeLessThan(500)
   })
 })
 
