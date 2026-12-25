@@ -107,6 +107,15 @@ describe('Delegated sub-agents', () => {
     expect(said(ctx.events(subagentId))).toEqual(['I read api.ts first. Then its tests.', '\n\nIt looks fine.'])
   })
 
+  it('hands over the recent turns of the parent, however many events they hold', async () => {
+    const ctx = setup()
+    const { sessionId, parent } = await ctx.open()
+    for (let index = 0; index < 5_500; index++) parent.emit({ kind: 'turn.tool-input', toolUseId: `t${index}`, name: 'Read' })
+    finishParentTurn(parent, 'I looked at every file')
+    await ctx.service.delegate(sessionId, { description: 'Review', prompt: 'Review api.ts', contextTurns: 1 })
+    expect(ctx.helperFactory.last.sent[0]?.text).toContain('User: split the work\n\nAgent: I looked at every file')
+  })
+
   it('returns results to a waiting host and never injects them again', async () => {
     const ctx = setup()
     const { sessionId, parent } = await ctx.open()
