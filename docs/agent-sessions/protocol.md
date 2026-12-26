@@ -32,7 +32,7 @@ A scope has at most one live host. A second host for the same scope fails
 | `initialize` | `{ protocolVersions: number[], host: { name, version }, scope }` | `{ protocolVersion, runtime: RuntimeIdentity, capabilities, drivers: DriverDescriptor[] }` |
 | `session.open` | `{ sessionId?, resume?: { sessionId }, driver, model, effort?, cwd, systemPrompt?, policy: SessionPolicy, metadata?, env? }` | `{ sessionId, snapshot: SessionSnapshot }` |
 | `session.send` | `{ sessionId, input: { inputId, text, attachments?, delivery: 'queue' \| 'steer' \| 'interrupt' } }` | `{ inputId, state }` (idempotent by `inputId`) |
-| `session.interrupt` | `{ sessionId }` | `{ turnId \| null }` |
+| `session.interrupt` | `{ sessionId }` | `{ turnId: string \| null, inputIds: string[] }` (see [Stop](#stop)) |
 | `session.stopSubagents` | `{ sessionId, subagentIds? }` | `{ stopped: string[] }` (native and delegated) |
 | `session.delegate` | `{ sessionId, description, prompt, agentType?, contextTurns? }` | `{ subagentId }`, or `limit_reached` |
 | `session.waitSubagents` | `{ sessionId, subagentIds?, timeoutMs }` | `{ results: [{ subagentId, description, status, result }], running: string[] }` |
@@ -90,6 +90,26 @@ were inside the dead provider's own queue are recorded `interrupted`
 (reason `user_interrupt`) and reported by the next interruption notice. After a
 host restart an interrupted turn is never re-run, and an interrupting input that
 had not started is recorded `interrupted` (reason `restart`), like any input.
+
+### Stop
+
+`session.interrupt` stops what the agent does, now or in a moment. Its answer says what it found:
+
+| Asked for | Answer | What happens |
+| --- | --- | --- |
+| While a turn runs | `{ turnId, inputIds: [] }` | The turn ends `stopped`, with its partial text. Inputs that wait behind it go on. |
+| Before the turn of an input has begun | `{ turnId: null, inputIds }`: every input given before the stop whose turn had not begun | An input the provider has not received (its process is still starting, or a fresh provider session is pending) ends at once: `input.state { state: 'interrupted', reason: 'user_stop' }`. For one it has, the stop is kept: its turn is stopped as soon as it starts, and ends `stopped`. |
+| While an `interrupt` input cuts the turn | `{ turnId: <the turn being cut>, inputIds: [<the interrupting inputs>] }` | The interrupting inputs are stopped like any input whose turn has not begun. |
+| With nothing to stop | `{ turnId: null, inputIds: [] }` | Nothing. |
+
+Inputs sent after the stop go on; a turn that the provider gives to one of them
+together with a stopped one is not stopped. If the provider does not end the
+turn, or does not begin the one that was stopped, within the interrupt grace
+(5 s), Core retires the process (reason `user_stop`): the turn ends `stopped`,
+an input that had not begun ends `interrupted`.
+
+An older Core (before contract 6.1) answers without `inputIds` and forgets a
+stop asked for before the turn began: the host has to ask again when it starts.
 
 ### Session environment
 

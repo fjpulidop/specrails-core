@@ -44,6 +44,12 @@ export interface SessionConfig {
   wholeTexts?: boolean
 }
 
+/** What a stop found: the turn that ran, and the inputs whose turn had not begun. */
+export interface Stopped {
+  turnId: string | null
+  inputIds: string[]
+}
+
 /** What `session.update` can change: configuration, and a request for a fresh provider session. */
 export interface SessionChanges {
   model?: string
@@ -127,6 +133,8 @@ export class ActiveSession {
   private retiring: Promise<void> | null = null
   /** Inputs written to the live process whose turn has not started yet (they die with it). */
   private readonly inFlightInputs = new Set<string>()
+  /** Of those, the ones that were stopped already: their turn is stopped as soon as it starts. */
+  private readonly stoppedInputs = new Set<string>()
   /**
    * The turn's messages, and its text around a tool call, arrive with no
    * whitespace between them. `broken` = text was streamed and a tool call
@@ -257,15 +265,25 @@ export class ActiveSession {
     return { inputId: input.inputId, state: this.state.inputs[input.inputId]?.state ?? 'accepted' }
   }
 
-  async interrupt(): Promise<string | null> {
+  /**
+   * Stop the running turn; the inputs that wait behind it go on. With no turn
+   * running, stop the ones already given: what the provider never received ends
+   * here, and the turn of the rest is stopped as soon as it starts. A turn that
+   * a correction is already cutting is over for whoever stops: what they stop
+   * is the correction.
+   */
+  interrupt(): Stopped {
     this.assertOpen()
     const turn = this.state.openTurn
-    if (!turn || !this.driver) return null
-    await this.driver.interrupt()
-    this.timers.arm('interruptGrace', this.deps.interruptGraceMs ?? 5_000, () => {
-      if (this.state.openTurn?.turnId === turn.turnId) void this.retire('user_stop', { turnStatus: 'stopped', subagentPhase: 'stopped', reason: 'user_stop' })
-    })
-    return turn.turnId
+    if (turn && !this.isBeingCut(turn.turnId)) {
+      this.stopTurn()
+      return { turnId: turn.turnId, inputIds: [] }
+    }
+    const inputIds = turn ? this.corrections() : [...new Set([...Object.keys(this.state.inputs).filter((id) => this.waiting(id)), ...this.inFlightInputs])]
+    for (const id of inputIds) if (this.inFlightInputs.has(id)) this.stoppedInputs.add(id)
+    this.endUnsent(inputIds.filter((id) => !this.inFlightInputs.has(id)))
+    if (turn || this.stoppedInputs.size > 0) this.armStopGrace()
+    return { turnId: turn?.turnId ?? null, inputIds }
   }
 
   async stopSubagents(ids?: string[]): Promise<string[]> {
@@ -468,12 +486,50 @@ export class ActiveSession {
 
   private async stopForInterrupt(driver: DriverSession, turnId: string): Promise<void> {
     this.armInterruptGrace(turnId)
+    // The input is held either way: it runs when the turn ends, or after the grace retires the process.
+    await this.askToStop(driver)
+  }
+
+  /** Ask the provider to end its turn. If it does not take it, the grace that runs ends the process. */
+  private async askToStop(driver: DriverSession): Promise<void> {
     try {
       await driver.interrupt()
     } catch (error) {
-      // The input is held either way: it runs when the turn ends, or after the grace retires the process.
+      if (this.state.status === 'closed') return
       this.commit([{ type: 'provider.diagnostic', level: 'warning', code: 'provider.interrupt_failed', message: (error as Error).message.slice(0, 2_000) }])
     }
+  }
+
+  private stopTurn(): void {
+    this.armStopGrace()
+    if (this.driver) void this.askToStop(this.driver)
+  }
+
+  /** The provider has this long to end the turn, or to begin the one that was stopped before it did. */
+  private armStopGrace(): void {
+    const turnId = this.state.openTurn?.turnId
+    this.timers.arm('interruptGrace', this.deps.interruptGraceMs ?? 5_000, () => {
+      if (this.stoppedInputs.size > 0 || (turnId !== undefined && this.state.openTurn?.turnId === turnId)) void this.retire('user_stop', { turnStatus: 'stopped', subagentPhase: 'stopped', reason: 'user_stop' })
+    })
+  }
+
+  /** A newer message is cutting this turn. */
+  private isBeingCut(turnId: string): boolean {
+    return this.pendingInterrupt?.turnId === turnId || this.freshCutTurnId === turnId
+  }
+
+  /** The messages that cut the running turn and have not begun. */
+  private corrections(): string[] {
+    return [...(this.pendingInterrupt?.inputs ?? []), ...this.freshQueue.filter((input) => input.delivery === 'interrupt')].map((input) => input.inputId).filter((id) => this.waiting(id))
+  }
+
+  /** Stopped before the provider received them: they end here, and no queue keeps them. */
+  private endUnsent(inputIds: readonly string[]): void {
+    if (inputIds.length === 0) return
+    for (const queue of [this.heldInputs, this.interruptQueue, this.freshQueue]) queue.splice(0, queue.length, ...queue.filter((input) => !inputIds.includes(input.inputId)))
+    this.forgetPendingInterrupt(inputIds)
+    if (this.corrections().length === 0) this.freshCutTurnId = null
+    this.commit(inputIds.map((inputId) => ({ type: 'input.state' as const, inputId, state: 'interrupted' as const, reason: 'user_stop' })))
   }
 
   private armInterruptGrace(turnId: string): void {
@@ -495,8 +551,8 @@ export class ActiveSession {
     this.carryingInputs = carried.length > 0
     try {
       await this.retire('user_stop', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'user_interrupt', completeStarted: true, keepInputIds: new Set(carried.map((input) => input.inputId)) })
-      if (this.state.status === 'closed' || carried.length === 0) return
-      await this.writeInOrder(carried)
+      if (this.state.status === 'closed') return
+      await this.writeInOrder(carried.filter((input) => this.waiting(input.inputId)))
     } finally {
       this.carryingInputs = false
     }
@@ -546,11 +602,7 @@ export class ActiveSession {
       // The provider did not end the turn: retire the process; the held inputs go to the fresh one.
       if (this.state.openTurn?.turnId === turn.turnId) void this.retire('user_stop', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'user_interrupt', completeStarted: true })
     })
-    try {
-      await driver.interrupt()
-    } catch (error) {
-      this.commit([{ type: 'provider.diagnostic', level: 'warning', code: 'provider.interrupt_failed', message: (error as Error).message.slice(0, 2_000) }])
-    }
+    await this.askToStop(driver)
   }
 
   /** Deliver, in order, the inputs held while a fresh provider session was pending. */
@@ -567,6 +619,10 @@ export class ActiveSession {
     return state === 'accepted' || state === 'queued'
   }
 
+  private isOver(inputId: string): boolean {
+    return this.state.inputs[inputId] !== undefined && !this.waiting(inputId)
+  }
+
   /** Write one input to the provider; a failed write leaves the input `interrupted`, never half-sent. */
   private async write(input: DriverInput): Promise<void> {
     try {
@@ -574,10 +630,14 @@ export class ActiveSession {
         // Never hand an input to a process that is being retired: wait, then
         // deliver it to the next one unless the teardown ended it.
         if (this.retiring) { await this.retiring; continue }
-        const state = this.state.inputs[input.inputId]?.state
-        if (state !== undefined && state !== 'accepted' && state !== 'queued') return
+        if (this.isOver(input.inputId)) return
         const driver = await this.ensureDriver()
         if (this.retiring) continue
+        if (this.isOver(input.inputId)) {
+          // It was stopped while the process started, which now waits like any idle one.
+          if (!this.state.openTurn && this.state.phase === 'idle') this.enterIdle()
+          return
+        }
         this.inFlightInputs.add(input.inputId)
         await this.sendSeeded(driver, input)
         return
@@ -693,8 +753,13 @@ export class ActiveSession {
         const input = this.state.inputs[event.inputId]
         if (!input || input.state === event.state) return
         if (event.state === 'rejected') this.forgetPendingInterrupt([event.inputId])
-        if (event.state === 'completed' || event.state === 'rejected') this.inFlightInputs.delete(event.inputId)
+        if (event.state === 'completed' || event.state === 'rejected') {
+          this.inFlightInputs.delete(event.inputId)
+          this.stoppedInputs.delete(event.inputId)
+        }
         this.commit([{ type: 'input.state', inputId: event.inputId, state: event.state, ...(this.state.openTurn && event.state !== 'queued' ? { turnId: this.state.openTurn.turnId } : {}), ...(event.reason ? { reason: event.reason } : {}) }])
+        // The turn that runs has taken in a message that was stopped before it.
+        if (event.state === 'started' && this.state.openTurn && this.stoppedInputs.delete(event.inputId)) this.stopTurn()
         return
       }
       case 'turn.started':
@@ -791,6 +856,9 @@ export class ActiveSession {
       { type: 'turn.started', turnId: this.deps.ids.turn(), origin, inputIds: [...inputIds], ...(triggeredBy && triggeredBy.length > 0 ? { trigger: { subagentIds: triggeredBy } } : {}) },
     ])
     this.armTurnInactivity()
+    // Stopped before it began. A turn that also has a message sent after the stop is that message's, and goes on.
+    const stopped = inputIds.filter((id) => this.stoppedInputs.delete(id))
+    if (stopped.length > 0 && stopped.length === inputIds.length) this.stopTurn()
   }
 
   private completeTurn(reportedStatus: 'completed' | 'failed' | 'stopped', reportedText: string, reported: ReportedUsage, error?: string, context?: ContextUsage): void {
@@ -799,8 +867,7 @@ export class ActiveSession {
     // The turn's own tool calls end with it; background sub-agents' calls go on.
     this.forgetTools((owner) => owner === null || this.state.subagents[owner]?.phase !== 'running')
     // A stop the application asked for to run an interrupting input is an interruption.
-    const cut = this.pendingInterrupt?.turnId === turn.turnId || this.freshCutTurnId === turn.turnId
-    const status = reportedStatus === 'stopped' && cut ? 'interrupted' : reportedStatus
+    const status = reportedStatus === 'stopped' && this.isBeingCut(turn.turnId) ? 'interrupted' : reportedStatus
     this.freshCutTurnId = null
     // Commit buffered deltas first so a cut turn keeps the partial text it streamed.
     this.commitBuffered(this.output.drainTurn(turn.turnId))
@@ -818,6 +885,8 @@ export class ActiveSession {
       const state = this.state.inputs[id]?.state
       if (state !== 'accepted' && state !== 'queued') this.inFlightInputs.delete(id)
     }
+    // What was stopped and has not begun has its own time to do it.
+    if (this.stoppedInputs.size > 0) this.armStopGrace()
     // Autonomous work is counted from the end of the user's own turn.
     if (turn.origin === 'user') this.autonomousSince = this.deps.clock.now()
     else this.addBackgroundSpend(usage.costUsd)
@@ -1272,18 +1341,20 @@ export class ActiveSession {
     if (teardown.final) this.freshQueue.length = 0
     this.freshCutTurnId = null
     for (const input of Object.values(this.state.inputs)) {
-      if (teardown.keepInputIds?.has(input.inputId) || heldForFresh.has(input.inputId)) continue
+      const wasStopped = this.stoppedInputs.has(input.inputId)
+      if ((teardown.keepInputIds?.has(input.inputId) && !wasStopped) || heldForFresh.has(input.inputId)) continue
       if (input.state === 'started' && teardown.completeStarted) {
         bodies.push({ type: 'input.state', inputId: input.inputId, state: 'completed', ...(input.turnId ? { turnId: input.turnId } : {}) })
         continue
       }
       if (input.state === 'accepted' || input.state === 'queued' || input.state === 'started') {
-        bodies.push({ type: 'input.state', inputId: input.inputId, state: 'interrupted', reason: teardown.reason })
+        bodies.push({ type: 'input.state', inputId: input.inputId, state: 'interrupted', reason: wasStopped ? 'user_stop' : teardown.reason })
       }
     }
     this.heldInputs.length = 0
     this.interruptQueue.length = 0
     this.inFlightInputs.clear()
+    this.stoppedInputs.clear()
     this.pendingInterrupt = null
     // With delegated work still running the session stays in the background.
     const nextPhase = this.delegatedLive().length > 0 ? 'background' : 'idle'
