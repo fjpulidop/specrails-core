@@ -1,5 +1,37 @@
 # Changelog
 
+## [7.2.0](https://github.com/fjpulidop/specrails-core/compare/v7.1.0...v7.2.0) (2026-12-26)
+
+
+### Features
+
+* **sessions:** give Claude's text while it is written ([f3b8cd2](https://github.com/fjpulidop/specrails-core/commit/f3b8cd2489d29d056a21ade0feb5dbffa9089ce7))
+* **sessions:** give Claude's text while it is written, keep an early stop, and say why a turn failed ([2cec6f7](https://github.com/fjpulidop/specrails-core/commit/2cec6f772c44f111000d3242eace36f0ae36f4d2))
+* **sessions:** say why a turn failed, and never as the agent's own words ([4389b44](https://github.com/fjpulidop/specrails-core/commit/4389b44da82aa06bb784e0d1ee4845cd43d13f0b))
+
+
+### Bug Fixes
+
+* **redaction:** end a value where its quotes or its code span end ([f71276c](https://github.com/fjpulidop/specrails-core/commit/f71276ca17cef1e19e4845f710b72fae67e04052))
+* **redaction:** let a text go on after it names a private key ([52a8863](https://github.com/fjpulidop/specrails-core/commit/52a8863ef8785967bb96cfb66fd88b65aee117be))
+* **redaction:** redact what Markdown and cut texts hid ([675fa6e](https://github.com/fjpulidop/specrails-core/commit/675fa6e14d59d9fda73c175e60086f6301e2bcc7))
+* **redaction:** take only the port of a host for a port ([0fd2b21](https://github.com/fjpulidop/specrails-core/commit/0fd2b21d9923c16d98ce7a5777d55e59a78e33d9))
+* **sessions:** ask for whole messages where one came changed ([f842b5f](https://github.com/fjpulidop/specrails-core/commit/f842b5f1bb60b6bce5081939e769f6c9e11a7ff4))
+* **sessions:** do not go on in a Codex thread that never had a turn ([d914ec2](https://github.com/fjpulidop/specrails-core/commit/d914ec2a2e39d3c34f5f5dc245b239c2350b32b3))
+* **sessions:** hand a sub-agent the parent's recent turns, however long ([e15c8a3](https://github.com/fjpulidop/specrails-core/commit/e15c8a300f4d269baac942e247e70a4644f1b464))
+* **sessions:** keep a stop asked for before the turn has begun ([00bfd1a](https://github.com/fjpulidop/specrails-core/commit/00bfd1a2e2df913f2cfd43fb6d2caffbe1e59048))
+* **sessions:** keep the texts of a sub-agent apart ([fd24ec1](https://github.com/fjpulidop/specrails-core/commit/fd24ec13910e56d7866d6f4a02f5d551857de442))
+* **sessions:** leave old sub-agents behind when a turn starts ([7c9c087](https://github.com/fjpulidop/specrails-core/commit/7c9c087dbfd5aa61c6fcea37851b2f67b5c75d01))
+* **sessions:** leave out the texts of nothing but blanks ([1149b64](https://github.com/fjpulidop/specrails-core/commit/1149b64b66d9350ac896ee110234d49a3c6d7524))
+* **sessions:** redact the open end of a text only where it was cut ([2bbf5dd](https://github.com/fjpulidop/specrails-core/commit/2bbf5dda48262efac0299f069c0051f37033a011))
+* **sessions:** show the last word of a text that nobody closes ([7eece78](https://github.com/fjpulidop/specrails-core/commit/7eece7832278eb6075e03198ce997537e3436d11))
+* **sessions:** start again on Windows without administrator rights ([800a4e9](https://github.com/fjpulidop/specrails-core/commit/800a4e94efb985108808523f33400621d070ee6d))
+
+
+### Miscellaneous
+
+* promote staging to main ([30daf4d](https://github.com/fjpulidop/specrails-core/commit/30daf4d67e099b1b0c1c323423063cc1f11390bb))
+
 ## [7.1.0](https://github.com/fjpulidop/specrails-core/compare/v7.0.0...v7.1.0) (2026-12-22)
 
 
