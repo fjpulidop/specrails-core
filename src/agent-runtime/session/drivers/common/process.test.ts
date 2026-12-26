@@ -3,7 +3,7 @@ import path from 'node:path'
 
 import { describe, expect, it } from 'vitest'
 
-import { spawnResidentProcess, type ProcessExit } from './process.js'
+import { MAX_LINE_BYTES, spawnResidentProcess, type ProcessExit } from './process.js'
 
 const node = process.execPath
 
@@ -38,6 +38,25 @@ describe('resident provider process', () => {
     const { proc, lines } = run("process.stdout.write('a\\r\\nb');setTimeout(()=>process.stdout.write('c\\n\\nd'),20)")
     await proc.exited
     expect(lines).toEqual(['a', 'bc', 'd'])
+  })
+
+  it('drops a line that is too long whole, says how it began, and reads the next one', async () => {
+    const lines: string[] = [], heads: string[] = []
+    const script = `process.stdout.write('{"id":2,' + 'x'.repeat(${MAX_LINE_BYTES} + 3000000) + 'tail\\nnext\\n')`
+    const proc = spawnResidentProcess({ command: node, args: ['-e', script], cwd: process.cwd(), env: process.env }, { onLine: (line) => lines.push(line), onDropped: (head) => heads.push(head) })
+    await proc.exited
+    expect(lines).toEqual(['next'])
+    expect(heads).toHaveLength(1)
+    expect(heads[0]).toMatch(/^\{"id":2,x+$/)
+    expect(heads[0]!.length).toBeLessThanOrEqual(1_024)
+  })
+
+  it('reads a long line that fits', async () => {
+    const lines: string[] = []
+    const proc = spawnResidentProcess({ command: node, args: ['-e', "process.stdout.write('é'.repeat(4000000) + '\\nnext\\n')"], cwd: process.cwd(), env: process.env }, { onLine: (line) => lines.push(line) })
+    await proc.exited
+    expect(lines.map((line) => line.length)).toEqual([4_000_000, 4])
+    expect(lines[0]).toBe('é'.repeat(4_000_000))
   })
 
   it.skipIf(process.platform === 'win32')('lets a cooperative process stop gracefully on SIGTERM', async () => {

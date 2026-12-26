@@ -151,6 +151,7 @@ export class ClaudeDriverFactory implements DriverFactory {
             sink(event)
           }
         },
+        onDropped: () => { if (!closed) sink({ kind: 'diagnostic', level: 'warning', code: 'provider.line_too_large', message: 'Claude said something too large to read, and it was left out' }) },
         onStderr: (chunk) => words.add(chunk),
       },
     )
