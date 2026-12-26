@@ -88,6 +88,18 @@ export const DRIVER_CONFORMANCE: readonly ConformanceCheck[] = Object.freeze([
     },
   },
   {
+    name: 'says its text once: what the turn streams is what it ends with',
+    async run(harness) {
+      const { events } = await oneTurn(harness)
+      const streamed = events().flatMap((event) => (event.type === 'turn.output' && event.channel === 'text' ? [event.delta] : [])).join('').trim()
+      const done = events().find((event): event is Extract<SessionEventBody, { type: 'turn.completed' }> => event.type === 'turn.completed')
+      assert(done, 'a turn completed')
+      const text = done.text.trim()
+      assert(streamed.endsWith(text), 'the streamed text ends with the text of the turn')
+      assert(streamed.indexOf(text) === streamed.length - text.length, 'the text of the turn is streamed only once')
+    },
+  },
+  {
     name: 'declares its interrupt mechanism and treats an interrupt on an idle session as a queued input',
     async run(harness) {
       const caps = harness.factory().descriptor.capabilities

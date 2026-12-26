@@ -1,4 +1,6 @@
-import type { ContextUsage, SubagentPhase, TokenCounts } from '../../domain/types.js'
+import { cutText } from '../../../../shared/secret-redaction.js'
+import { failureOf } from '../../domain/turn-failure.js'
+import type { ContextUsage, SubagentPhase, TokenCounts, TurnFailure } from '../../domain/types.js'
 import type { ToolActivity } from '../../domain/events.js'
 import type { DriverEvent } from '../../ports.js'
 import type { ReportedUsage } from '../../domain/usage.js'
@@ -25,7 +27,7 @@ const num = (value: unknown): number | null => (typeof value === 'number' && Num
 
 function preview(value: unknown, limit = 16_384): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value ?? '')
-  return text.length > limit ? `${text.slice(0, limit)}…` : text
+  return text.length > limit ? `${cutText(text, limit)}…` : text
 }
 
 function toolName(item: Json): string {
@@ -77,8 +79,27 @@ function tokenCounts(usage: Json): TokenCounts | null {
   }
 }
 
+/** Its own moderation says it only in the sentence when the API does not name the policy. */
+const FLAGGED = /\bflagged (?:as|for) (?:possibl|potential)/i
+
+/**
+ * What Codex types of a turn that failed (`codexErrorInfo`, codex-cli 0.177.4): a name, or an
+ * object with one key and the HTTP status of the answer. What it has no name for is `other`.
+ */
+function typedFailure(error: Json, sentence: string): TurnFailure | undefined {
+  const info = error.codexErrorInfo
+  const [name, detail] = typeof info === 'string' ? [info, null] : Object.entries(obj(info))[0] ?? []
+  const status = num(obj(detail).httpStatusCode)
+  if (name === 'unauthorized' || status === 401) return { kind: 'signed_out' }
+  if (name === 'usageLimitExceeded' || name === 'rateLimitExceeded' || status === 429) return { kind: 'limit' }
+  if (name === 'cyberPolicy' || FLAGGED.test(sentence)) return { kind: 'refused' }
+  if (name === 'serverOverloaded' || name === 'internalServerError' || (status !== null && status >= 500)) return failureOf(sentence) ?? { kind: 'provider_unavailable', network: false }
+  return undefined
+}
+
 export class CodexTranslator {
   private rootThread: string | null = null
+  private isRootReported = false
   private rootTurn: string | null = null
   /** Inputs whose `turn/start` was acknowledged, waiting for the turn notification. */
   private pendingInputs: string[] = []
@@ -118,7 +139,7 @@ export class CodexTranslator {
     const threadId = str(params.threadId)
     if (method === 'error') {
       const message = str(obj(params.error).message) ?? 'Codex reported an error'
-      return [{ kind: 'diagnostic', level: 'warning', code: params.willRetry === true ? 'provider.retrying' : 'provider.error', message: message.slice(0, 2_000) }]
+      return [{ kind: 'diagnostic', level: 'warning', code: params.willRetry === true ? 'provider.retrying' : 'provider.error', message: cutText(message, 2_000) }]
     }
     // Account-wide, not per thread: the plan's usage windows.
     if (method === 'account/rateLimits/updated') {
@@ -144,14 +165,18 @@ export class CodexTranslator {
         this.rootContext = null
         const inputIds = this.pendingInputs
         this.pendingInputs = []
-        return [{ kind: 'turn.started', trigger: inputIds.length > 0 ? 'input' : 'continuation', inputIds }]
+        const started: DriverEvent = { kind: 'turn.started', trigger: inputIds.length > 0 ? 'input' : 'continuation', inputIds }
+        if (this.isRootReported) return [started]
+        // Codex writes a thread down with its first turn: one without turns cannot be resumed.
+        this.isRootReported = true
+        return [{ kind: 'provider.ref', providerSessionRef: this.rootThread! }, started]
       }
       case 'item/agentMessage/delta': {
         const delta = str(params.delta)
         const itemId = str(params.itemId)
         if (!delta || !itemId || this.completedItems.has(itemId)) return []
         this.streamed.set(itemId, (this.streamed.get(itemId) ?? '') + delta)
-        return [{ kind: 'turn.output', channel: 'text', delta }]
+        return [{ kind: 'turn.output', channel: 'text', delta, messageId: itemId }]
       }
       case 'item/started':
       case 'item/completed':
@@ -187,12 +212,14 @@ export class CodexTranslator {
         this.rootTurn = null
         const context: ContextUsage | undefined = this.rootContext ? { ...this.rootContext, model: this.model } : undefined
         this.rootContext = null
-        const error = str(obj(turn.error).message)
+        const error = status === 'failed' && !interrupted ? str(obj(turn.error).message) ?? 'Codex turn failed' : undefined
+        const failure = error === undefined ? undefined : typedFailure(obj(turn.error), error)
         events.push({
           kind: 'turn.completed',
           status: interrupted ? 'stopped' : status === 'failed' ? 'failed' : 'completed',
           text: this.rootFinal ?? this.rootText,
-          ...(status === 'failed' && !interrupted ? { error: error ?? 'Codex turn failed' } : {}),
+          ...(error === undefined ? {} : { error }),
+          ...(failure ? { failure } : {}),
           usage: { ...(this.rootUsage ? tokens(this.rootUsage) : {}), model: this.model },
           ...(context ? { context } : {}),
         })
@@ -271,7 +298,7 @@ export class CodexTranslator {
       const text = str(item.text) ?? ''
       const already = this.streamed.get(id) ?? ''
       const rest = text.startsWith(already) ? text.slice(already.length) : ''
-      if (rest) events.push(owner === null ? { kind: 'turn.output', channel: 'text', delta: rest } : { kind: 'subagent.output', subagentId: owner, channel: 'text', delta: rest })
+      if (text || already) events.push(owner === null ? { kind: 'turn.output', channel: 'text', delta: rest, messageId: id, ended: true } : { kind: 'subagent.output', subagentId: owner, channel: 'text', delta: rest, ended: true })
       if (owner === null) {
         this.rootText = this.rootText ? `${this.rootText}\n\n${text}` : text
         if (item.phase === 'final_answer') this.rootFinal = text

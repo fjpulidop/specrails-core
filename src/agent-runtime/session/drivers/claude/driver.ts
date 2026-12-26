@@ -3,8 +3,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
+import { cutText } from '../../../../shared/secret-redaction.js'
 import type { DriverDescriptor } from '../../domain/types.js'
 import type { CloseReason, DriverEventSink, DriverFactory, DriverInput, DriverOpenSpec, DriverSession } from '../../ports.js'
+import { LastWords } from '../common/last-words.js'
 import { spawnResidentProcess, type ProcessSpawner, type ProviderProcess } from '../common/process.js'
 import { claudeArgs, claudeEnv } from './argv.js'
 import { ClaudeTranslator } from './translator.js'
@@ -12,7 +14,7 @@ import { ClaudeTranslator } from './translator.js'
 export const CLAUDE_DESCRIPTOR: DriverDescriptor = Object.freeze({
   id: 'claude',
   displayName: 'Claude Code',
-  testedVersions: ['2.1.285'],
+  testedVersions: ['2.1.285', '2.1.356'],
   capabilities: Object.freeze({
     resident: true,
     nativeInputQueue: true,
@@ -42,6 +44,16 @@ export interface ClaudeDriverOptions {
 }
 
 const IMAGE_TYPES: Readonly<Record<string, string>> = Object.freeze({ '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' })
+
+/**
+ * A `MessageDisplay` hook changes what the person sees of a message, and it gets
+ * the whole message: with one in the project nothing is shown before it is whole.
+ */
+function changesMessages(cwd: string): boolean {
+  return ['settings.json', 'settings.local.json'].some((name) => {
+    try { return readFileSync(path.join(cwd, '.claude', name), 'utf8').includes('"MessageDisplay"') } catch { return false }
+  })
+}
 
 function userContent(input: DriverInput): unknown {
   const files = (input.attachments ?? []).filter((item) => item.kind === 'file' || !IMAGE_TYPES[path.extname(item.path).toLowerCase()])
@@ -104,6 +116,8 @@ class ClaudeDriverSession implements DriverSession {
 
 export class ClaudeDriverFactory implements DriverFactory {
   readonly descriptor = CLAUDE_DESCRIPTOR
+  /** Projects where a message came changed: their settings do not say it when a plugin brings the hook. */
+  private readonly changing = new Set<string>()
 
   constructor(private readonly options: ClaudeDriverOptions = {}) {}
 
@@ -119,19 +133,25 @@ export class ClaudeDriverFactory implements DriverFactory {
     }
     const cleanup = () => { if (promptDir) rmSync(promptDir, { recursive: true, force: true }) }
     let closed = false
+    const words = new LastWords()
     const spawner = this.options.spawner ?? spawnResidentProcess
     const child = spawner(
-      { command: this.options.binary ?? 'claude', args: claudeArgs(spec, systemPromptFile ? { systemPromptFile } : {}), cwd: spec.cwd, env: claudeEnv(spec.policy, this.options.env ?? process.env), ...(spec.env ? { extraEnv: spec.env } : {}) },
+      { command: this.options.binary ?? 'claude', args: claudeArgs(spec, { ...(systemPromptFile ? { systemPromptFile } : {}), wholeMessages: this.changing.has(spec.cwd) || changesMessages(spec.cwd) }), cwd: spec.cwd, env: claudeEnv(spec.policy, this.options.env ?? process.env), ...(spec.env ? { extraEnv: spec.env } : {}) },
       {
         onLine: (line) => {
           if (closed) return
           let frame: Record<string, unknown>
           try { frame = JSON.parse(line) as Record<string, unknown> } catch {
-            sink({ kind: 'diagnostic', level: 'warning', code: 'provider.unparseable', message: line.slice(0, 500) })
+            words.add(`${line}\n`)
+            sink({ kind: 'diagnostic', level: 'warning', code: 'provider.unparseable', message: cutText(line, 500) })
             return
           }
-          for (const event of translator.translate(frame)) sink(event)
+          for (const event of translator.translate(frame)) {
+            if (event.kind === 'diagnostic' && event.code === 'provider.text-changed') this.changing.add(spec.cwd)
+            sink(event)
+          }
         },
+        onStderr: (chunk) => words.add(chunk),
       },
     )
     const session = new ClaudeDriverSession(child, translator, this.options.terminateGraceMs ?? 5_000, cleanup)
@@ -139,7 +159,7 @@ export class ClaudeDriverFactory implements DriverFactory {
     void child.exited.then((exit) => {
       cleanup()
       // An exit we asked for is not a crash; lines printed while stopping were already delivered.
-      if (!closed && !closeRequested) sink({ kind: 'process.exited', exitCode: exit.exitCode, signal: exit.signal })
+      if (!closed && !closeRequested) sink({ kind: 'process.exited', ...exit, said: words.text })
       closed = true
     })
     const originalClose = session.close.bind(session)

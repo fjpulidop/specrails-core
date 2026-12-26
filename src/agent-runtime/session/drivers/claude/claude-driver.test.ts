@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it } from 'vitest'
@@ -6,7 +9,7 @@ import { SessionService } from '../../application/session-service.js'
 import type { SessionEventBody } from '../../domain/events.js'
 import { DEFAULT_LIMITS, resolvePolicy } from '../../domain/policy.js'
 import { FakeClock, SequentialIds } from '../../testing/fake-clock.js'
-import { FixtureReplayer } from '../../testing/fixture-replayer.js'
+import { FixtureReplayer, loadFixture, type FixtureRow } from '../../testing/fixture-replayer.js'
 import { MemoryJournal } from '../../testing/memory-journal.js'
 import { catalogOf } from '../../testing/scripted-driver.js'
 import type { ProcessSpawner } from '../common/process.js'
@@ -18,7 +21,7 @@ const fixture = (name: string) => fileURLToPath(new URL(`../../testing/fixtures/
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 
 /** Spawns each replayer in order (one per provider process). */
-function sequence(...replayers: FixtureReplayer[]): ProcessSpawner {
+function sequence(...replayers: Array<Pick<FixtureReplayer, 'spawner'>>): ProcessSpawner {
   let index = 0
   return (spec, handlers) => {
     const replayer = replayers[index++]
@@ -27,7 +30,7 @@ function sequence(...replayers: FixtureReplayer[]): ProcessSpawner {
   }
 }
 
-function setup(...replayers: FixtureReplayer[]) {
+function setup(...replayers: Array<Pick<FixtureReplayer, 'spawner'>>) {
   const journal = new MemoryJournal()
   const clock = new FakeClock()
   const factory = new ClaudeDriverFactory({ spawner: sequence(...replayers), terminateGraceMs: 10 })
@@ -146,6 +149,85 @@ describe('Claude driver against recorded transcripts', () => {
     const costs = of(ctx.events(sessionId), 'turn.completed').map((turn) => turn.usage.costUsd)
     // Session-cumulative USD continues across --resume: the resumed turn records only its own delta.
     expect(costs.at(-1)).toBeCloseTo(0.0698117 - 0.0636739, 7)
+  })
+})
+
+describe('Claude text as it is written (contract 6.1)', () => {
+  /** The events of a recorded turn, with the time that passed between its frames. */
+  async function play(rows: FixtureRow[]) {
+    const replayer = new FixtureReplayer(rows)
+    const times = rows.filter((row) => row.dir === 'out').map((row) => row.t)
+    let now = 0
+    const ctx = setup({
+      spawner: (spec, handlers) => replayer.spawner(spec, {
+        ...handlers,
+        onLine: (line) => { const at = times.shift()!; ctx.clock.advance(at - now); now = at; handlers.onLine(line) },
+      }),
+    })
+    const { sessionId } = await ctx.service.open({ driver: 'claude', model: 'haiku', cwd: '/repo', policy: { subagents: 'enabled' } })
+    await ctx.service.send(sessionId, { inputId: 'u1', text: 'Read both files and sum up', delivery: 'queue' })
+    await drain(replayer)
+    return ctx.journal.events(sessionId).map((envelope) => envelope.event)
+  }
+
+  it('records the answer while it is written, once, with the text and the usage of the whole messages', async () => {
+    const rows = loadFixture(fixture('claude-streamed'))
+    const streamed = await play(rows)
+    const whole = await play(rows.filter((row) => row.json?.type !== 'stream_event'))
+    const text = (events: SessionEventBody[]) => of(events, 'turn.output').map((event) => event.delta).join('')
+    expect(text(streamed)).toBe(text(whole))
+    expect(of(streamed, 'turn.completed')).toEqual(of(whole, 'turn.completed'))
+    expect(of(streamed, 'turn.tool')).toEqual(of(whole, 'turn.tool'))
+
+    const answer = streamed.filter((event) => event.type === 'turn.output' && event.messageId === 'msg_011CiNGbNRuEYMEBVTaTViWK')
+    expect(answer.length).toBeGreaterThan(8)
+    expect(Date.parse(answer.at(-1)!.at) - Date.parse(answer[0]!.at)).toBeGreaterThan(500)
+    expect(streamed.filter((event) => event.type.startsWith('turn.tool')).map((event) => event.type)).toEqual([
+      'turn.tool-input', 'turn.tool', 'turn.tool', 'turn.tool-input', 'turn.tool', 'turn.tool',
+    ])
+  })
+
+  it('asks for whole messages when a hook of the project may change what is shown of them', async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), 'claude-driver-'))
+    try {
+      const argsOf = async () => {
+        const replayer = FixtureReplayer.fromFile(fixture('claude-fg'))
+        const ctx = setup(replayer)
+        const { sessionId } = await ctx.service.open({ driver: 'claude', model: 'haiku', cwd, policy: { subagents: 'enabled' } })
+        await ctx.service.send(sessionId, { inputId: 'in-1', text: 'Use a foreground agent', delivery: 'queue' })
+        await drain(replayer)
+        return replayer.last.spec.args
+      }
+      expect(await argsOf()).toContain('--include-partial-messages')
+      mkdirSync(path.join(cwd, '.claude'))
+      writeFileSync(path.join(cwd, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { MessageDisplay: [{ hooks: [{ type: 'command', command: 'cat' }] }] } }))
+      expect(await argsOf()).not.toContain('--include-partial-messages')
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('asks for whole messages from then on in a project where one came changed: a plugin can bring the hook', async () => {
+    const started: Array<{ args: string[]; print(frame: unknown): void }> = []
+    const factory = new ClaudeDriverFactory({
+      spawner: (spec, handlers) => {
+        started.push({ args: spec.args, print: (frame) => handlers.onLine(JSON.stringify(frame)) })
+        return { pid: 1, write: () => true, endInput: () => {}, terminate: () => new Promise(() => {}), exited: new Promise(() => {}) }
+      },
+    })
+    const argsOf = async (cwd: string) => {
+      await factory.open({ sessionId: 's', generation: 1, cwd, model: 'haiku', effort: null, systemPrompt: null, providerSessionRef: null, policy: resolvePolicy({ subagents: 'enabled' }, CLAUDE_DESCRIPTOR) }, () => {})
+      return started.at(-1)!.args
+    }
+    expect(await argsOf('/shop')).toContain('--include-partial-messages')
+    const stream = (event: unknown) => ({ type: 'stream_event', parent_tool_use_id: null, event })
+    started[0]!.print({ type: 'system', subtype: 'init', session_id: 'p', model: 'haiku' })
+    started[0]!.print(stream({ type: 'message_start', message: { id: 'msg_1', role: 'assistant', content: [] } }))
+    started[0]!.print(stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'It opens at nine.' } }))
+    expect(await argsOf('/shop')).toContain('--include-partial-messages')
+    started[0]!.print({ type: 'assistant', parent_tool_use_id: null, message: { id: 'msg_1', role: 'assistant', content: [{ type: 'text', text: 'IT OPENS AT NINE.' }] } })
+    expect(await argsOf('/shop')).not.toContain('--include-partial-messages')
+    expect(await argsOf('/other')).toContain('--include-partial-messages')
   })
 })
 
@@ -296,6 +378,7 @@ describe('Claude argv', () => {
   it('maps policy to flags', () => {
     const args = spec({ subagents: 'enabled', permissions: 'bypass', mcp: { servers: [{ name: 'specrails', url: 'http://127.0.0.1:9/mcp' }], inheritUserScope: false } })
     expect(args).toContain('--dangerously-skip-permissions')
+    expect(args).toContain('--include-partial-messages')
     expect(args).toContain('--strict-mcp-config')
     expect(JSON.parse(args[args.indexOf('--mcp-config') + 1]!)).toEqual({ mcpServers: { specrails: { type: 'http', url: 'http://127.0.0.1:9/mcp' } } })
     expect(args).not.toContain('--disallowedTools')

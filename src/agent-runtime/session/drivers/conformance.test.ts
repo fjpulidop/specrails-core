@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { AgentExecutionError, type AgentExecutor, type AgentRequest } from '../../executor-types.js'
 import { SessionService } from '../application/session-service.js'
 import { validateDescriptor } from '../domain/descriptor.js'
+import type { TurnFailure } from '../domain/types.js'
 import { DRIVER_CONFORMANCE, type ConformanceHarness } from '../testing/driver-conformance.js'
 import { FakeClock, SequentialIds } from '../testing/fake-clock.js'
 import { FixtureReplayer } from '../testing/fixture-replayer.js'
@@ -54,6 +55,7 @@ class EchoExecutor implements AgentExecutor {
 
 const harnesses: Array<[string, ConformanceHarness]> = [
   ['claude', replayHarness('claude-disallowed', (replayer) => new ClaudeDriverFactory({ spawner: replayer.spawner, terminateGraceMs: 10 }), 'haiku', 'disabled')],
+  ['claude, streaming its messages', replayHarness('claude-streamed', (replayer) => new ClaudeDriverFactory({ spawner: replayer.spawner, terminateGraceMs: 10 }), 'haiku', 'enabled')],
   ['codex', replayHarness('codex-disabled', (replayer) => new CodexDriverFactory({ spawner: replayer.spawner, terminateGraceMs: 10, declaredMcpServers: [] }), 'gpt-5.6-luna', 'disabled')],
   ['executor', {
     model: 'gemini-2.5-flash',
@@ -141,6 +143,46 @@ describe('executor-backed driver', () => {
     expect(events).toContainEqual({ kind: 'turn.tool', toolUseId: 'tool-1', name: 'read_file', phase: 'started', input: 'README.md' })
   })
 
+  it('records all the text that comes before a call before it', async () => {
+    const executor: AgentExecutor = {
+      async execute(request) {
+        for (const text of ['Let me ', 'read it']) request.onEvent?.({ kind: 'text', text })
+        request.onEvent?.({ kind: 'tool-start', tool: 'read_file', detail: 'README.md' })
+        request.onEvent?.({ kind: 'tool-end', tool: 'read_file' })
+        request.onEvent?.({ kind: 'text', text: 'It is a booking app' })
+        return { text: 'It is a booking app', usage: { inputTokens: 10, outputTokens: 2, costUsd: null } }
+      },
+    }
+    const journal = new MemoryJournal()
+    const service = new SessionService({ journal, drivers: catalogOf(new ExecutorDriverFactory(executorDescriptor('gemini', 'Gemini CLI'), executor)), clock: new FakeClock(), ids: new SequentialIds() })
+    const { sessionId } = await service.open({ driver: 'gemini', model: 'm', cwd: '/repo', policy: { subagents: 'disabled' } })
+    await service.send(sessionId, { inputId: 'u1', text: 'What is it?', delivery: 'queue' })
+    await tick()
+    expect(journal.events(sessionId).flatMap(({ event }) => (event.type === 'turn.output' ? [event.delta] : event.type === 'turn.tool' ? [event.phase] : [])))
+      .toEqual(['Let me read it', 'started', 'completed', '\n\nIt is a booking app'])
+  })
+
+  it.each([
+    ['records the end of a complete answer as it is', () => undefined, 'I made the branch sk-login-2024'],
+    ['records no beginning of a secret at the end of one that was cut', () => { throw new Error('The connection was lost') }, 'I made the branch [REDACTED]'],
+  ])('%s', async (_name, end, expected) => {
+    const executor: AgentExecutor = {
+      async execute(request) {
+        for (const text of ['I made the ', 'branch sk-login', '-2024']) request.onEvent?.({ kind: 'text', text })
+        end()
+        return { text: 'I made the branch sk-login-2024', usage: { inputTokens: 10, outputTokens: 2, costUsd: null } }
+      },
+    }
+    const journal = new MemoryJournal()
+    const service = new SessionService({ journal, drivers: catalogOf(new ExecutorDriverFactory(executorDescriptor('gemini', 'Gemini CLI'), executor)), clock: new FakeClock(), ids: new SequentialIds() })
+    const { sessionId } = await service.open({ driver: 'gemini', model: 'm', cwd: '/repo', policy: { subagents: 'disabled' } })
+    await service.send(sessionId, { inputId: 'u1', text: 'Make a branch', delivery: 'queue' })
+    await tick()
+    const events = journal.events(sessionId).map(({ event }) => event)
+    expect(events.flatMap((event) => (event.type === 'turn.output' ? [event.delta] : [])).join('')).toBe(expected)
+    expect(events.find((event) => event.type === 'turn.completed')).toMatchObject({ text: expected })
+  })
+
   it('starts a fresh provider session without resuming, and sends the system prompt again', async () => {
     const executor = new EchoExecutor()
     const service = new SessionService({ journal: new MemoryJournal(), drivers: catalogOf(new ExecutorDriverFactory(executorDescriptor('kimi', 'Kimi'), executor)), clock: new FakeClock(), ids: new SequentialIds() })
@@ -182,5 +224,31 @@ describe('executor-backed driver', () => {
     expect(done[1]?.error).toBe('provider crashed')
     await session.close('host_request')
     await expect(session.send({ inputId: 'c', text: 'late', delivery: 'queue' })).rejects.toThrow(/closed/)
+  })
+
+  it.each<[string, string, TurnFailure | undefined]>([
+    ['provider_spawn_error', 'Cannot launch gemini: spawn gemini ENOENT', { kind: 'not_installed' }],
+    ['provider_spawn_error', 'Cannot launch gemini: spawn gemini EACCES', { kind: 'not_started' }],
+    ['provider_not_found', 'Kimi executable was not found on Windows PATH', { kind: 'not_installed' }],
+    ['provider_execution_error', 'Gemini execution failed: RESOURCE_EXHAUSTED', { kind: 'limit' }],
+    ['provider_auth', 'Gemini execution failed: sign in', { kind: 'signed_out' }],
+    ['missing_credential', 'Credential environment variable MADE_UP_KEY is not set', { kind: 'signed_out' }],
+    ['provider_unavailable', 'Gemini execution failed: API Error: fetch failed', { kind: 'provider_unavailable', network: true }],
+    ['max_turns', 'The turn limit was reached', undefined],
+  ])('types why an invocation failed: %s, %s', async (code, message, failure) => {
+    const factory = new ExecutorDriverFactory(executorDescriptor('gemini', 'Gemini'), {
+      async execute(request) {
+        request.onEvent?.({ kind: 'text', text: 'I will read it.' })
+        throw new AgentExecutionError(message, code)
+      },
+    })
+    const journal = new MemoryJournal()
+    const service = new SessionService({ journal, drivers: catalogOf(factory), clock: new FakeClock(), ids: new SequentialIds() })
+    const { sessionId } = await service.open({ driver: 'gemini', model: 'm', cwd: '/r', policy: { subagents: 'disabled' } })
+    await service.send(sessionId, { inputId: 'a', text: 'go', delivery: 'queue' })
+    await tick()
+    const end = journal.events(sessionId).map((envelope) => envelope.event).find((event) => event.type === 'turn.completed')
+    expect(end).toMatchObject({ status: 'failed', text: 'I will read it.', error: message })
+    expect((end as { failure?: TurnFailure }).failure).toEqual(failure)
   })
 })

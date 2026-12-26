@@ -234,6 +234,14 @@ describe('session snapshot', () => {
       expect(buildInterruptionNotice(state)?.text).toContain('"x"')
     })
 
+    it('leaves behind at the next turn what a journal kept before it had the limit', () => {
+      const kept = foldEvents(emptySnapshot('s1'), timed([opened(100), start('a'), start('b'), start('c'), start('d'), end('a'), end('c'), end('b')]))
+      const limited = { ...kept, policy: { ...kept.policy!, limits: { ...kept.policy!.limits, subagentHistory: 1 } } }
+      const state = foldEvents(limited, [{ sessionId: 's1', seq: 9, event: { type: 'turn.started', turnId: 't1', origin: 'user', inputIds: [], at: at(9) } }])
+      expect(Object.keys(state.subagents).sort()).toEqual(['b', 'd'])
+      expect(state.openTurn?.turnId).toBe('t1')
+    })
+
     it('gives the same state from a snapshot plus later events as from the whole log', () => {
       const bodies: SessionEventBody[] = [opened(3)]
       for (let index = 0; index < 20; index++) bodies.push(start(`s${index}`), { type: 'subagent.usage', subagentId: `s${index}`, usage: EMPTY_USAGE }, end(`s${index}`, index % 3 === 0 ? 'failed' : 'idle'))

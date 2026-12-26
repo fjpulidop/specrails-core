@@ -32,7 +32,7 @@ A scope has at most one live host. A second host for the same scope fails
 | `initialize` | `{ protocolVersions: number[], host: { name, version }, scope }` | `{ protocolVersion, runtime: RuntimeIdentity, capabilities, drivers: DriverDescriptor[] }` |
 | `session.open` | `{ sessionId?, resume?: { sessionId }, driver, model, effort?, cwd, systemPrompt?, policy: SessionPolicy, metadata?, env? }` | `{ sessionId, snapshot: SessionSnapshot }` |
 | `session.send` | `{ sessionId, input: { inputId, text, attachments?, delivery: 'queue' \| 'steer' \| 'interrupt' } }` | `{ inputId, state }` (idempotent by `inputId`) |
-| `session.interrupt` | `{ sessionId }` | `{ turnId \| null }` |
+| `session.interrupt` | `{ sessionId }` | `{ turnId: string \| null, inputIds: string[] }` (see [Stop](#stop)) |
 | `session.stopSubagents` | `{ sessionId, subagentIds? }` | `{ stopped: string[] }` (native and delegated) |
 | `session.delegate` | `{ sessionId, description, prompt, agentType?, contextTurns? }` | `{ subagentId }`, or `limit_reached` |
 | `session.waitSubagents` | `{ sessionId, subagentIds?, timeoutMs }` | `{ results: [{ subagentId, description, status, result }], running: string[] }` |
@@ -90,6 +90,26 @@ were inside the dead provider's own queue are recorded `interrupted`
 (reason `user_interrupt`) and reported by the next interruption notice. After a
 host restart an interrupted turn is never re-run, and an interrupting input that
 had not started is recorded `interrupted` (reason `restart`), like any input.
+
+### Stop
+
+`session.interrupt` stops what the agent does, now or in a moment. Its answer says what it found:
+
+| Asked for | Answer | What happens |
+| --- | --- | --- |
+| While a turn runs | `{ turnId, inputIds: [] }` | The turn ends `stopped`, with its partial text. Inputs that wait behind it go on. |
+| Before the turn of an input has begun | `{ turnId: null, inputIds }`: every input given before the stop whose turn had not begun | An input the provider has not received (its process is still starting, or a fresh provider session is pending) ends at once: `input.state { state: 'interrupted', reason: 'user_stop' }`. For one it has, the stop is kept: its turn is stopped as soon as it starts, and ends `stopped`. |
+| While an `interrupt` input cuts the turn | `{ turnId: <the turn being cut>, inputIds: [<the interrupting inputs>] }` | The interrupting inputs are stopped like any input whose turn has not begun. |
+| With nothing to stop | `{ turnId: null, inputIds: [] }` | Nothing. |
+
+Inputs sent after the stop go on; a turn that the provider gives to one of them
+together with a stopped one is not stopped. If the provider does not end the
+turn, or does not begin the one that was stopped, within the interrupt grace
+(5 s), Core retires the process (reason `user_stop`): the turn ends `stopped`,
+an input that had not begun ends `interrupted`.
+
+An older Core (before contract 6.1) answers without `inputIds` and forgets a
+stop asked for before the turn began: the host has to ask again when it starts.
 
 ### Session environment
 
@@ -206,12 +226,13 @@ Every event has `{ type, at }`, where `at` is an ISO-8601 commit time.
 | `session.updated` | `changes, outcome: 'applied' \| 'deferred' \| 'superseded' \| 'dropped', reason?` (see [configuration updates](#configuration-updates)) |
 | `session.closed` | `reason` |
 | `input.accepted` | `inputId, delivery, text, attachments?` |
-| `input.state` | `inputId, state: 'queued' \| 'started' \| 'completed' \| 'rejected' \| 'interrupted', turnId?, reason?` |
+| `input.state` | `inputId, state: 'queued' \| 'started' \| 'completed' \| 'rejected' \| 'interrupted', turnId?, reason?, failure?: TurnFailure` (`failure`: see [Why a turn failed](#why-a-turn-failed)) |
 | `turn.started` | `turnId, origin: 'user' \| 'subagent' \| 'system', inputIds, trigger?: { subagentIds }` |
-| `turn.output` | `turnId, channel: 'text' \| 'thinking', delta` |
+| `turn.output` | `turnId, channel: 'text' \| 'thinking', delta, messageId?` — what is new of a message while it is written (see [Text as it is written](#text-as-it-is-written)) |
+| `turn.tool-input` | `turnId, toolUseId, name` — the agent is writing this call (see [Text as it is written](#text-as-it-is-written)) |
 | `turn.tool` | `turnId, toolUseId, name, phase: 'started' \| 'completed', input?, output?, isError?` |
 | `turn.image` | `turnId, imageId, path, mimeType, prompt?` — an image the provider generated in the turn, saved by the provider at the absolute local `path` (Codex `imageGeneration`). Image bytes never enter the journal; the host copies the file if it keeps it |
-| `turn.completed` | `turnId, status: 'completed' \| 'failed' \| 'stopped' \| 'interrupted', text, error?, failure?: TurnFailure, usage: Usage, context?: ContextUsage` |
+| `turn.completed` | `turnId, status: 'completed' \| 'failed' \| 'stopped' \| 'interrupted', text, error?, failure?: TurnFailure, usage: Usage, context?: ContextUsage` (`error`, `failure`: see [Why a turn failed](#why-a-turn-failed)) |
 | `subagent.started` | `subagentId, parentId \| null, kind: 'foreground' \| 'background', agentType?, description, prompt?` |
 | `subagent.phase` | `subagentId, phase: 'running' \| 'idle' \| 'failed' \| 'stopped' \| 'killed' \| 'interrupted', reason?` |
 | `subagent.output` | `subagentId, channel: 'text' \| 'tool', delta?, tool?: { toolUseId, name, phase, input?, output?, isError? }` |
@@ -230,6 +251,82 @@ descriptions at 4,096 characters; a cut string ends with
 snapshot's `subagents` holds running sub-agents and the most recently finished
 ones (`limits.subagentHistory`); a host that needs every sub-agent folds the
 events.
+
+### Why a turn failed
+
+A `failed` turn has three things to say, and they are not mixed:
+
+- `text`: what the agent had said until then, perhaps nothing.
+- `error`: the sentence of who failed, as it was written: the provider's own, or
+  Core's (`Provider process exited (code 1)`). Since contract 6.1 the provider's own
+  error is never in `text` nor in a `turn.output`: it is not something that the agent said.
+  An older Core gives Claude Code's in all three.
+- `failure`: why, when Core can tell.
+
+```ts
+type TurnFailure = (
+  | { kind: 'provider_unavailable', network: boolean } // contract 5.25
+  | { kind: 'signed_out' | 'limit' | 'refused' | 'not_installed' | 'not_started' | 'exited' } // contract 6.1
+) & { said?: string }
+```
+
+| `kind` | Why |
+| --- | --- |
+| `provider_unavailable` | The provider's service, or the network to it, failed for a moment and the CLI's own retries are spent. `network` is true when the API could not be reached or the connection dropped, false when the service answered with an error (5xx, overloaded). A host may run the turn again once the provider is reachable |
+| `signed_out` | The provider asks the person to sign in, or does not take their key |
+| `limit` | The account has no usage left until its limit resets, or no credit |
+| `refused` | The provider declined to answer this |
+| `not_installed` | The provider's CLI is not there |
+| `not_started` | Its process could not be opened, or ended before its first turn |
+| `exited` | Its process ended in the middle of its work |
+
+`said` is what the CLI wrote last outside its protocol, when it was its process that ended: at
+most 600 characters, without secrets, colours, stack frames or warnings. It says more than the
+exit code: `error: unknown option …`, `out of memory`.
+
+A process that ends, or cannot be started, before the turn of an input leaves no `turn.completed`:
+then `failure` is on its `input.state { state: 'interrupted', reason: 'crashed' | 'delivery_failed' }`,
+and `session.send` fails with `driver_unavailable` and the same `detail.failure` when it was the opening that failed.
+
+A driver types it from what its provider types (Claude Code: the category of its own message and
+the API's answer in the `result`; Codex: `codexErrorInfo`; executors: the code of the error). For
+the rest the provider CLI's own failure sentence is read, with the rule of the run failure classifier
+(`src/shared/provider-outage.ts`, `src/shared/provider-account.ts`), the same for every driver. Tool or
+verification output (a local test server, a package registry) never produces it. Kinds may be added: a
+host shows one it does not know as any other failure. Claude Code's own request retries appear as
+`provider.diagnostic { level: 'warning', code: 'provider.retrying' }`.
+
+### Text as it is written
+
+The main agent's text comes while the provider writes it (Codex always did;
+Claude since contract 6.1). A `turn.output` carries only what is new, gathered
+for 50 ms, and nothing is sent twice.
+
+- **Whose text it is.** Deltas with the same `messageId` are one text, also with
+  other events between them; another id is another message. The id is the
+  provider's, or that and `#2`, `#3`… when the provider uses one again. It is
+  absent on older Cores and with drivers that do not tell messages apart
+  (executor-backed ones).
+- **Between messages.** The text of a message starts with a blank line when the
+  turn already had text, for hosts that show a turn as one text. Hosts that show
+  each message apart drop it.
+- **Notes and sub-agents.** A `thinking` delta is a whole note with an id of its
+  own (`<message>:<block>`). `subagent.output` gives each text of a sub-agent
+  whole, native or delegated, also when the provider streams it.
+- **What waits.** A delta ends where nothing that follows can change what is
+  redacted of it: after a space, or between two characters that are not ASCII.
+  A word without its end, `password:` without its value or a private key without
+  its END line wait for the rest, for the end of the message, or for the turn to
+  end, whichever way it ends ([secret redaction](journal.md#secret-redaction)).
+  A word that can be no part of a secret also comes after a second of silence:
+  not every provider says that a message is over.
+- **An answer that is cut.** What was sent is never taken back. When the provider
+  writes the answer again, only what goes on from it is sent, or all of it as
+  another message when it says something else.
+- **Calls.** A call can take long to write (the content of a file).
+  `turn.tool-input` says so once, after the text before it and before its
+  `turn.tool`. The call may never come, when the answer is cut while it is
+  written: it is over with the next text, call or end of the turn. Claude only.
 
 `parentId: null` means the session's main agent. A sub-agent's phase can return
 from `idle` to `running`, because providers restart sub-agents. `subagents.settled`
@@ -290,19 +387,6 @@ each agent processed. Both are reported, never estimated.
   names that model), `model` its message model (`null` before its first
   request). Codex: the child's `tokenUsage.last.totalTokens` and
   `modelContextWindow`.
-
-`turn.completed.failure` (contract 5.25) types why a `failed` turn failed when the
-provider CLI's own failure sentence says so. Today the only kind is
-`{ kind: 'provider_unavailable', network }`: the provider's service, or the network
-to it, failed for a moment and the CLI's own retries are spent. `network` is true when
-the API could not be reached or the connection dropped (Claude Code's "API Error: Can't
-reach the API server … (ENOTFOUND)", "Connection error", "Request timed out"), false
-when the service answered with an error (5xx, overloaded). The rule is shared with the
-run failure classifier (`src/shared/provider-outage.ts`) and is the same for every
-driver. Network codes in tool or verification output (a local test server, a package
-registry) never produce it. A host may run the turn again once the provider is
-reachable; nothing about the work is wrong. Claude Code's own request retries appear as
-`provider.diagnostic { level: 'warning', code: 'provider.retrying' }`.
 
 `turn.completed.context` (also kept on the snapshot's `turns[].context`) is how
 full the main agent's context window was when the turn ended. It is a snapshot,
@@ -472,7 +556,7 @@ With `policy.subagentRuntime.mode = 'delegated'` (initialize advertises
 `capabilities.delegation: 1`), Core launches sub-agents itself:
 
 - `session.delegate` opens a **child session** on the runtime's driver, model and effort. The child has the parent's cwd, env, permissions and MCP servers, and its sub-agents are disabled. It returns the sub-agent id at once. The parent journals `subagent.started` with `delegated: { driver, model }`.
-- The child's text and tools appear in the parent as `subagent.output`. Its final answer becomes `subagent.result`, its spend `subagent.usage` with `billing: 'separate'` (native sub-agents report `'included'`). The child session then closes.
+- The child's text (each one whole, in both sessions) and tools appear in the parent as `subagent.output`. Its final answer becomes `subagent.result`, its spend `subagent.usage` with `billing: 'separate'` (native sub-agents report `'included'`). The child session then closes.
 - `session.waitSubagents` returns finished results; those are never sent to the agent again. Results nobody waited for are delivered to the parent in a `system` turn once its sub-agents settle, for every driver, bounded by `limits.maxSettleHandoffs`.
 - Delegated children outlive the parent's provider process. They end with their own session, an explicit `session.stopSubagents`, or the parent's `session.close`. After a host restart they are recorded as interrupted and their child sessions are closed.
 - At most `subagentRuntime.maxConcurrent` (default 4) run at once; further delegations fail with `limit_reached`.

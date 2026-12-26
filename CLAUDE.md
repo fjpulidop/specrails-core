@@ -24,7 +24,7 @@ src/agent-runtime/
   execution-slots.ts, slot-cli.ts   machine-wide execution slots
   project-rules.ts            rules inventory (.specrails/rules.json)
 src/shared/                   helpers shared by the CLIs (argument parsing, Specrails home, secret redaction, canonical JSON)
-integration-contract.json     Desktop ⇄ Core contract (schemaVersion 6.0)
+integration-contract.json     Desktop ⇄ Core contract (schemaVersion 6.1)
 openspec/                     change records of Core's own development
 ```
 

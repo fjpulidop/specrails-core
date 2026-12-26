@@ -78,21 +78,32 @@ export const EMPTY_USAGE: Usage = Object.freeze({
 })
 
 /**
+ * Why a turn failed, when Core can tell: from what the provider types of its own error, from
+ * its CLI's own failure sentence, or from what became of the CLI's process. All but the first
+ * since contract 6.1.
+ * - `provider_unavailable` (5.25): the provider's service, or the network to it, failed for a
+ *   moment and the CLI's own retries are spent; nothing about the work is wrong. `network` is
+ *   true when the API could not be reached or the connection dropped, false when the service
+ *   answered with an error (5xx, overloaded).
+ * - `signed_out`: the provider asks the person to sign in, or does not take their key.
+ * - `limit`: the account has no usage left until its limit resets, or no credit.
+ * - `refused`: the provider declined to answer this.
+ * - `not_installed`: the provider's CLI is not there.
+ * - `not_started`: its process could not be opened, or ended before its first turn.
+ * - `exited`: its process ended in the middle of its work.
+ */
+export type TurnFailure = (
+  | { kind: 'provider_unavailable'; network: boolean }
+  | { kind: 'signed_out' | 'limit' | 'refused' | 'not_installed' | 'not_started' | 'exited' }
+) & {
+  /** What the CLI wrote last outside its protocol, when it was its process that ended. An error of the provider is the turn's `error`. */
+  said?: string
+}
+
+/**
  * How full the main agent's context window was at the end of a turn: a
  * snapshot, not a delta. `null` means "not reported", never zero.
  */
-/**
- * Why a failed turn failed, when Core can tell from the provider CLI's own failure
- * sentence (contract 5.25). `provider_unavailable`: the provider's service, or the
- * network to it, failed for a moment and the CLI's own retries are spent; nothing
- * about the work is wrong. `network` is true when the API could not be reached or
- * the connection dropped, false when the service answered with an error (5xx, overloaded).
- */
-export interface TurnFailure {
-  kind: 'provider_unavailable'
-  network: boolean
-}
-
 export interface ContextUsage {
   /** Tokens of the last main-agent request (prompt incl. cache, never output summed across requests). */
   usedTokens: number | null

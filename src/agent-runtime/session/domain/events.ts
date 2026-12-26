@@ -53,13 +53,20 @@ export type SessionEventBody =
   | { type: 'session.updated'; changes: Record<string, unknown>; outcome: UpdateOutcome; reason?: string }
   | { type: 'session.closed'; reason: string }
   | { type: 'input.accepted'; inputId: string; delivery: InputDelivery; text: string; attachments?: Attachment[] }
-  | { type: 'input.state'; inputId: string; state: 'queued' | 'started' | 'completed' | 'rejected' | 'interrupted'; turnId?: string; reason?: string }
+  /** `failure` (contract 6.1): why, when it is `interrupted` because the provider's CLI is gone or could not be started. */
+  | { type: 'input.state'; inputId: string; state: 'queued' | 'started' | 'completed' | 'rejected' | 'interrupted'; turnId?: string; reason?: string; failure?: TurnFailure }
   | { type: 'turn.started'; turnId: string; origin: TurnOrigin; inputIds: string[]; trigger?: { subagentIds: string[] } }
-  | { type: 'turn.output'; turnId: string; channel: OutputChannel; delta: string }
+  /**
+   * `messageId` (contract 6.1): the provider's message the text belongs to. Deltas with the same one join as they are;
+   * another one is another message. Absent for sub-agents and for drivers that do not tell their messages apart.
+   */
+  | { type: 'turn.output'; turnId: string; channel: OutputChannel; delta: string; messageId?: string }
+  /** The agent is writing a tool call (contract 6.1): its `turn.tool` follows when the input is whole. Said once per call. */
+  | { type: 'turn.tool-input'; turnId: string; toolUseId: string; name: string }
   | ({ type: 'turn.tool'; turnId: string } & ToolActivity)
   /** An image the provider generated during the turn, saved by the provider at `path` (absolute, local). */
   | { type: 'turn.image'; turnId: string; imageId: string; path: string; mimeType: string; prompt?: string }
-  /** `failure` (contract 5.25, failed turns only) types the cause when the provider CLI's own error names an outage. */
+  /** `text` is what the agent said, never the provider's own error, which is `error`. `failure` (contract 5.25, failed turns only) types the cause when it is known. */
   | { type: 'turn.completed'; turnId: string; status: 'completed' | 'failed' | 'stopped' | 'interrupted'; text: string; error?: string; failure?: TurnFailure; usage: Usage; context?: ContextUsage }
   | { type: 'subagent.started'; subagentId: string; parentId: string | null; kind: SubagentKind; agentType?: string; description: string; prompt?: string; delegated?: { driver: string; model: string } }
   | { type: 'subagent.phase'; subagentId: string; phase: SubagentPhase; reason?: string }
@@ -103,6 +110,7 @@ export const SESSION_EVENT_TYPES = Object.freeze([
   'input.state',
   'turn.started',
   'turn.output',
+  'turn.tool-input',
   'turn.tool',
   'turn.image',
   'turn.completed',

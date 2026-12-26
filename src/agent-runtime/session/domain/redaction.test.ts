@@ -13,11 +13,19 @@ const usage: Usage = { inputTokens: 10, outputTokens: 5, cacheReadTokens: 1, cac
 const policy: SessionPolicy = { subagents: 'enabled', subagentRuntime: { mode: 'native' as const }, onSubagentsSettled: 'provider-native', tools: { mode: 'default' }, permissions: 'bypass', mcp: { servers: [], inheritUserScope: false }, limits: DEFAULT_LIMITS }
 
 describe('redactSessionEvent', () => {
+  it('hides the beginning of a secret at the end of a turn that was cut, and nothing at the end of one that was not', () => {
+    const ended = (status: 'completed' | 'interrupted' | 'stopped' | 'failed') => redactSessionEvent({ type: 'turn.completed', turnId: 't1', status, text: 'It is sk-proj-abcdef12', usage, at })
+    expect(ended('completed')).toMatchObject({ text: 'It is sk-proj-abcdef12' })
+    for (const status of ['interrupted', 'stopped', 'failed'] as const) expect(ended(status)).toMatchObject({ text: 'It is [REDACTED]' })
+  })
+
   it.each<[string, SessionEvent]>([
     ['input text', { type: 'input.accepted', inputId: 'i1', delivery: 'queue', text: `use ${SECRET}`, at }],
     ['turn output', { type: 'turn.output', turnId: 't1', channel: 'text', delta: `export TOKEN=${SECRET}`, at }],
     ['tool input and output', { type: 'turn.tool', turnId: 't1', toolUseId: 'u1', name: 'Bash', phase: 'completed', input: { command: `GH_TOKEN=${SECRET} gh pr list`, env: { API_KEY: 'k' } }, output: `TOKEN=${SECRET}`, at }],
     ['turn completion', { type: 'turn.completed', turnId: 't1', status: 'failed', text: `key ${SECRET}`, error: `Authorization: Bearer ${SECRET}`, usage, at }],
+    ['what a CLI wrote before it ended', { type: 'turn.completed', turnId: 't1', status: 'failed', text: '', failure: { kind: 'exited', said: `key ${SECRET}` }, usage, at }],
+    ['why an input had no turn', { type: 'input.state', inputId: 'i1', state: 'interrupted', reason: 'crashed', failure: { kind: 'not_started', said: `key ${SECRET}` }, at }],
     ['sub-agent start', { type: 'subagent.started', subagentId: 'a1', parentId: null, kind: 'background', description: `check ${SECRET}`, prompt: `password=${SECRET}`, at }],
     ['sub-agent text', { type: 'subagent.output', subagentId: 'a1', channel: 'text', delta: SECRET, at }],
     ['sub-agent tool', { type: 'subagent.output', subagentId: 'a1', channel: 'tool', tool: { toolUseId: 'u2', name: 'Read', phase: 'completed', input: { file_path: '.env' }, output: `SECRET_KEY=${SECRET}` }, at }],

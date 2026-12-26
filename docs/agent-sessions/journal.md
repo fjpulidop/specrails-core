@@ -42,10 +42,11 @@ a commit proportional to what it changed:
 - **Bounded snapshot.** The snapshot keeps every running sub-agent and the
   `policy.limits.subagentHistory` (default 100, 0–10000) most recently
   finished ones, plus any an interruption notice still names and the ancestors
-  of every kept node. Older finished sub-agents leave the snapshot; their
-  events stay in the journal. Pruning is part of the fold, so a snapshot plus
-  the events after it gives exactly the state of the whole log. A sub-agent a
-  provider restarts after it left the snapshot reappears as a new node.
+  of every kept node. Older finished sub-agents leave the snapshot when another
+  one finishes or a turn starts; their events stay in the journal. Pruning is
+  part of the fold, so a snapshot plus the events after it gives exactly the
+  state of the whole log. A sub-agent a provider restarts after it left the
+  snapshot reappears as a new node.
 - **Incremental redaction.** The fold keeps unchanged parts of the snapshot as
   the same objects, so only the sub-agents and open turn a batch touched are
   redacted again. The result is identical to a full redaction; a snapshot read
@@ -60,6 +61,12 @@ a commit proportional to what it changed:
 
 On a 23-hour mission journal (1,288 sub-agents, 2.4 MB snapshot) a commit
 went from 140–245 ms to 3–6 ms, and the snapshot to 0.29 MB.
+
+Text that is being written is gathered for 50 ms before each commit. An answer of
+4,100 words that Claude writes in 69 s takes 745 events (some eleven updates a
+second, as fast as its pieces come), 136 KB of events and 0.5 s of commits. The
+same answer as one event took 48 KB. Gathering for 100 ms saves a third of the
+events and leaves seven updates a second.
 
 ## Secret redaction
 
@@ -108,16 +115,40 @@ sent, so an idempotent retry of the same input still matches.
   `ghu_`/`ghs_`/`ghr_…`, `github_pat_…`, `glpat-…`, `npm_…`, `xox[abeoprs]-…`,
   `xapp-…`, `AKIA…`/`ASIA…`, `AIza…`, JSON Web Tokens) and
   `-----BEGIN … PRIVATE KEY-----` blocks, including a truncated block without
-  its END line.
+  its END line. A first line with 200 characters after it and nothing of a key in
+  them is only named, and takes nothing with it. A value may be in quotes or
+  backticks, and its name in bold (`**Password:** …`); a quote that is not closed
+  on its line takes one word. The mark that opens right before a name closes right
+  after it, so what follows `` `password:` `` or `split('token=')` is not a value.
+
+**Text that is being written** is redacted event by event, like everything else,
+so it is cut only where redacting the parts gives the same as redacting the whole
+(`redactableLength`). `application/output-buffer.ts` asks for that place at every
+flush and keeps the rest until the text goes on or is complete, or its turn
+ends, whichever way it ends. After a second of silence it also gives a word that
+can be no part of a secret; what follows is redacted together with that word. The
+text of a sub-agent is not cut: it is one event, when it is complete or when the
+sub-agent ends. What the buffer keeps is in the memory of the host, like the text
+of the last 50 ms: a host that is killed loses it.
+
+**Text that was cut** can end in the middle of a secret, and only who cut it
+knows: the output of a call that is longer than its limit, an answer that was
+stopped, that failed or that its provider left in the middle (`redactCutText`,
+`cutText`). Only there is the open end redacted too: a key of a known format
+without its last characters, a password in a URL without the `@` after it (a few
+digits after `localhost` or a name with a dot are a port), all of a value in
+quotes that do not close. At the end of a complete text those are a branch called
+`sk-login-2024` and an apostrophe.
 
 **Trade-offs.** The rules prefer redacting too much over leaking: a value after
 a secret-like name is replaced even when it is code (`token = readToken()`
 shows `token = [REDACTED]()`). Ordinary words are kept: `author`, `authority`,
 `authenticate`, `max_tokens`, `tokenizer`, bare `session`/`sessionId`, values
-such as `true`, `null` or `string`, and `$VARIABLE` references. Known gaps: a
-secret split across two streamed output deltas can leak the part after the
-split (the final `turn.completed.text` and the snapshot are redacted whole);
-short flags such as `mysql -pSECRET` and secrets with no recognisable name or
+such as `true`, `null` or `string`, and `$VARIABLE` references. Known gaps:
+short flags such as `mysql -pSECRET`, names whose Markdown closes before the
+colon (`` `password`: x ``), cells of a table, a secret that the agent splits
+between two messages, a key of which the cap of a call's input or of a
+description left only the beginning, and secrets with no recognisable name or
 format are not detected.
 
 **Cost.** Every pattern is bounded and linear in the input length; PEM blocks

@@ -20,7 +20,7 @@
 - Sequences start at 1 and never skip. Readers page with `read(sessionId, afterSeq, limit)`.
 - Provider I/O and observer delivery never run inside a transaction. The application publishes notifications only after `append` returns.
 - Schema changes are ordered, forward-only migrations (`schema.ts`), one transaction each, tracked by `PRAGMA user_version`. A newer schema is refused with `store_incompatible` and the file is left untouched.
-- Storage is private: directory 0700 and file 0600 on POSIX; current-user ACLs on Windows (`engine/storage/private-path.ts`).
+- Storage is private: directory 0700 and file 0600 on POSIX; on Windows, only the current user and the system (`private-path.ts`), set again on every start and never with a right that only an administrator has.
 - `append` folds the events as produced, then stores and returns redacted copies (`domain/redaction.ts`, rules in `src/shared/secret-redaction.ts`). Input fingerprints come from the original text; the persisted and cached snapshot is redacted. `MemoryJournal` applies the same boundary. See [docs/agent-sessions/journal.md](../../../../docs/agent-sessions/journal.md#secret-redaction).
 
 ## Bounds

@@ -1,3 +1,6 @@
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+
 import { describe, expect, it } from 'vitest'
 
 import { spawnResidentProcess, type ProcessExit } from './process.js'
@@ -62,7 +65,14 @@ describe('resident provider process', () => {
 
   it('reports a missing executable as an exit instead of throwing', async () => {
     const proc = spawnResidentProcess({ command: 'specrails-definitely-missing-binary', args: [], cwd: process.cwd(), env: process.env }, { onLine: () => {} })
-    const result = await proc.exited
-    expect(result.exitCode === null || result.exitCode !== 0).toBe(true)
+    await expect(proc.exited).resolves.toEqual({ exitCode: null, signal: 'spawn-error', missing: true })
+  })
+
+  it('does not call a program missing when it is its folder that is not there', async () => {
+    const written: string[] = []
+    const cwd = path.join(tmpdir(), 'specrails-definitely-missing-folder')
+    const proc = spawnResidentProcess({ command: node, args: ['-e', ''], cwd, env: process.env }, { onLine: () => {}, onStderr: (chunk) => written.push(chunk) })
+    await expect(proc.exited).resolves.toEqual({ exitCode: null, signal: 'spawn-error' })
+    expect(written).toEqual([`spawn error: the folder ${cwd} does not exist`])
   })
 })

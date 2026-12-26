@@ -90,7 +90,12 @@ export class FixtureReplayer {
       while (index < rows.length) {
         const row = rows[index]!
         if (row.dir === 'in') {
-          if (written.length <= inputsSeen) { blocked = true; flushIdle(); return }
+          if (written.length <= inputsSeen) {
+            if (terminated) break
+            blocked = true
+            flushIdle()
+            return
+          }
           const actual = written[inputsSeen]!
           for (const key of REMAPPED) {
             const recorded = row.json?.[key]

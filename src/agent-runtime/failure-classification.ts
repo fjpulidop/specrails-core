@@ -3,16 +3,16 @@
  * by itself, a usage limit, a signed-out CLI, a configuration problem, or a failure that
  * repeats on every attempt. The CLI executor types its errors with these.
  */
+import { PROVIDER_AUTH_TEXT, PROVIDER_LIMIT_TEXT } from '../shared/provider-account.js'
 import { PROVIDER_UNAVAILABLE_TEXT } from '../shared/provider-outage.js'
 
-const PROVIDER_LIMIT = /\byou(?:'|’)?ve (?:hit|reached) your (?:session|usage|weekly|daily|monthly|plan)?\s*limit\b|\berror type rate_limit\b|\bHTTP 429\b|\b429 Too Many Requests\b|\brate[ _-]?limit(?:ed|s)? (?:exceeded|reached|hit)\b|\brate_limit_error\b|\binsufficient_quota\b|\busage limit (?:reached|exceeded)\b|\bRESOURCE_EXHAUSTED\b|\bquota (?:exceeded|exhausted)\b/i
 /**
  * A provider refused the turn on its usage limit (typed `provider_limit`, or
  * the provider's own sentence on an execution failure). Nothing about the
  * work is wrong: the same invocation can run again after the reset.
  */
 export function isProviderLimitError(code: string, message: string): boolean {
-  return code === 'provider_limit' || (code === 'provider_execution_error' && PROVIDER_LIMIT.test(message))
+  return code === 'provider_limit' || (code === 'provider_execution_error' && PROVIDER_LIMIT_TEXT.test(message))
 }
 /**
  * The provider's service, or the network to it, failed for a moment (contract 5.17;
@@ -39,8 +39,6 @@ const OUTAGE_RETRIES_SPENT = /\bThe provider stayed unavailable through \d+ retr
 export function outageRetriesSpent(code: string, message: string): boolean {
   return code === 'provider_unavailable' && OUTAGE_RETRIES_SPENT.test(message)
 }
-/** The provider CLI is signed out or its credentials expired: the person must sign in again; retrying cannot help. */
-const PROVIDER_AUTH_TEXT = /Failed to authenticate|workspace routing discovery unauthorized|workspace routing requires a ChatGPT account|Run `?claude auth login|Please run \/login|Invalid API key|authentication_error|OAuth token (?:has )?expired|Not logged in|codex login/i
 /** Error codes that are deterministic: the same invocation fails the same way until a person changes something. */
 const DETERMINISTIC_PROVIDER_CODES = new Set(['provider_auth', 'provider_configuration', 'provider_spawn_error', 'missing_credential', 'provider_capability_unsupported',
   'cost_limit_unsupported', 'usage_unavailable', 'native_command_unsupported', 'invalid_limit', 'invalid_request', 'max_turns', 'cost_budget', 'token_budget', 'budget_exhausted'])

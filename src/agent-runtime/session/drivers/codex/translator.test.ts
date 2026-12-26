@@ -55,6 +55,83 @@ describe('CodexTranslator imageGeneration items', () => {
   })
 })
 
+describe('CodexTranslator text', () => {
+  const piece = (translator: CodexTranslator, threadId: string, itemId: string, delta: string) =>
+    translator.notification('item/agentMessage/delta', { threadId, turnId: 'turn-1', itemId, delta })
+  const whole = (translator: CodexTranslator, threadId: string, itemId: string, text: string) =>
+    translator.notification('item/completed', { threadId, item: { type: 'agentMessage', id: itemId, text, phase: 'commentary' } })
+
+  it('gives the pieces of a message with its id, and says when it is complete', () => {
+    const translator = rootTurn()
+    expect([...piece(translator, 'thread-1', 'msg-1', 'It opens '), ...piece(translator, 'thread-1', 'msg-1', 'at nine.')]).toEqual([
+      { kind: 'turn.output', channel: 'text', delta: 'It opens ', messageId: 'msg-1' },
+      { kind: 'turn.output', channel: 'text', delta: 'at nine.', messageId: 'msg-1' },
+    ])
+    expect(whole(translator, 'thread-1', 'msg-1', 'It opens at nine.')).toEqual([{ kind: 'turn.output', channel: 'text', delta: '', messageId: 'msg-1', ended: true }])
+    // The turn lists its messages again.
+    expect(whole(translator, 'thread-1', 'msg-1', 'It opens at nine.')).toEqual([])
+  })
+
+  it('gives what was not streamed of a message when it is complete', () => {
+    const translator = rootTurn()
+    piece(translator, 'thread-1', 'msg-1', 'It opens ')
+    expect(whole(translator, 'thread-1', 'msg-1', 'It opens at nine.')).toEqual([{ kind: 'turn.output', channel: 'text', delta: 'at nine.', messageId: 'msg-1', ended: true }])
+    expect(whole(translator, 'thread-1', 'msg-2', 'It closes at six.')).toEqual([{ kind: 'turn.output', channel: 'text', delta: 'It closes at six.', messageId: 'msg-2', ended: true }])
+    expect(whole(translator, 'thread-1', 'msg-3', '')).toEqual([])
+  })
+
+  it('says when a message of a child thread is complete', () => {
+    const translator = rootTurn()
+    translator.notification('item/completed', { threadId: 'thread-1', item: { type: 'subAgentActivity', id: 'activity-1', kind: 'started', agentThreadId: 'child-1', agentPath: '/root/reader' } })
+    expect(piece(translator, 'child-1', 'msg-1', 'It opens ')).toEqual([{ kind: 'subagent.output', subagentId: 'child-1', channel: 'text', delta: 'It opens ' }])
+    expect(whole(translator, 'child-1', 'msg-1', 'It opens at nine.')).toEqual([{ kind: 'subagent.output', subagentId: 'child-1', channel: 'text', delta: 'at nine.', ended: true }])
+  })
+})
+
+describe('a Codex turn that fails', () => {
+  const failed = (message: string, codexErrorInfo: unknown) => {
+    const translator = rootTurn()
+    translator.notification('item/completed', { threadId: 'thread-1', item: { type: 'agentMessage', id: 'msg-1', text: 'I will read it.', phase: 'commentary' } })
+    return translator.notification('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'failed', items: [], error: { message, codexErrorInfo, additionalDetails: null } } })[0]!
+  }
+
+  // What codex-cli 0.177.4 answers, heard from a service that fails in each way.
+  it.each<[string, string, unknown, unknown]>([
+    ['nobody is signed in', 'unexpected status 401 Unauthorized: Missing bearer or basic authentication in header', { httpConnectionFailed: { httpStatusCode: 401 } }, { kind: 'signed_out' }],
+    ['no right to the model', 'unexpected status 403 Forbidden: Your organization must be verified to use this model.', { httpConnectionFailed: { httpStatusCode: 403 } }, undefined],
+    ['the limit of the plan', 'You’ve hit your usage limit. Upgrade to Pro or try again at 4:46 PM.', 'usageLimitExceeded', { kind: 'limit' }],
+    ['too many requests', 'exceeded retry limit, last status: 429 Too Many Requests', { responseTooManyFailedAttempts: { httpStatusCode: 429 } }, { kind: 'limit' }],
+    ['too many tokens in a minute', 'rate limit exceeded: Rate limit reached for made-up on tokens per min (TPM)', 'rateLimitExceeded', { kind: 'limit' }],
+    ['an overloaded model', 'Selected model is at capacity. Please try a different model.', 'serverOverloaded', { kind: 'provider_unavailable', network: false }],
+    ['a service that fails', 'We’re currently experiencing high demand, which may cause temporary errors.', 'internalServerError', { kind: 'provider_unavailable', network: false }],
+    ['a policy', 'This request was flagged for possible cybersecurity risk.', 'cyberPolicy', { kind: 'refused' }],
+    ['a prompt that is refused', 'Invalid prompt: your prompt was flagged as potentially violating our usage policy.', 'other', { kind: 'refused' }],
+    ['a model that is not there', "The model 'made-up' does not exist or you do not have access to it.", 'modelNotFound', undefined],
+    ['a conversation that is too long', "Codex ran out of room in the model's context window.", 'contextWindowExceeded', undefined],
+    ['an error without a type', 'It failed', null, undefined],
+  ])('types why: %s', (_name, message, info, failure) => {
+    const end = failed(message, info)
+    expect(end).toMatchObject({ kind: 'turn.completed', status: 'failed', text: 'I will read it.', error: message })
+    expect((end as { failure?: unknown }).failure).toEqual(failure)
+  })
+
+  it('says no reason of one that was stopped', () => {
+    const translator = rootTurn()
+    translator.noteInterrupt()
+    const [end] = translator.notification('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'failed', items: [], error: { message: 'It failed', codexErrorInfo: 'usageLimitExceeded' } } })
+    expect(end).toMatchObject({ status: 'stopped' })
+    expect(end).not.toHaveProperty('failure')
+    expect(end).not.toHaveProperty('error')
+  })
+})
+
+describe('CodexTranslator tool outputs', () => {
+  it('shortens a long one, without the beginning of a secret where it is', () => {
+    const events = rootTurn().notification('item/completed', { threadId: 'thread-1', item: { type: 'commandExecution', id: 'call-1', status: 'completed', aggregatedOutput: `${'word '.repeat(3_273)}sk-proj-${'a1'.repeat(20)} and more` } })
+    expect(events.at(-1)).toMatchObject({ kind: 'turn.tool', phase: 'completed', output: `${'word '.repeat(3_273)}[REDACTED]…` })
+  })
+})
+
 describe('CodexTranslator context usage', () => {
   // `thread/tokenUsage/updated` as codex-cli 0.160.1 app-server emits it.
   const tokenUsage = (threadId: string, last: number, total: number, window: number | null = 258_400) => ({

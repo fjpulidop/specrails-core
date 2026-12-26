@@ -1,16 +1,21 @@
+import { cutText } from '../../../shared/secret-redaction.js'
 import { SessionError, isSessionError } from '../domain/errors.js'
 import type { SessionEvent, SessionEventBody, SessionEventEnvelope, ToolActivity } from '../domain/events.js'
 import { fingerprint } from '../domain/fingerprint.js'
 import { buildInterruptionNotice } from '../domain/interruption.js'
-import { turnFailure } from '../domain/turn-failure.js'
+import { processFailure, turnFailure } from '../domain/turn-failure.js'
 import { capSessionEvent } from '../domain/payload-caps.js'
 import { nativeSubagentsAllowed, subagentsActive } from '../domain/policy.js'
 import { applyEvent, liveSubagents, type SessionSnapshot } from '../domain/snapshot.js'
-import { EMPTY_USAGE, FRESH_PROVIDER_SESSION, type ContextUsage, type DriverDescriptor, type InputDelivery, type LimitKind, type LimitRetirement, type ProviderSessionRequest, type SessionPolicy, type SubagentPhase, type Usage } from '../domain/types.js'
+import { EMPTY_USAGE, FRESH_PROVIDER_SESSION, type ContextUsage, type DriverDescriptor, type InputDelivery, type LimitKind, type LimitRetirement, type ProviderSessionRequest, type SessionPolicy, type SubagentPhase, type TurnFailure, type Usage } from '../domain/types.js'
 import { FRESH_BASELINE, UNKNOWN_BASELINE, computeTurnUsage, withEstimatedCost, type RateCard, type ReportedUsage, type UsageBaseline } from '../domain/usage.js'
 import type { Clock, CloseReason, DriverEvent, DriverFactory, DriverInput, DriverSession, Ids, SessionJournal } from '../ports.js'
+import { delegatedResult } from './delegated-result.js'
 import { OutputBuffer, type OutputLimits } from './output-buffer.js'
 import { SessionTimers } from './timers.js'
+
+/** A text that is silent for this long gives its last word: not every provider says where a text ends. */
+const QUIET_MS = 1_000
 
 export interface ActiveSessionDeps {
   journal: SessionJournal
@@ -36,6 +41,14 @@ export interface SessionConfig {
   effort: string | null
   systemPrompt: string | null
   policy: SessionPolicy
+  /** Nobody reads this session while it writes (a delegated sub-agent): each of its texts is one event. */
+  wholeTexts?: boolean
+}
+
+/** What a stop found: the turn that ran, and the inputs whose turn had not begun. */
+export interface Stopped {
+  turnId: string | null
+  inputIds: string[]
 }
 
 /** What `session.update` can change: configuration, and a request for a fresh provider session. */
@@ -55,6 +68,8 @@ interface Teardown {
   subagentPhase: SubagentPhase
   reason: string
   error?: string
+  /** Why the provider's CLI is gone, for the turn it leaves without an end and the inputs it leaves without a turn. */
+  failure?: TurnFailure
   /** Inputs that survive the teardown because the application delivers them again. */
   keepInputIds?: ReadonlySet<string>
   /** The cut turn consumed its started inputs: complete them instead of reporting them unseen. */
@@ -92,6 +107,8 @@ export class ActiveSession {
   private generation: number
   /** Generation whose events are accepted (the live or opening process); null when none. */
   private liveGeneration: number | null = null
+  /** The live process has begun a turn: from then on, one that ends has not failed to start. */
+  private hasRunTurn = false
   private closing = false
   private baseline: UsageBaseline
   private readonly timers: SessionTimers
@@ -121,12 +138,16 @@ export class ActiveSession {
   private retiring: Promise<void> | null = null
   /** Inputs written to the live process whose turn has not started yet (they die with it). */
   private readonly inFlightInputs = new Set<string>()
+  /** Of those, the ones that were stopped already: their turn is stopped as soon as it starts. */
+  private readonly stoppedInputs = new Set<string>()
   /**
-   * Text the turn streams around its tool calls arrives as separate messages
-   * with no whitespace between them. `broken` = text was streamed and a tool
-   * call followed, so the next text starts a new paragraph.
+   * The turn's messages, and its text around a tool call, arrive with no
+   * whitespace between them. `broken` = text was streamed and a tool call
+   * followed, so the next text starts a new paragraph.
    */
   private textSegment: 'none' | 'open' | 'broken' = 'none'
+  /** The message the turn's last text belongs to, when the driver tells them apart. */
+  private textMessageId: string | undefined
   private finishedSinceLastTurn = new Set<string>()
   /** Finished delegated sub-agents whose results the agent has not received yet. */
   private readonly delegatedResults = new Map<string, { description: string; status: string; result: string }>()
@@ -161,7 +182,7 @@ export class ActiveSession {
     this.descriptor = deps.factory.descriptor
     this.generation = snapshot.process.generation
     this.timers = new SessionTimers(deps.clock)
-    this.output = new OutputBuffer(deps.outputLimits)
+    this.output = new OutputBuffer(deps.outputLimits, config.wholeTexts)
     this.lastUsedAt = deps.clock.now()
     const ref = snapshot.providerSessionRef
     this.baseline = ref ? deps.journal.baseline(ref) ?? UNKNOWN_BASELINE : FRESH_BASELINE
@@ -249,15 +270,25 @@ export class ActiveSession {
     return { inputId: input.inputId, state: this.state.inputs[input.inputId]?.state ?? 'accepted' }
   }
 
-  async interrupt(): Promise<string | null> {
+  /**
+   * Stop the running turn; the inputs that wait behind it go on. With no turn
+   * running, stop the ones already given: what the provider never received ends
+   * here, and the turn of the rest is stopped as soon as it starts. A turn that
+   * a correction is already cutting is over for whoever stops: what they stop
+   * is the correction.
+   */
+  interrupt(): Stopped {
     this.assertOpen()
     const turn = this.state.openTurn
-    if (!turn || !this.driver) return null
-    await this.driver.interrupt()
-    this.timers.arm('interruptGrace', this.deps.interruptGraceMs ?? 5_000, () => {
-      if (this.state.openTurn?.turnId === turn.turnId) void this.retire('user_stop', { turnStatus: 'stopped', subagentPhase: 'stopped', reason: 'user_stop' })
-    })
-    return turn.turnId
+    if (turn && !this.isBeingCut(turn.turnId)) {
+      this.stopTurn()
+      return { turnId: turn.turnId, inputIds: [] }
+    }
+    const inputIds = turn ? this.corrections() : [...new Set([...Object.keys(this.state.inputs).filter((id) => this.waiting(id)), ...this.inFlightInputs])]
+    for (const id of inputIds) if (this.inFlightInputs.has(id)) this.stoppedInputs.add(id)
+    this.endUnsent(inputIds.filter((id) => !this.inFlightInputs.has(id)))
+    if (turn || this.stoppedInputs.size > 0) this.armStopGrace()
+    return { turnId: turn?.turnId ?? null, inputIds }
   }
 
   async stopSubagents(ids?: string[]): Promise<string[]> {
@@ -273,7 +304,7 @@ export class ActiveSession {
     }
     for (const id of result) {
       if (this.state.subagents[id]?.phase === 'running' || this.state.subagents[id]?.phase === 'idle') {
-        this.commit([{ type: 'subagent.phase', subagentId: id, phase: 'stopped', reason: 'host_request' }, ...this.output.drainSubagent(id)])
+        this.commit([...this.output.drainSubagent(id), { type: 'subagent.phase', subagentId: id, phase: 'stopped', reason: 'host_request' }])
       }
     }
     this.afterSubagentChange()
@@ -297,7 +328,7 @@ export class ActiveSession {
       this.commit([{ type: 'provider.diagnostic', level: 'warning', code: 'provider.stop_failed', message: `${subagentId}: ${(error as Error).message}` }])
     }
     if (this.state.subagents[subagentId]?.phase === 'running') {
-      this.commit([{ type: 'subagent.phase', subagentId, phase: 'stopped', reason: 'policy' }, ...this.output.drainSubagent(subagentId)])
+      this.commit([...this.output.drainSubagent(subagentId), { type: 'subagent.phase', subagentId, phase: 'stopped', reason: 'policy' }])
       this.afterSubagentChange()
     }
   }
@@ -460,12 +491,50 @@ export class ActiveSession {
 
   private async stopForInterrupt(driver: DriverSession, turnId: string): Promise<void> {
     this.armInterruptGrace(turnId)
+    // The input is held either way: it runs when the turn ends, or after the grace retires the process.
+    await this.askToStop(driver)
+  }
+
+  /** Ask the provider to end its turn. If it does not take it, the grace that runs ends the process. */
+  private async askToStop(driver: DriverSession): Promise<void> {
     try {
       await driver.interrupt()
     } catch (error) {
-      // The input is held either way: it runs when the turn ends, or after the grace retires the process.
+      if (this.state.status === 'closed') return
       this.commit([{ type: 'provider.diagnostic', level: 'warning', code: 'provider.interrupt_failed', message: (error as Error).message.slice(0, 2_000) }])
     }
+  }
+
+  private stopTurn(): void {
+    this.armStopGrace()
+    if (this.driver) void this.askToStop(this.driver)
+  }
+
+  /** The provider has this long to end the turn, or to begin the one that was stopped before it did. */
+  private armStopGrace(): void {
+    const turnId = this.state.openTurn?.turnId
+    this.timers.arm('interruptGrace', this.deps.interruptGraceMs ?? 5_000, () => {
+      if (this.stoppedInputs.size > 0 || (turnId !== undefined && this.state.openTurn?.turnId === turnId)) void this.retire('user_stop', { turnStatus: 'stopped', subagentPhase: 'stopped', reason: 'user_stop' })
+    })
+  }
+
+  /** A newer message is cutting this turn. */
+  private isBeingCut(turnId: string): boolean {
+    return this.pendingInterrupt?.turnId === turnId || this.freshCutTurnId === turnId
+  }
+
+  /** The messages that cut the running turn and have not begun. */
+  private corrections(): string[] {
+    return [...(this.pendingInterrupt?.inputs ?? []), ...this.freshQueue.filter((input) => input.delivery === 'interrupt')].map((input) => input.inputId).filter((id) => this.waiting(id))
+  }
+
+  /** Stopped before the provider received them: they end here, and no queue keeps them. */
+  private endUnsent(inputIds: readonly string[]): void {
+    if (inputIds.length === 0) return
+    for (const queue of [this.heldInputs, this.interruptQueue, this.freshQueue]) queue.splice(0, queue.length, ...queue.filter((input) => !inputIds.includes(input.inputId)))
+    this.forgetPendingInterrupt(inputIds)
+    if (this.corrections().length === 0) this.freshCutTurnId = null
+    this.commit(inputIds.map((inputId) => ({ type: 'input.state' as const, inputId, state: 'interrupted' as const, reason: 'user_stop' })))
   }
 
   private armInterruptGrace(turnId: string): void {
@@ -487,8 +556,8 @@ export class ActiveSession {
     this.carryingInputs = carried.length > 0
     try {
       await this.retire('user_stop', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'user_interrupt', completeStarted: true, keepInputIds: new Set(carried.map((input) => input.inputId)) })
-      if (this.state.status === 'closed' || carried.length === 0) return
-      await this.writeInOrder(carried)
+      if (this.state.status === 'closed') return
+      await this.writeInOrder(carried.filter((input) => this.waiting(input.inputId)))
     } finally {
       this.carryingInputs = false
     }
@@ -538,11 +607,7 @@ export class ActiveSession {
       // The provider did not end the turn: retire the process; the held inputs go to the fresh one.
       if (this.state.openTurn?.turnId === turn.turnId) void this.retire('user_stop', { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason: 'user_interrupt', completeStarted: true })
     })
-    try {
-      await driver.interrupt()
-    } catch (error) {
-      this.commit([{ type: 'provider.diagnostic', level: 'warning', code: 'provider.interrupt_failed', message: (error as Error).message.slice(0, 2_000) }])
-    }
+    await this.askToStop(driver)
   }
 
   /** Deliver, in order, the inputs held while a fresh provider session was pending. */
@@ -559,6 +624,10 @@ export class ActiveSession {
     return state === 'accepted' || state === 'queued'
   }
 
+  private isOver(inputId: string): boolean {
+    return this.state.inputs[inputId] !== undefined && !this.waiting(inputId)
+  }
+
   /** Write one input to the provider; a failed write leaves the input `interrupted`, never half-sent. */
   private async write(input: DriverInput): Promise<void> {
     try {
@@ -566,10 +635,14 @@ export class ActiveSession {
         // Never hand an input to a process that is being retired: wait, then
         // deliver it to the next one unless the teardown ended it.
         if (this.retiring) { await this.retiring; continue }
-        const state = this.state.inputs[input.inputId]?.state
-        if (state !== undefined && state !== 'accepted' && state !== 'queued') return
+        if (this.isOver(input.inputId)) return
         const driver = await this.ensureDriver()
         if (this.retiring) continue
+        if (this.isOver(input.inputId)) {
+          // It was stopped while the process started, which now waits like any idle one.
+          if (!this.state.openTurn && this.state.phase === 'idle') this.enterIdle()
+          return
+        }
         this.inFlightInputs.add(input.inputId)
         await this.sendSeeded(driver, input)
         return
@@ -578,7 +651,8 @@ export class ActiveSession {
       this.inFlightInputs.delete(input.inputId)
       const current = this.state.inputs[input.inputId]?.state
       if (current === 'accepted' || current === 'queued') {
-        this.commit([{ type: 'input.state', inputId: input.inputId, state: 'interrupted', reason: 'delivery_failed' }])
+        const failure = isSessionError(error) ? error.detail?.failure : undefined
+        this.commit([{ type: 'input.state', inputId: input.inputId, state: 'interrupted', reason: 'delivery_failed', ...(failure ? { failure } : {}) }])
       }
       this.forgetPendingInterrupt([input.inputId])
       throw isSessionError(error) ? error : new SessionError('internal', `Could not deliver input: ${(error as Error).message}`)
@@ -608,6 +682,7 @@ export class ActiveSession {
     if (this.opening) return this.opening
     const generation = this.generation + 1
     this.liveGeneration = generation
+    this.hasRunTurn = false
     this.opening = this.deps.factory.open({
       sessionId: this.sessionId,
       generation,
@@ -628,7 +703,7 @@ export class ActiveSession {
       return driver
     } catch (error) {
       this.liveGeneration = null
-      throw new SessionError('driver_unavailable', `Could not start ${this.descriptor.id}: ${(error as Error).message}`)
+      throw new SessionError('driver_unavailable', `Could not start ${this.descriptor.id}: ${(error as Error).message}`, isSessionError(error) ? error.detail : undefined)
     } finally {
       this.opening = null
     }
@@ -657,6 +732,8 @@ export class ActiveSession {
     this.trackToolInFlight(event)
     this.markActivity()
     switch (event.kind) {
+      case 'activity':
+        return
       case 'process.started':
         if (event.version) this.commit([{ type: 'provider.diagnostic', level: 'info', code: 'provider_version', message: event.version }])
         return
@@ -667,7 +744,11 @@ export class ActiveSession {
         this.timers.cancel('idle', 'stall', 'backgroundMax', 'limitGrace', 'turnInactivity', 'settle', 'interruptGrace')
         this.softLimit = null
         this.toolsInFlight.clear()
-        this.endRunningWork({ turnStatus: 'failed', subagentPhase: 'interrupted', reason: 'crashed', error: `Provider process exited (code ${event.exitCode ?? 'none'}${event.signal ? `, signal ${event.signal}` : ''})` })
+        this.endRunningWork({
+          turnStatus: 'failed', subagentPhase: 'interrupted', reason: 'crashed',
+          error: `Provider process exited (code ${event.exitCode ?? 'none'}${event.signal ? `, signal ${event.signal}` : ''})`,
+          failure: processFailure(event, this.hasRunTurn),
+        })
         this.commit([{ type: 'session.process', state: 'exited', generation: this.generation, exitCode: event.exitCode, reason: 'crashed' }])
         void this.applyPending()
         this.deps.touched(this)
@@ -683,20 +764,31 @@ export class ActiveSession {
         const input = this.state.inputs[event.inputId]
         if (!input || input.state === event.state) return
         if (event.state === 'rejected') this.forgetPendingInterrupt([event.inputId])
-        if (event.state === 'completed' || event.state === 'rejected') this.inFlightInputs.delete(event.inputId)
+        if (event.state === 'completed' || event.state === 'rejected') {
+          this.inFlightInputs.delete(event.inputId)
+          this.stoppedInputs.delete(event.inputId)
+        }
         this.commit([{ type: 'input.state', inputId: event.inputId, state: event.state, ...(this.state.openTurn && event.state !== 'queued' ? { turnId: this.state.openTurn.turnId } : {}), ...(event.reason ? { reason: event.reason } : {}) }])
+        // The turn that runs has taken in a message that was stopped before it.
+        if (event.state === 'started' && this.state.openTurn && this.stoppedInputs.delete(event.inputId)) this.stopTurn()
         return
       }
       case 'turn.started':
         return this.startTurn(event.trigger, event.inputIds)
       case 'turn.output': {
         const turn = this.requireTurn()
-        this.commitBuffered(this.output.add({ type: 'turn.output', turnId: turn.turnId, channel: event.channel, delta: event.channel === 'text' ? this.separateTextSegment(event.delta) : event.delta }))
+        const { channel, messageId, ended } = event
+        const delta = channel === 'text' ? this.separateTextSegment(event.delta, messageId) : event.delta
+        this.commitBuffered(this.output.add({ type: 'turn.output', turnId: turn.turnId, channel, delta, ...(messageId === undefined ? {} : { messageId }) }, ended))
         return
       }
+      case 'turn.tool-input':
+        this.commit([{ type: 'turn.tool-input', turnId: this.requireTurn().turnId, toolUseId: event.toolUseId, name: event.name }])
+        return
       case 'turn.tool': {
         const turn = this.requireTurn()
-        if (this.textSegment === 'open') this.textSegment = 'broken'
+        // A call that ends while a message is being written does not cut the message.
+        if (this.textSegment === 'open' && (event.phase === 'started' || this.textMessageId === undefined)) this.textSegment = 'broken'
         const { kind: _kind, ...tool } = event
         this.commit([{ type: 'turn.tool', turnId: turn.turnId, ...tool }])
         return
@@ -704,14 +796,14 @@ export class ActiveSession {
       case 'turn.image': {
         const turn = this.requireTurn()
         const { kind: _kind, ...image } = event
-        this.commit([{ type: 'turn.image', turnId: turn.turnId, ...image, ...(image.prompt ? { prompt: image.prompt.slice(0, 4_000) } : {}) }])
+        this.commit([{ type: 'turn.image', turnId: turn.turnId, ...image, ...(image.prompt ? { prompt: cutText(image.prompt, 4_000) } : {}) }])
         return
       }
       case 'turn.completed':
-        return this.completeTurn(event.status, event.text, event.usage, event.error, event.context)
+        return this.completeTurn(event.status, event.text, event.usage, event.error, event.context, event.failure)
       case 'subagent.started':
         this.finishedSinceLastTurn.delete(event.subagentId)
-        this.commit([{ type: 'subagent.started', subagentId: event.subagentId, parentId: event.parentId, kind: event.agentKind, description: event.description, ...(event.agentType ? { agentType: event.agentType } : {}), ...(event.prompt ? { prompt: event.prompt.slice(0, 8_000) } : {}) }])
+        this.commit([{ type: 'subagent.started', subagentId: event.subagentId, parentId: event.parentId, kind: event.agentKind, description: event.description, ...(event.agentType ? { agentType: event.agentType } : {}), ...(event.prompt ? { prompt: cutText(event.prompt, 8_000) } : {}) }])
         this.afterSubagentChange()
         if (!nativeSubagentsAllowed(this.config.policy)) void this.blockSubagent(event.subagentId)
         return
@@ -719,15 +811,15 @@ export class ActiveSession {
         // Only work that finished while the agent was not in a turn is news to it (it saw the rest via its own tools).
         if (event.phase !== 'running' && !this.state.openTurn) this.finishedSinceLastTurn.add(event.subagentId)
         this.commit([
-          { type: 'subagent.phase', subagentId: event.subagentId, phase: event.phase, ...(event.reason ? { reason: event.reason } : {}) },
           ...(event.phase === 'running' ? [] : this.output.drainSubagent(event.subagentId)),
+          { type: 'subagent.phase', subagentId: event.subagentId, phase: event.phase, ...(event.reason ? { reason: event.reason } : {}) },
         ])
         if (event.phase !== 'running') this.forgetTools((owner) => owner === event.subagentId)
         this.afterSubagentChange()
         return
       case 'subagent.output':
         if (event.channel === 'text' && event.delta !== undefined) {
-          this.commitBuffered(this.output.add({ type: 'subagent.output', subagentId: event.subagentId, channel: 'text', delta: event.delta }))
+          this.commitBuffered(this.output.add({ type: 'subagent.output', subagentId: event.subagentId, channel: 'text', delta: event.delta }, event.ended))
         } else {
           this.commit([{ type: 'subagent.output', subagentId: event.subagentId, channel: event.channel, ...(event.delta !== undefined ? { delta: event.delta } : {}), ...(event.tool ? { tool: event.tool } : {}) }])
         }
@@ -736,14 +828,14 @@ export class ActiveSession {
         this.commit([{ type: 'subagent.usage', subagentId: event.subagentId, usage: this.subagentUsage(event.usage), ...(event.toolUses !== undefined ? { toolUses: event.toolUses } : {}), ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}), ...(event.consumed ? { consumed: event.consumed } : {}), ...(event.context ? { context: event.context } : {}) }])
         return
       case 'subagent.result':
-        this.commit([{ type: 'subagent.result', subagentId: event.subagentId, summary: event.summary.slice(0, 4_096) }])
+        this.commit([{ type: 'subagent.result', subagentId: event.subagentId, summary: cutText(event.summary, 4_096) }])
         return
       case 'roster':
         this.roster = [...event.liveSubagentIds]
         this.afterSubagentChange()
         return
       case 'diagnostic':
-        this.commit([{ type: 'provider.diagnostic', level: event.level, code: event.code, message: event.message.slice(0, 2_000) }])
+        this.commit([{ type: 'provider.diagnostic', level: event.level, code: event.code, message: cutText(event.message, 2_000) }])
         return
       case 'rate-limit':
         // One report per provider request: only a change is news.
@@ -755,6 +847,7 @@ export class ActiveSession {
 
   private startTurn(trigger: 'input' | 'continuation', inputIds: string[]): void {
     if (this.state.openTurn) throw new SessionError('illegal_transition', `Turn ${this.state.openTurn.turnId} is still running`)
+    this.hasRunTurn = true
     const system = inputIds.length > 0 && inputIds.every((id) => this.systemInputIds.has(id))
     const origin = trigger === 'continuation' ? 'subagent' : system ? 'system' : 'user'
     const triggeredBy = origin === 'user' ? undefined : [...this.finishedSinceLastTurn]
@@ -765,6 +858,7 @@ export class ActiveSession {
     }
     this.finishedSinceLastTurn.clear()
     this.textSegment = 'none'
+    this.textMessageId = undefined
     this.freshAwaitingTurn = false
     for (const id of inputIds) this.inFlightInputs.delete(id)
     if (this.pendingInterrupt?.inputs.some((input) => inputIds.includes(input.inputId))) this.pendingInterrupt = null
@@ -774,25 +868,26 @@ export class ActiveSession {
       { type: 'turn.started', turnId: this.deps.ids.turn(), origin, inputIds: [...inputIds], ...(triggeredBy && triggeredBy.length > 0 ? { trigger: { subagentIds: triggeredBy } } : {}) },
     ])
     this.armTurnInactivity()
+    // Stopped before it began. A turn that also has a message sent after the stop is that message's, and goes on.
+    const stopped = inputIds.filter((id) => this.stoppedInputs.delete(id))
+    if (stopped.length > 0 && stopped.length === inputIds.length) this.stopTurn()
   }
 
-  private completeTurn(reportedStatus: 'completed' | 'failed' | 'stopped', reportedText: string, reported: ReportedUsage, error?: string, context?: ContextUsage): void {
+  private completeTurn(reportedStatus: 'completed' | 'failed' | 'stopped', reportedText: string, reported: ReportedUsage, error?: string, context?: ContextUsage, failure?: TurnFailure): void {
     const turn = this.requireTurn()
     this.timers.cancel('turnInactivity', 'interruptGrace')
     // The turn's own tool calls end with it; background sub-agents' calls go on.
     this.forgetTools((owner) => owner === null || this.state.subagents[owner]?.phase !== 'running')
     // A stop the application asked for to run an interrupting input is an interruption.
-    const cut = this.pendingInterrupt?.turnId === turn.turnId || this.freshCutTurnId === turn.turnId
-    const status = reportedStatus === 'stopped' && cut ? 'interrupted' : reportedStatus
+    const status = reportedStatus === 'stopped' && this.isBeingCut(turn.turnId) ? 'interrupted' : reportedStatus
     this.freshCutTurnId = null
     // Commit buffered deltas first so a cut turn keeps the partial text it streamed.
-    if (this.output.hasPending()) { this.timers.cancel('flush'); this.commit(this.output.flush()) }
-    const text = reportedText || (status === 'interrupted' ? this.state.openTurn?.text ?? '' : '')
+    this.commitBuffered(this.output.drainTurn(turn.turnId))
+    const text = reportedText || (status === 'interrupted' || status === 'failed' ? this.state.openTurn?.text ?? '' : '')
     const { usage, baselineOption } = this.turnUsage(reported)
     this.commit(
       [
-        ...this.output.drainTurn(turn.turnId),
-        { type: 'turn.completed', turnId: turn.turnId, status, text, usage, ...(error ? { error } : {}), ...turnFailure(status, error ?? text), ...(context ? { context: { ...context } } : {}) },
+        { type: 'turn.completed', turnId: turn.turnId, status, text, usage, ...(error ? { error } : {}), ...turnFailure(status, error ?? text, failure), ...(context ? { context: { ...context } } : {}) },
         ...this.completeTurnInputs(turn.inputIds, turn.turnId),
       ],
       baselineOption,
@@ -802,6 +897,8 @@ export class ActiveSession {
       const state = this.state.inputs[id]?.state
       if (state !== 'accepted' && state !== 'queued') this.inFlightInputs.delete(id)
     }
+    // What was stopped and has not begun has its own time to do it.
+    if (this.stoppedInputs.size > 0) this.armStopGrace()
     // Autonomous work is counted from the end of the user's own turn.
     if (turn.origin === 'user') this.autonomousSince = this.deps.clock.now()
     else this.addBackgroundSpend(usage.costUsd)
@@ -918,13 +1015,14 @@ export class ActiveSession {
 
   delegatedStarted(child: { subagentId: string; description: string; agentType: string; prompt: string; driver: string; model: string }): void {
     this.assertOpen()
-    this.commit([{ type: 'subagent.started', subagentId: child.subagentId, parentId: null, kind: 'background', agentType: child.agentType, description: child.description, prompt: child.prompt.slice(0, 8_000), delegated: { driver: child.driver, model: child.model } }])
+    this.commit([{ type: 'subagent.started', subagentId: child.subagentId, parentId: null, kind: 'background', agentType: child.agentType, description: child.description, prompt: cutText(child.prompt, 8_000), delegated: { driver: child.driver, model: child.model } }])
     this.afterSubagentChange()
   }
 
   delegatedOutput(subagentId: string, event: { channel: 'text'; delta: string } | { channel: 'tool'; tool: ToolActivity }): void {
     if (this.state.status === 'closed' || this.state.subagents[subagentId]?.phase !== 'running') return
-    if (event.channel === 'text') this.commitBuffered(this.output.add({ type: 'subagent.output', subagentId, channel: 'text', delta: event.delta }))
+    // The child's session gives each of its texts whole.
+    if (event.channel === 'text') this.commitBuffered(this.output.add({ type: 'subagent.output', subagentId, channel: 'text', delta: event.delta }, true))
     else this.commit([{ type: 'subagent.output', subagentId, channel: 'tool', tool: event.tool }])
   }
 
@@ -941,11 +1039,11 @@ export class ActiveSession {
     this.commit([
       ...this.output.drainSubagent(subagentId),
       ...(outcome.usage ? [{ type: 'subagent.usage' as const, subagentId, usage: outcome.usage, billing: 'separate' as const }] : []),
-      ...(result ? [{ type: 'subagent.result' as const, subagentId, summary: result.slice(0, 4_096) }] : []),
+      ...(result ? [{ type: 'subagent.result' as const, subagentId, summary: cutText(result, 4_096) }] : []),
       { type: 'subagent.phase', subagentId, phase, ...(outcome.reason ? { reason: outcome.reason } : {}) },
     ])
     if (!outcome.collected && (result || phase !== 'idle')) {
-      this.delegatedResults.set(subagentId, { description: node.description, status: phase === 'idle' ? 'completed' : phase, result: result || `It ended without a result (${outcome.reason ?? phase}).` })
+      this.delegatedResults.set(subagentId, { description: node.description, status: phase === 'idle' ? 'completed' : phase, result: delegatedResult({ ...outcome, status: phase }) })
     }
     // Separately billed spend outside the user's own turn is autonomous work.
     if (this.state.openTurn?.origin !== 'user') this.addBackgroundSpend(outcome.usage?.costUsd ?? null)
@@ -1121,10 +1219,12 @@ export class ActiveSession {
     return { turnStatus: 'interrupted', subagentPhase: 'interrupted', reason }
   }
 
-  private separateTextSegment(delta: string): string {
-    const separate = this.textSegment === 'broken' && !/^\s*\n/.test(delta)
+  private separateTextSegment(delta: string, messageId: string | undefined): string {
+    if (!delta) return delta
+    const apart = this.textSegment === 'broken' || (this.textSegment === 'open' && messageId !== this.textMessageId)
     this.textSegment = 'open'
-    return separate ? `\n\n${delta}` : delta
+    this.textMessageId = messageId
+    return apart && !/^\s*\n/.test(delta) ? `\n\n${delta}` : delta
   }
 
   private trackToolInFlight(event: DriverEvent): void {
@@ -1231,21 +1331,20 @@ export class ActiveSession {
   /** End whatever was running; used by retire and unexpected exits. */
   private endRunningWork(teardown: Teardown): void {
     // Commit buffered deltas first so the closed turn keeps its partial text.
-    if (this.output.hasPending()) { this.timers.cancel('flush'); this.commit(this.output.flush()) }
+    if (this.state.openTurn) this.commitBuffered(this.output.drainTurn(this.state.openTurn.turnId))
     const bodies: SessionEventBody[] = []
     const turn = this.state.openTurn
     if (turn) {
-      bodies.push(...this.output.drainTurn(turn.turnId))
-      bodies.push({ type: 'turn.completed', turnId: turn.turnId, status: teardown.turnStatus, text: turn.text, usage: EMPTY_USAGE, ...(teardown.error ? { error: teardown.error } : {}) })
+      bodies.push({ type: 'turn.completed', turnId: turn.turnId, status: teardown.turnStatus, text: turn.text, usage: EMPTY_USAGE, ...(teardown.error ? { error: teardown.error } : {}), ...(teardown.failure ? { failure: teardown.failure } : {}) })
     }
     for (const node of Object.values(this.state.subagents)) {
       // Delegated sub-agents are independent child sessions: they outlive this
       // provider process and end through their own session (or an explicit stop).
       if (node.delegated) continue
       if (node.phase === 'running' || node.phase === 'idle') {
+        bodies.push(...this.output.drainSubagent(node.subagentId))
         // Idle sub-agents are finished for the provider; only running ones were cut short.
         if (node.phase === 'running') bodies.push({ type: 'subagent.phase', subagentId: node.subagentId, phase: teardown.subagentPhase, reason: teardown.reason })
-        bodies.push(...this.output.drainSubagent(node.subagentId))
       }
     }
     // Inputs held for a fresh provider session never reached this process: they outlive it,
@@ -1254,18 +1353,20 @@ export class ActiveSession {
     if (teardown.final) this.freshQueue.length = 0
     this.freshCutTurnId = null
     for (const input of Object.values(this.state.inputs)) {
-      if (teardown.keepInputIds?.has(input.inputId) || heldForFresh.has(input.inputId)) continue
+      const wasStopped = this.stoppedInputs.has(input.inputId)
+      if ((teardown.keepInputIds?.has(input.inputId) && !wasStopped) || heldForFresh.has(input.inputId)) continue
       if (input.state === 'started' && teardown.completeStarted) {
         bodies.push({ type: 'input.state', inputId: input.inputId, state: 'completed', ...(input.turnId ? { turnId: input.turnId } : {}) })
         continue
       }
       if (input.state === 'accepted' || input.state === 'queued' || input.state === 'started') {
-        bodies.push({ type: 'input.state', inputId: input.inputId, state: 'interrupted', reason: teardown.reason })
+        bodies.push({ type: 'input.state', inputId: input.inputId, state: 'interrupted', reason: wasStopped ? 'user_stop' : teardown.reason, ...(teardown.failure && !wasStopped ? { failure: teardown.failure } : {}) })
       }
     }
     this.heldInputs.length = 0
     this.interruptQueue.length = 0
     this.inFlightInputs.clear()
+    this.stoppedInputs.clear()
     this.pendingInterrupt = null
     // With delegated work still running the session stays in the background.
     const nextPhase = this.delegatedLive().length > 0 ? 'background' : 'idle'
@@ -1306,6 +1407,8 @@ export class ActiveSession {
     if (ready.length > 0) this.commit(ready)
     if (this.output.hasPending()) this.timers.ensure('flush', this.deps.flushMs ?? 50, () => this.commit(this.output.flush()))
     else this.timers.cancel('flush')
+    if (this.output.isEmpty()) this.timers.cancel('quiet')
+    else this.timers.arm('quiet', QUIET_MS, () => this.commit(this.output.release()))
   }
 
   /**
@@ -1314,7 +1417,7 @@ export class ActiveSession {
    */
   private commit(bodies: SessionEventBody[], options?: { baseline: { providerRef: string; value: UsageBaseline } }): void {
     const isDelta = (body: SessionEventBody) => body.type === 'turn.output' || (body.type === 'subagent.output' && body.channel === 'text')
-    const leading = bodies.some((body) => !isDelta(body)) && this.output.hasPending() ? this.output.flush() : []
+    const leading = bodies.some((body) => !isDelta(body)) ? this.output.flush() : []
     if (leading.length > 0) this.timers.cancel('flush')
     const all = [...leading, ...bodies]
     if (all.length === 0) return
