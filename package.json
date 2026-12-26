@@ -1,6 +1,6 @@
 {
   "name": "specrails-core",
-  "version": "7.1.0",
+  "version": "7.2.0",
   "description": "Core for specrails-desktop: agent sessions (Claude, Codex, Gemini, Kimi, OpenAI-compatible), host verification, execution slots and the project rules inventory",
   "type": "module",
   "exports": {
