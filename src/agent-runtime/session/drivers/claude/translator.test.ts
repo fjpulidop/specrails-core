@@ -148,6 +148,19 @@ describe('Claude usage limits', () => {
   })
 })
 
+describe('the output of a tool', () => {
+  it('is shortened, without the beginning of a secret where it is', () => {
+    const translator = new ClaudeTranslator()
+    const output = `${'word '.repeat(3_273)}sk-proj-${'a1'.repeat(20)} and more`
+    const events = [
+      { type: 'system', subtype: 'init', session_id: 's' },
+      { type: 'assistant', message: { id: 'm', content: [{ type: 'tool_use', id: 't', name: 'Read', input: {} }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: output }] } },
+    ].flatMap((frame) => translator.translate(frame))
+    expect(events.at(-1)).toMatchObject({ kind: 'turn.tool', phase: 'completed', output: `${'word '.repeat(3_273)}[REDACTED]` })
+  })
+})
+
 describe('provider request retries', () => {
   it('reports each API retry of the CLI as provider.retrying, naming a missing response', () => {
     const translator = new ClaudeTranslator()

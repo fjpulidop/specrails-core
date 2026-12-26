@@ -112,6 +112,36 @@ describe('SessionHost protocol', () => {
     expect(((await client.call('host.ping')).result as Json)).toMatchObject({ sessions: 1, residentProcesses: 1 })
   })
 
+  it('answers what a stop found: the messages whose turn has not begun, or the turn that runs', async () => {
+    const { client, factory } = await boot()
+    await client.call('initialize', { protocolVersions: [1], host: { name: 't', version: '1' } })
+    const sessionId = String(((await client.call('session.open', { driver: 'scripted', model: 'm', cwd: '/r', policy })).result as Json).sessionId)
+    expect((await client.call('session.interrupt', { sessionId })).result).toEqual({ turnId: null, inputIds: [] })
+    await client.call('session.send', { sessionId, input: { inputId: 'u1', text: 'hi', delivery: 'queue' } })
+    expect((await client.call('session.interrupt', { sessionId })).result).toEqual({ turnId: null, inputIds: ['u1'] })
+    factory.last.emit({ kind: 'input.receipt', inputId: 'u1', state: 'started' }, { kind: 'turn.started', trigger: 'input', inputIds: ['u1'] })
+    expect(factory.last.calls).toEqual(['send:u1', 'interrupt'])
+    expect((await client.call('session.interrupt', { sessionId })).result).toEqual({ turnId: 'turn-1', inputIds: [] })
+  })
+
+  it('stops a message that was sent right before the stop, in the same write', async () => {
+    const { client, factory } = await boot()
+    await client.call('initialize', { protocolVersions: [1], host: { name: 't', version: '1' } })
+    const sessionId = String(((await client.call('session.open', { driver: 'scripted', model: 'm', cwd: '/r', policy })).result as Json).sessionId)
+    const request = (id: string, method: string, params: Json) => JSON.stringify({ jsonrpc: '2.0', id, method, params: { sessionId, ...params } })
+    client.raw([
+      request('configure', 'session.update', { model: 'other' }),
+      request('send', 'session.send', { input: { inputId: 'u1', text: 'hi', delivery: 'queue' } }),
+      request('stop', 'session.interrupt', {}),
+      request('after', 'session.send', { input: { inputId: 'u2', text: 'only this', delivery: 'queue' } }),
+    ].join('\n'))
+    await tick(); await tick()
+    expect(client.messages.find((message) => message.id === 'stop')?.result).toEqual({ turnId: null, inputIds: ['u1'] })
+    expect(factory.last.sent.map((input) => input.inputId)).toEqual(['u1', 'u2'])
+    factory.last.emit({ kind: 'turn.started', trigger: 'input', inputIds: ['u1'] })
+    expect(factory.last.calls.filter((call) => call === 'interrupt')).toHaveLength(1)
+  })
+
   it('starts a fresh provider session on request over the wire', async () => {
     const { client, factory } = await boot()
     const init = (await client.call('initialize', { protocolVersions: [1], host: { name: 't', version: '1' } })).result as Json

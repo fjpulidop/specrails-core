@@ -35,7 +35,7 @@ specrails-core slot run <class> -- <command>               Machine-wide executio
 The package bin `specrails-core` takes the same commands (`runtime api|host|verify`, `rules`, `slot`, `help`, `version`). A removed command (`init`, `install-framework`, `swap-current`, `assemble`, `pipeline`, and the run operations of `runtime`) fails with a message that says so.
 
 **The contract between the two:**
-- **[`integration-contract.json`](integration-contract.json)** is machine-readable (schema version 6.0). Hosts gate features on the capabilities `runtime api` reports, not on the package version.
+- **[`integration-contract.json`](integration-contract.json)** is machine-readable (schema version 6.1). Hosts gate features on the capabilities `runtime api` reports, not on the package version.
 - **Paired changes:** any change to what Desktop reads (that file, CLI flags, runtime JSON output, the session protocol) needs a paired Desktop change.
 
 ## Layout

@@ -73,6 +73,13 @@ describe('Desktop integration contract', () => {
     expect(contract.agentRuntime.sessions.eventTypes).toContain('subagent.usage')
   })
 
+  it('documents text as it is written and the calls that are being written (contract 6.1)', () => {
+    const sessions = contract.agentRuntime.sessions
+    expect(sessions.eventTypes).toContain('turn.tool-input')
+    for (const fragment of ['messageId', 'only what is new', 'blank line', 'never taken back', 'turn.tool-input {turnId, toolUseId, name}', 'may never come']) expect(sessions.streamedText).toContain(fragment)
+    expect(readFileSync(new URL('../../docs/agent-sessions/protocol.md', import.meta.url), 'utf8')).toContain('### Text as it is written')
+  })
+
   it('documents fresh provider sessions and their seed as an additive capability the host and the runtime advertise (contract 5.24)', async () => {
     const sessions = contract.agentRuntime.sessions
     expect(SESSION_HOST_CAPABILITIES.sessionFreshProvider).toBe(1)

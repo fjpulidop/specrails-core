@@ -43,9 +43,11 @@ function mcpConfig(servers: readonly McpServerSpec[]): string {
  * Map an open spec + policy to Claude Code argv. Lists are passed as one
  * comma-separated argument (variadic flags would otherwise swallow later args).
  * `systemPromptFile` is used instead of an inline prompt when provided
- * (long prompts / Windows command-line limits).
+ * (long prompts / Windows command-line limits). `wholeMessages` leaves out the
+ * streaming of messages while they are written: `--include-partial-messages`
+ * exists since Claude Code 1.0.109, before the other flags Core always passes.
  */
-export function claudeArgs(spec: DriverOpenSpec, options: { systemPromptFile?: string } = {}): string[] {
+export function claudeArgs(spec: DriverOpenSpec, options: { systemPromptFile?: string; wholeMessages?: boolean } = {}): string[] {
   const policy = spec.policy
   const args = [
     '-p',
@@ -53,6 +55,7 @@ export function claudeArgs(spec: DriverOpenSpec, options: { systemPromptFile?: s
     '--output-format', 'stream-json',
     '--verbose',
     '--replay-user-messages',
+    ...(options.wholeMessages ? [] : ['--include-partial-messages']),
     '--setting-sources', 'project,local',
     '--model', spec.model,
   ]

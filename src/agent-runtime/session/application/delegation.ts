@@ -5,6 +5,7 @@ import type { SessionSnapshot } from '../domain/snapshot.js'
 import type { Usage } from '../domain/types.js'
 import type { Ids, SessionJournal } from '../ports.js'
 import type { ActiveSession } from './active-session.js'
+import { delegatedResult } from './delegated-result.js'
 
 /** What the coordinator needs from the session service (no cycle with its internals). */
 export interface DelegationPort {
@@ -52,6 +53,8 @@ const SYSTEM_PROMPT = [
 ].join(' ')
 
 const MAX_CONTEXT_TURNS = 10
+/** How far back the parent's journal is read for them. A long answer holds hundreds of events. */
+const MAX_CONTEXT_EVENTS = 20_000
 
 /**
  * Core-launched sub-agents (delegated runtime). Each one is a child session on
@@ -121,7 +124,7 @@ export class DelegationCoordinator {
     for (const child of finished) child.collected = true
     this.parentIfOpen(parentId)?.collectDelegated(finished.map((child) => child.childId))
     return {
-      results: finished.map((child) => ({ subagentId: child.childId, description: child.description, status: child.outcome!.status, result: child.outcome!.text || `It ended without a result (${child.outcome!.reason ?? child.outcome!.status}).` })),
+      results: finished.map((child) => ({ subagentId: child.childId, description: child.description, status: child.outcome!.status, result: delegatedResult(child.outcome!) })),
       running: targets.filter((child) => !child.outcome).map((child) => child.childId),
     }
   }
@@ -191,15 +194,15 @@ export class DelegationCoordinator {
     const turns = Math.min(Math.max(params.contextTurns ?? 0, 0), MAX_CONTEXT_TURNS)
     if (turns === 0) return params.prompt
     const lines: string[] = []
-    let after = Math.max(0, this.port.snapshot(parentId).lastSeq - 5_000)
-    for (;;) {
-      const page = this.port.journal.read(parentId, after, 1_000)
-      for (const { event } of page.events) {
-        if (event.type === 'input.accepted') lines.push(`User: ${event.text}`)
-        if (event.type === 'turn.completed' && event.text) lines.push(`Agent: ${event.text}`)
-      }
-      if (!page.hasMore || page.events.length === 0) break
-      after = page.events.at(-1)!.seq
+    const { lastSeq } = this.port.snapshot(parentId)
+    const oldest = Math.max(0, lastSeq - MAX_CONTEXT_EVENTS)
+    for (let end = lastSeq; end > oldest && lines.length < turns * 2;) {
+      const after = Math.max(oldest, end - 1_000)
+      lines.unshift(...this.port.journal.read(parentId, after, end - after).events.flatMap(({ event }) => {
+        if (event.type === 'input.accepted') return [`User: ${event.text}`]
+        return event.type === 'turn.completed' && event.text ? [`Agent: ${event.text}`] : []
+      }))
+      end = after
     }
     const context = lines.slice(-turns * 2).map((line) => line.slice(0, 4_000)).join('\n\n')
     return context ? `Context from the delegating agent's conversation:\n\n${context}\n\n---\n\nYour task:\n${params.prompt}` : params.prompt

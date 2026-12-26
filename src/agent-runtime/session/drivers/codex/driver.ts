@@ -1,6 +1,10 @@
+import { cutText } from '../../../../shared/secret-redaction.js'
+import { SessionError } from '../../domain/errors.js'
+import { processFailure } from '../../domain/turn-failure.js'
 import type { DriverDescriptor } from '../../domain/types.js'
 import type { CloseReason, DriverEventSink, DriverFactory, DriverInput, DriverOpenSpec, DriverSession } from '../../ports.js'
-import { spawnResidentProcess, type ProcessSpawner, type ProviderProcess } from '../common/process.js'
+import { LastWords } from '../common/last-words.js'
+import { spawnResidentProcess, type ProcessExit, type ProcessSpawner, type ProviderProcess } from '../common/process.js'
 import { codexArgs, codexSandbox, declaredCodexMcpServers } from './argv.js'
 import { JsonRpcPeer, RpcError } from './rpc.js'
 import { CodexTranslator } from './translator.js'
@@ -130,6 +134,7 @@ export class CodexDriverFactory implements DriverFactory {
     let closeRequested = false
     let ended = false
     let peer: JsonRpcPeer | null = null
+    const words = new LastWords()
     const spawner = this.options.spawner ?? spawnResidentProcess
     const child = spawner(
       { command: this.options.binary ?? 'codex', args: codexArgs(spec.policy, declared), cwd: spec.cwd, env, ...(spec.env ? { extraEnv: spec.env } : {}) },
@@ -138,11 +143,13 @@ export class CodexDriverFactory implements DriverFactory {
           if (ended) return
           let frame: Record<string, unknown>
           try { frame = JSON.parse(line) as Record<string, unknown> } catch {
-            sink({ kind: 'diagnostic', level: 'warning', code: 'provider.unparseable', message: line.slice(0, 500) })
+            words.add(`${line}\n`)
+            sink({ kind: 'diagnostic', level: 'warning', code: 'provider.unparseable', message: cutText(line, 500) })
             return
           }
           peer?.receive(frame)
         },
+        onStderr: (chunk) => words.add(chunk),
       },
     )
     peer = new JsonRpcPeer((line) => child.write(line), {
@@ -162,9 +169,14 @@ export class CodexDriverFactory implements DriverFactory {
       },
     }, this.options.rpcTimeoutMs ?? 60_000)
 
-    void child.exited.then((exit) => {
+    /** How it ended by itself. */
+    let exit = null as ProcessExit | null
+    void child.exited.then((how) => {
       peer?.close('Codex app-server exited')
-      if (!ended && !closeRequested) sink({ kind: 'process.exited', exitCode: exit.exitCode, signal: exit.signal })
+      if (!ended && !closeRequested) {
+        exit = how
+        sink({ kind: 'process.exited', ...how, said: words.text })
+      }
       ended = true
     })
 
@@ -184,13 +196,14 @@ export class CodexDriverFactory implements DriverFactory {
       if (spec.providerSessionRef && threadId !== spec.providerSessionRef) throw new Error('Codex resumed an unexpected thread')
       translator.setRoot(threadId, spec.model)
       sink({ kind: 'process.started', ...(child.pid !== undefined ? { pid: child.pid } : {}) })
-      sink({ kind: 'provider.ref', providerSessionRef: threadId })
       return new CodexDriverSession(child, peer, translator, threadId, spec, sink, this.options.terminateGraceMs ?? 5_000, () => { closeRequested = true }, pendingStops)
     } catch (error) {
       closeRequested = true
       peer.close('Codex session failed to start')
       await child.terminate(this.options.terminateGraceMs ?? 5_000)
-      throw error
+      // An answer is Codex's own sentence; without one, what it wrote is.
+      const { message, code } = error as RpcError
+      throw new SessionError('driver_unavailable', message, { failure: processFailure({ ...exit, said: code === undefined ? words.text : message }, false) })
     }
   }
 }

@@ -84,6 +84,38 @@ describe('Delegated sub-agents', () => {
     expect(ctx.service.snapshot(subagentId).status).toBe('closed')
   })
 
+  it('gives the parent each text of a child whole, however it was written', async () => {
+    const ctx = setup()
+    const { sessionId } = await ctx.open()
+    const { subagentId } = await ctx.service.delegate(sessionId, { description: 'Review the API', prompt: 'Review api.ts' })
+    const child = ctx.helperFactory.last
+    const said = (list: SessionEventBody[]) => list.flatMap((event) => event.type === 'subagent.output' ? [event.tool?.name ?? event.delta] : event.type === 'turn.output' ? [event.delta] : [])
+    const writes = (delta: string, messageId: string) => { child.emit({ kind: 'turn.output', channel: 'text', delta, messageId }); ctx.clock.advance(1_000) }
+    child.emit({ kind: 'input.receipt', inputId: child.sent[0]!.inputId, state: 'started' }, { kind: 'turn.started', trigger: 'input', inputIds: [child.sent[0]!.inputId] })
+    writes('I read ', 'm1')
+    writes('api.ts first. ', 'm1')
+    expect(said(ctx.events(sessionId))).toEqual([])
+    child.emit({ kind: 'turn.output', channel: 'text', delta: 'Then its tests.', messageId: 'm1', ended: true })
+    ctx.clock.advance(100)
+    expect(said(ctx.events(sessionId))).toEqual(['I read api.ts first. Then its tests.'])
+    child.emit({ kind: 'turn.tool', toolUseId: 't1', name: 'Read', phase: 'started' })
+    writes('It looks ', 'm2')
+    writes('fine.', 'm2')
+    child.emit({ kind: 'turn.completed', status: 'completed', text: 'It looks fine.', usage: {} })
+    await tick()
+    expect(said(ctx.events(sessionId))).toEqual(['I read api.ts first. Then its tests.', 'Read', '\n\nIt looks fine.'])
+    expect(said(ctx.events(subagentId))).toEqual(['I read api.ts first. Then its tests.', '\n\nIt looks fine.'])
+  })
+
+  it('hands over the recent turns of the parent, however many events they hold', async () => {
+    const ctx = setup()
+    const { sessionId, parent } = await ctx.open()
+    for (let index = 0; index < 5_500; index++) parent.emit({ kind: 'turn.tool-input', toolUseId: `t${index}`, name: 'Read' })
+    finishParentTurn(parent, 'I looked at every file')
+    await ctx.service.delegate(sessionId, { description: 'Review', prompt: 'Review api.ts', contextTurns: 1 })
+    expect(ctx.helperFactory.last.sent[0]?.text).toContain('User: split the work\n\nAgent: I looked at every file')
+  })
+
   it('returns results to a waiting host and never injects them again', async () => {
     const ctx = setup()
     const { sessionId, parent } = await ctx.open()

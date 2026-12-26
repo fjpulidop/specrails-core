@@ -6,7 +6,7 @@ import { liveSubagents, type SessionSnapshot } from '../domain/snapshot.js'
 import type { Attachment, DriverDescriptor, InputDelivery, ProviderSessionRequest } from '../domain/types.js'
 import type { RateCard } from '../domain/usage.js'
 import type { Clock, DriverCatalog, Ids, SessionJournal, SessionSummary } from '../ports.js'
-import { ActiveSession, type SessionConfig } from './active-session.js'
+import { ActiveSession, type SessionConfig, type Stopped } from './active-session.js'
 import { DelegationCoordinator, type DelegateParams, type DelegatedResult } from './delegation.js'
 import type { OutputLimits } from './output-buffer.js'
 
@@ -138,8 +138,17 @@ export class SessionService {
     return this.exclusive(sessionId, () => this.session(sessionId).send(input))
   }
 
-  async interrupt(sessionId: string): Promise<{ turnId: string | null }> {
-    return this.exclusive(sessionId, async () => ({ turnId: await this.session(sessionId).interrupt() }))
+  /**
+   * Stop the running turn, or the ones that are about to begin. It is done at
+   * once: a message being sent holds the lock while the provider starts, which
+   * is when that message is stopped. What was sent before the stop and still
+   * waits for the lock is stopped as soon as it has it.
+   */
+  async interrupt(sessionId: string): Promise<Stopped> {
+    const found = this.session(sessionId).interrupt()
+    if (found.turnId !== null || !this.locks.has(sessionId)) return found
+    const late = await this.exclusive(sessionId, async () => this.session(sessionId).interrupt())
+    return { turnId: late.turnId, inputIds: [...new Set([...found.inputIds, ...late.inputIds])] }
   }
 
   async stopSubagents(sessionId: string, subagentIds?: string[]): Promise<{ stopped: string[] }> {
@@ -249,7 +258,7 @@ export class SessionService {
   private configFrom(snapshot: SessionSnapshot): SessionConfig {
     const record = this.options.journal.getSession(snapshot.sessionId)
     if (!snapshot.policy || !record) throw new SessionError('internal', `Session ${snapshot.sessionId} has no opening record`)
-    return { cwd: record.cwd, model: snapshot.model, effort: snapshot.effort, systemPrompt: snapshot.systemPrompt, policy: snapshot.policy, ...(record.env ? { env: record.env } : {}) }
+    return { cwd: record.cwd, model: snapshot.model, effort: snapshot.effort, systemPrompt: snapshot.systemPrompt, policy: snapshot.policy, ...(record.env ? { env: record.env } : {}), wholeTexts: record.metadata.delegated === true }
   }
 
   private deps(factory: NonNullable<ReturnType<DriverCatalog['get']>>) {

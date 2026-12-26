@@ -1,6 +1,7 @@
-import { redactSecrets, redactSecretsDeep } from '../../../shared/secret-redaction.js'
+import { redactCutText, redactSecrets, redactSecretsDeep } from '../../../shared/secret-redaction.js'
 import type { SessionEvent, ToolActivity } from './events.js'
 import type { SessionSnapshot } from './snapshot.js'
+import type { TurnFailure } from './types.js'
 
 /**
  * Secret redaction at the journal boundary (docs/agent-sessions/journal.md).
@@ -23,7 +24,7 @@ export function redactSessionEvent(event: SessionEvent): SessionEvent {
     case 'turn.image':
       return event.prompt === undefined ? event : { ...event, prompt: redactSecrets(event.prompt) }
     case 'turn.completed':
-      return { ...event, text: redactSecrets(event.text), ...(event.error === undefined ? {} : { error: redactSecrets(event.error) }) }
+      return { ...event, text: event.status === 'completed' ? redactSecrets(event.text) : redactCutText(event.text), ...(event.error === undefined ? {} : { error: redactSecrets(event.error) }), ...redactFailure(event) }
     case 'subagent.started':
       return { ...event, description: redactSecrets(event.description), ...(event.prompt === undefined ? {} : { prompt: redactSecrets(event.prompt) }) }
     case 'subagent.output':
@@ -34,8 +35,9 @@ export function redactSessionEvent(event: SessionEvent): SessionEvent {
       }
     case 'subagent.result':
       return { ...event, summary: redactSecrets(event.summary) }
-    case 'subagent.phase':
     case 'input.state':
+      return { ...event, ...(event.reason === undefined ? {} : { reason: redactSecrets(event.reason) }), ...redactFailure(event) }
+    case 'subagent.phase':
     case 'session.process':
       return event.reason === undefined ? event : { ...event, reason: redactSecrets(event.reason) }
     case 'session.closed':
@@ -45,6 +47,10 @@ export function redactSessionEvent(event: SessionEvent): SessionEvent {
     default:
       return event
   }
+}
+
+function redactFailure({ failure }: { failure?: TurnFailure }): { failure?: TurnFailure } {
+  return failure?.said === undefined ? {} : { failure: { ...failure, said: redactSecrets(failure.said) } }
 }
 
 function redactTool(tool: ToolActivity): Partial<ToolActivity> {

@@ -1,5 +1,5 @@
 import { AgentExecutionError, type AgentEvent, type AgentExecutor, type AgentUsage } from '../../../executor-types.js'
-import type { DriverDescriptor } from '../../domain/types.js'
+import type { DriverDescriptor, TurnFailure } from '../../domain/types.js'
 import type { ReportedUsage } from '../../domain/usage.js'
 import type { CloseReason, DriverEventSink, DriverFactory, DriverInput, DriverOpenSpec, DriverSession } from '../../ports.js'
 
@@ -45,6 +45,17 @@ function reported(usage: AgentUsage | undefined): ReportedUsage {
     cacheReadTokens: usage?.cacheReadInputTokens ?? null,
     cacheWriteTokens: usage?.cacheWriteInputTokens ?? null,
     costUsd: usage?.costUsd ?? null,
+  }
+}
+
+/** What the executor types of an invocation that failed. The rest is left to its sentence, which also says whether an outage is of the network. */
+function typedFailure({ code, message }: AgentExecutionError): TurnFailure | undefined {
+  switch (code) {
+    case 'provider_not_found': return { kind: 'not_installed' }
+    case 'provider_spawn_error': return { kind: /\bENOENT\b/.test(message) ? 'not_installed' : 'not_started' }
+    case 'provider_limit': return { kind: 'limit' }
+    case 'provider_auth': case 'missing_credential': return { kind: 'signed_out' }
+    default: return undefined
   }
 }
 
@@ -103,6 +114,8 @@ class ExecutorDriverSession implements DriverSession {
             text += event.text
             this.sink({ kind: 'turn.output', channel: 'text', delta: event.text })
           } else if (event.kind === 'tool-start') {
+            // What was said before a call is complete.
+            this.sink({ kind: 'turn.output', channel: 'text', delta: '', ended: true })
             const id = `tool-${++this.toolSeq}`
             openTools.push(id)
             this.sink({ kind: 'turn.tool', toolUseId: id, name: event.tool ?? 'tool', phase: 'started', ...(event.detail ? { input: event.detail } : {}) })
@@ -119,18 +132,20 @@ class ExecutorDriverSession implements DriverSession {
         this.sessionRef = result.sessionId
         this.sink({ kind: 'provider.ref', providerSessionRef: result.sessionId })
       }
-      if (result.text && !text) this.sink({ kind: 'turn.output', channel: 'text', delta: result.text })
+      this.sink({ kind: 'turn.output', channel: 'text', delta: text ? '' : result.text, ended: true })
       this.sink({ kind: 'turn.completed', status: 'completed', text: result.text, usage: reported(result.usage) })
     } catch (error) {
       if (this.closed) return
-      const failure = error instanceof AgentExecutionError ? error : null
-      const stopped = failure?.code === 'aborted'
+      const typed = error instanceof AgentExecutionError ? error : null
+      const stopped = typed?.code === 'aborted'
+      const failure = typed && !stopped ? typedFailure(typed) : undefined
       this.sink({
         kind: 'turn.completed',
         status: stopped ? 'stopped' : 'failed',
         text,
         ...(stopped ? {} : { error: (error as Error).message }),
-        usage: reported(failure?.usage),
+        ...(failure ? { failure } : {}),
+        usage: reported(typed?.usage),
       })
     } finally {
       if (this.running === controller) this.running = null
