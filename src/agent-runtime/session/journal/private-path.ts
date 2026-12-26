@@ -6,34 +6,44 @@ export class PersistenceError extends Error {
   constructor(public readonly code: string, message: string) { super(message); this.name = 'PersistenceError' }
 }
 
-const aclScript = String.raw`$ErrorActionPreference='Stop'; $target=$env:SPECRAILS_PRIVATE_PATH;
-$identity=[System.Security.Principal.WindowsIdentity]::GetCurrent();
-$isFile=[System.IO.File]::Exists($target);
-$acl=if($isFile){New-Object System.Security.AccessControl.FileSecurity}else{New-Object System.Security.AccessControl.DirectorySecurity};
-$acl.SetOwner($identity.User); $acl.SetAccessRuleProtection($true,$false);
-$inherit=if($isFile){[System.Security.AccessControl.InheritanceFlags]::None}else{[System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'};
-foreach($sid in @($identity.User,(New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')))) {
- $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl',$inherit,[System.Security.AccessControl.PropagationFlags]::None,'Allow')))
-}; Set-Acl -LiteralPath $target -AclObject $acl;
-$actual=Get-Acl -LiteralPath $target;
-if($actual.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $identity.User.Value -or !$actual.AreAccessRulesProtected){throw 'Private directory owner/protection mismatch'};
-foreach($entry in $actual.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])) {
- if($entry.IdentityReference.Value -notin @($identity.User.Value,'S-1-5-18') -or $entry.AccessControlType -ne 'Allow'){throw 'Private directory grants broad access'}
+/**
+ * Leaves the path to the person and the system alone, and checks it. It calls .NET and
+ * not `Set-Acl`: once a path is protected, that cmdlet asks for the right to write audit
+ * rules, which a window without administrator rights does not have, so every start after
+ * the first one failed. The reason of a failure goes out as plain UTF-8; PowerShell would
+ * wrap it in XML.
+ */
+export const windowsAclScript = String.raw`$ErrorActionPreference='Stop'; $target=$env:SPECRAILS_PRIVATE_PATH;
+try {
+ $sid=[System.Security.Principal.SecurityIdentifier]; $me=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; $allowed=@($me,$sid::new('S-1-5-18'));
+ if([System.IO.File]::Exists($target)){$store=[System.IO.File]; $acl=[System.Security.AccessControl.FileSecurity]::new(); $inherit='None'}
+ else{$store=[System.IO.Directory]; $acl=[System.Security.AccessControl.DirectorySecurity]::new(); $inherit='ContainerInherit, ObjectInherit'};
+ if($store::GetAccessControl($target,'Owner').GetOwner($sid) -ne $me){$acl.SetOwner($me)};
+ $acl.SetAccessRuleProtection($true,$false);
+ foreach($who in $allowed){$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($who,'FullControl',$inherit,'None','Allow'))};
+ $store::SetAccessControl($target,$acl);
+ $actual=$store::GetAccessControl($target,'Owner, Access');
+ if($actual.GetOwner($sid) -ne $me -or !$actual.AreAccessRulesProtected){throw 'Private directory owner/protection mismatch'};
+ foreach($entry in $actual.GetAccessRules($true,$true,$sid)){
+  if($entry.IdentityReference -notin $allowed -or $entry.AccessControlType -ne 'Allow'){throw 'Private directory grants broad access'}
+ }
+} catch {
+ $why=[System.Text.Encoding]::UTF8.GetBytes($_.Exception.GetBaseException().Message); $out=[System.Console]::OpenStandardError();
+ $out.Write($why,0,$why.Length); $out.Flush(); exit 1
 }`
 
-// A cold `powershell.exe` that loads the .NET AccessControl types has taken
-// more than 30 s on a loaded windows-latest runner (run 39675761584: the first
-// RunDatabase.open of a file failed with the total execution limit). The bound
-// only protects against a hung PowerShell; a slow one must not fail closed
-// storage creation, so it gets the same headroom as other Windows cold starts.
+// A cold `powershell.exe` has taken more than 30 s on a loaded windows-latest
+// runner (run 39675761584). The bound only protects against a hung PowerShell; a
+// slow one must not fail closed storage creation, so it gets the same headroom
+// as other Windows cold starts.
 const WINDOWS_ACL_TIMEOUT_MS = 120_000
 
-async function setPrivateWindowsAcl(target: string, cwd: string): Promise<void> {
+export async function setPrivateWindowsAcl(target: string, cwd: string): Promise<void> {
   const env = { ...process.env, SPECRAILS_PRIVATE_PATH: target }
   for (const key of Object.keys(env)) if (key.toLowerCase() === 'psmodulepath') delete (env as NodeJS.ProcessEnv)[key]
-  const result = await runCliProcess({ command: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(aclScript, 'utf16le').toString('base64')] },
+  const result = await runCliProcess({ command: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(windowsAclScript, 'utf16le').toString('base64')] },
     { cwd, timeoutMs: WINDOWS_ACL_TIMEOUT_MS, env })
-  if (result.exitCode !== 0) throw new PersistenceError('private_storage_unavailable', `Cannot protect private storage: ${result.stderr.slice(0, 2000)}`)
+  if (result.exitCode !== 0) throw new PersistenceError('private_storage_unavailable', `Cannot protect private storage: ${result.stderr.trim().slice(0, 2000) || `powershell.exe ended with code ${result.exitCode}`}`)
 }
 
 /** This directory belongs to one run. Never apply this to the user's repository root. */
