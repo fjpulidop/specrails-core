@@ -52,11 +52,13 @@ The drivers are pinned by recorded transcripts of Claude Code 2.1.285,
   - A sub-agent keeps running after the parent's turn completes, as long as the resident process lives.
   - The parent only reacts when it calls `wait` or receives new input.
   - 0.160 announces a sub-agent with a `subAgentActivity` item (`started`, `interacted`, `interrupted`, `completed`). The item has a path name (`/root/run_tests`) and no prompt, and it arrives before the child's first turn.
+  - A thread is written down with its first turn. One without turns ends with the process, and `thread/resume` answers `no rollout found for thread id`; so the driver reports the thread (`session.provider-ref`) with its first turn (0.177.4).
   - A turn that fails types why in `turn.error.codexErrorInfo`: a name (`usageLimitExceeded`, `rateLimitExceeded`, `serverOverloaded`, `internalServerError`, `cyberPolicy`, `contextWindowExceeded`, `modelNotFound`), an object with the HTTP status (`{ httpConnectionFailed: { httpStatusCode: 401 } }`), or `other`. Without network it does not fail: it waits and says `Reconnecting... waiting for network` with `willRetry: true` (0.177.4).
 - **Interrupt delivery** (Claude Code 2.1.299, codex-cli 0.160.1):
   - Claude answers `control_request interrupt` with `still_queued` and ends the turn with an `error_during_execution` result without text. It then reports the cut turn's input `cancelled`; the driver ignores that, because the result settled it.
   - With the default or `next` priority, Claude batches an input written after the stop with the commands already queued, into one turn, queued ones first. With `priority: 'now'` the input runs alone in the next turn and queued commands follow in their own turn.
   - Codex answers `turn/interrupt` with `{}` and reports `turn/completed { status: 'interrupted' }`; a `turn/start` sent afterwards starts the correction on the same thread.
+  - Both can be stopped as soon as the turn has started, before the model has said anything, and keep the message they were given. Claude notes in its session that the person stopped it (2.1.356); Codex answered a `turn/interrupt` sent 3 ms after `turn/started` in 13 ms (0.177.4).
 - **Both:** on Stop, Claude reports stopped tasks before it exits. Codex sub-agents stop individually by interrupting their own thread.
 
 ## Tests and fixtures

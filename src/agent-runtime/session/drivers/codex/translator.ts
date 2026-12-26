@@ -99,6 +99,7 @@ function typedFailure(error: Json, sentence: string): TurnFailure | undefined {
 
 export class CodexTranslator {
   private rootThread: string | null = null
+  private isRootReported = false
   private rootTurn: string | null = null
   /** Inputs whose `turn/start` was acknowledged, waiting for the turn notification. */
   private pendingInputs: string[] = []
@@ -164,7 +165,11 @@ export class CodexTranslator {
         this.rootContext = null
         const inputIds = this.pendingInputs
         this.pendingInputs = []
-        return [{ kind: 'turn.started', trigger: inputIds.length > 0 ? 'input' : 'continuation', inputIds }]
+        const started: DriverEvent = { kind: 'turn.started', trigger: inputIds.length > 0 ? 'input' : 'continuation', inputIds }
+        if (this.isRootReported) return [started]
+        // Codex writes a thread down with its first turn: one without turns cannot be resumed.
+        this.isRootReported = true
+        return [{ kind: 'provider.ref', providerSessionRef: this.rootThread! }, started]
       }
       case 'item/agentMessage/delta': {
         const delta = str(params.delta)

@@ -196,7 +196,6 @@ export class CodexDriverFactory implements DriverFactory {
       if (spec.providerSessionRef && threadId !== spec.providerSessionRef) throw new Error('Codex resumed an unexpected thread')
       translator.setRoot(threadId, spec.model)
       sink({ kind: 'process.started', ...(child.pid !== undefined ? { pid: child.pid } : {}) })
-      sink({ kind: 'provider.ref', providerSessionRef: threadId })
       return new CodexDriverSession(child, peer, translator, threadId, spec, sink, this.options.terminateGraceMs ?? 5_000, () => { closeRequested = true }, pendingStops)
     } catch (error) {
       closeRequested = true

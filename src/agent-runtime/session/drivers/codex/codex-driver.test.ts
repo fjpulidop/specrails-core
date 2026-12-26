@@ -173,6 +173,32 @@ describe('Codex fresh provider session', () => {
     expect(ctx.service.snapshot(sessionId).inputs['in-3']?.state).toBe('completed')
     expect(ctx.service.snapshot(sessionId).providerSessionRef).toBe(threadId)
   })
+
+  it('starts a new thread when the one it had never had a turn: Codex does not write it down', async () => {
+    const replayer = FixtureReplayer.fromFile(fixture('codex-disabled'))
+    let answers = (): void => {}
+    const isAnswering = new Promise<void>((resolve) => { answers = resolve })
+    const ctx = setup({ spawner: (spec, handlers) => replayer.spawner(spec, { ...handlers, onLine: (line) => { void isAnswering.then(() => handlers.onLine(line)) } }) })
+    const { sessionId } = await ctx.service.open({ driver: 'codex', model: 'gpt-5.6-luna', cwd: '/repo', policy: { subagents: 'disabled' } })
+    const methods = (index: number) => replayer.sessions[index]!.written.map((line) => line.method).filter((method) => /^(?:thread|turn)\//.test(String(method)))
+    // Stopped while Codex starts: the message is not given to it.
+    const sending = ctx.service.send(sessionId, { inputId: 'in-1', text: 'Try to spawn a sub-agent', delivery: 'queue' })
+    await tick()
+    const stopping = ctx.service.interrupt(sessionId)
+    answers()
+    await Promise.all([sending, stopping])
+    await drain(replayer)
+    expect(methods(0)).toEqual(['thread/start'])
+    expect(ctx.service.snapshot(sessionId)).toMatchObject({ providerSessionRef: null, process: { alive: true } })
+
+    ctx.clock.advance(DEFAULT_LIMITS.idleMs)
+    await drain(replayer)
+    await ctx.service.send(sessionId, { inputId: 'in-2', text: 'Try to spawn a sub-agent', delivery: 'queue' })
+    await drain(replayer)
+    expect(methods(1)).toEqual(['thread/start', 'turn/start'])
+    expect(ctx.service.snapshot(sessionId).inputs['in-2']?.state).toBe('completed')
+    expect(ctx.service.snapshot(sessionId).providerSessionRef).not.toBeNull()
+  })
 })
 
 describe('Codex interrupt delivery (recorded on 0.160.1)', () => {
