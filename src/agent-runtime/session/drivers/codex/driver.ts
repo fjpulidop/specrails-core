@@ -149,6 +149,10 @@ export class CodexDriverFactory implements DriverFactory {
           }
           peer?.receive(frame)
         },
+        onDropped: (head) => {
+          if (ended || peer?.dropped(head)) return
+          sink({ kind: 'diagnostic', level: 'warning', code: 'provider.line_too_large', message: 'Codex said something too large to read, and it was left out' })
+        },
         onStderr: (chunk) => words.add(chunk),
       },
     )
@@ -184,7 +188,8 @@ export class CodexDriverFactory implements DriverFactory {
       await peer.request('initialize', { clientInfo: { name: 'specrails_core', title: 'Specrails Core', version: '1' }, capabilities: { experimentalApi: true } })
       peer.notify('initialized')
       const thread = await peer.request(spec.providerSessionRef ? 'thread/resume' : 'thread/start', {
-        ...(spec.providerSessionRef ? { threadId: spec.providerSessionRef } : {}),
+        // Without its turns: nothing here reads them, and those of a thread with pictures do not fit in a line.
+        ...(spec.providerSessionRef ? { threadId: spec.providerSessionRef, excludeTurns: true } : {}),
         model: spec.model,
         cwd: spec.cwd,
         approvalPolicy: 'never',

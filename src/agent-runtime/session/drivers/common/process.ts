@@ -18,6 +18,8 @@ export interface ProcessSpec {
 export interface ProcessHandlers {
   /** One complete stdout line (without the trailing newline). */
   onLine(line: string): void
+  /** A stdout line over `MAX_LINE_BYTES` was dropped, all of it. `head` is how it began. */
+  onDropped?(head: string): void
   /** Bounded stderr tail updates, and why the process could not be opened. */
   onStderr?(chunk: string): void
 }
@@ -44,7 +46,7 @@ export interface ProviderProcess {
 
 export type ProcessSpawner = (spec: ProcessSpec, handlers: ProcessHandlers) => ProviderProcess
 
-/** Longest stdout line accepted; longer lines are dropped and reported. */
+/** Longest stdout line accepted; longer lines are dropped whole and reported (`onDropped`). */
 export const MAX_LINE_BYTES = 16 * 1024 * 1024
 
 /** Production spawner: cross-spawn, own process group on POSIX, tree-kill on every platform. */
@@ -60,6 +62,9 @@ export const spawnResidentProcess: ProcessSpawner = (spec, handlers) => {
   })
   const decoder = new StringDecoder('utf8')
   let pending = ''
+  let pendingBytes = 0
+  /** Inside a line that was dropped: what is left of it goes too. */
+  let isDropping = false
   let inputOpen = true
   let exit: ProcessExit | null = null
 
@@ -79,17 +84,27 @@ export const spawnResidentProcess: ProcessSpawner = (spec, handlers) => {
   })
 
   child.stdout?.on('data', (chunk: Buffer) => {
-    pending += decoder.write(chunk)
+    let text = decoder.write(chunk)
     for (;;) {
-      const newline = pending.indexOf('\n')
+      const newline = text.indexOf('\n')
       if (newline < 0) break
-      const line = pending.slice(0, newline).replace(/\r$/, '')
-      pending = pending.slice(newline + 1)
+      const line = isDropping ? '' : (pending + text.slice(0, newline)).replace(/\r$/, '')
+      isDropping = false
+      pending = ''
+      pendingBytes = 0
+      text = text.slice(newline + 1)
       if (line.length > 0) handlers.onLine(line)
     }
-    if (Buffer.byteLength(pending) > MAX_LINE_BYTES) {
-      handlers.onStderr?.(`dropped an stdout line larger than ${MAX_LINE_BYTES} bytes`)
+    if (isDropping) return
+    pending += text
+    pendingBytes += Buffer.byteLength(text)
+    if (pendingBytes > MAX_LINE_BYTES) {
+      const head = pending.slice(0, 1_024)
+      isDropping = true
       pending = ''
+      pendingBytes = 0
+      handlers.onStderr?.(`dropped an stdout line larger than ${MAX_LINE_BYTES} bytes`)
+      handlers.onDropped?.(head)
     }
   })
   child.stderr?.on('data', (chunk: Buffer) => handlers.onStderr?.(chunk.toString('utf8').slice(-8_192)))
