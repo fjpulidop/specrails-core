@@ -7,7 +7,7 @@
  */
 import type { SessionEvent, SessionEventEnvelope, ToolActivity } from './domain/events.js'
 import type { SessionSnapshot } from './domain/snapshot.js'
-import type { Attachment, ContextUsage, DriverDescriptor, InputDelivery, OutputChannel, RateLimitInfo, SessionPolicy, SubagentKind, SubagentPhase, TokenCounts } from './domain/types.js'
+import type { Attachment, ContextUsage, DriverDescriptor, InputDelivery, OutputChannel, RateLimitInfo, SessionPolicy, SubagentKind, SubagentPhase, TokenCounts, TurnFailure } from './domain/types.js'
 import type { ReportedUsage, UsageBaseline } from './domain/usage.js'
 
 // ── Drivers ─────────────────────────────────────────────────────────────────
@@ -59,7 +59,8 @@ export type CloseReason =
  */
 export type DriverEvent =
   | { kind: 'process.started'; pid?: number; version?: string }
-  | { kind: 'process.exited'; exitCode: number | null; signal: string | null }
+  /** `missing`: there is no such program. `said`: what it wrote last outside its protocol. */
+  | { kind: 'process.exited'; exitCode: number | null; signal: string | null; missing?: boolean; said?: string }
   | { kind: 'provider.ref'; providerSessionRef: string }
   | { kind: 'input.receipt'; inputId: string; state: 'queued' | 'started' | 'completed' | 'rejected'; reason?: string }
   /** `continuation` = the provider started a turn on its own (e.g. after a background sub-agent finished). */
@@ -77,7 +78,8 @@ export type DriverEvent =
   | ({ kind: 'turn.tool' } & ToolActivity)
   /** The provider generated an image and saved it locally (`path` is absolute). */
   | { kind: 'turn.image'; imageId: string; path: string; mimeType: string; prompt?: string }
-  | { kind: 'turn.completed'; status: 'completed' | 'failed' | 'stopped'; text: string; error?: string; usage: ReportedUsage; context?: ContextUsage }
+  /** `text`: what the agent said. `error`: the provider's own sentence, which is not the agent's. `failure`: what the provider types of it. */
+  | { kind: 'turn.completed'; status: 'completed' | 'failed' | 'stopped'; text: string; error?: string; failure?: TurnFailure; usage: ReportedUsage; context?: ContextUsage }
   | { kind: 'subagent.started'; subagentId: string; parentId: string | null; agentKind: SubagentKind; agentType?: string; description: string; prompt?: string }
   | { kind: 'subagent.phase'; subagentId: string; phase: SubagentPhase; reason?: string }
   | { kind: 'subagent.output'; subagentId: string; channel: 'text' | 'tool'; delta?: string; ended?: true | 'cut'; tool?: ToolActivity }

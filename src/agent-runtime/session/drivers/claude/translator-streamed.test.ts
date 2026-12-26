@@ -146,16 +146,16 @@ describe('an answer that is cut', () => {
     expect(said(events)).toEqual({ a: 'I read it.' })
   })
 
-  it('is said once when the CLI gives up, before what failed', () => {
+  it('is said once when the CLI gives up, and what failed is not said by the agent', () => {
     const events = translate([
       INIT, begin('a'), open(0, { type: 'text', text: '' }), text(0, 'The guide says '), close(0), cut('a', 0), RETRY,
       whole('msg_cut_a', { type: 'text', text: 'The guide says ' }, { aborted: true }),
-      whole('0ed2da44', { type: 'text', text: 'API Error: 529 Overloaded.' }, { error: 'overloaded' }),
+      whole('0ed2da44', { type: 'text', text: 'API Error: 529 Overloaded.' }, { error: 'overloaded', is_api_error_message: true }),
       result({ is_error: true, result: 'API Error: 529 Overloaded.' }),
     ])
-    expect(said(events)).toEqual({ a: 'The guide says ', '0ed2da44': 'API Error: 529 Overloaded.' })
-    expect(of(events, 'turn.output').map(({ ended }) => ended).filter(Boolean)).toEqual(['cut', true])
-    expect(of(events, 'turn.completed')[0]).toMatchObject({ status: 'failed' })
+    expect(said(events)).toEqual({ a: 'The guide says ' })
+    expect(of(events, 'turn.output').map(({ ended }) => ended).filter(Boolean)).toEqual(['cut'])
+    expect(of(events, 'turn.completed')[0]).toMatchObject({ status: 'failed', error: 'API Error: 529 Overloaded.', failure: { kind: 'provider_unavailable', network: false } })
   })
 
   it('keeps what it said when the person stops it', () => {

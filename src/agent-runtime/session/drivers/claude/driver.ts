@@ -6,6 +6,7 @@ import path from 'node:path'
 import { cutText } from '../../../../shared/secret-redaction.js'
 import type { DriverDescriptor } from '../../domain/types.js'
 import type { CloseReason, DriverEventSink, DriverFactory, DriverInput, DriverOpenSpec, DriverSession } from '../../ports.js'
+import { LastWords } from '../common/last-words.js'
 import { spawnResidentProcess, type ProcessSpawner, type ProviderProcess } from '../common/process.js'
 import { claudeArgs, claudeEnv } from './argv.js'
 import { ClaudeTranslator } from './translator.js'
@@ -132,6 +133,7 @@ export class ClaudeDriverFactory implements DriverFactory {
     }
     const cleanup = () => { if (promptDir) rmSync(promptDir, { recursive: true, force: true }) }
     let closed = false
+    const words = new LastWords()
     const spawner = this.options.spawner ?? spawnResidentProcess
     const child = spawner(
       { command: this.options.binary ?? 'claude', args: claudeArgs(spec, { ...(systemPromptFile ? { systemPromptFile } : {}), wholeMessages: this.changing.has(spec.cwd) || changesMessages(spec.cwd) }), cwd: spec.cwd, env: claudeEnv(spec.policy, this.options.env ?? process.env), ...(spec.env ? { extraEnv: spec.env } : {}) },
@@ -140,6 +142,7 @@ export class ClaudeDriverFactory implements DriverFactory {
           if (closed) return
           let frame: Record<string, unknown>
           try { frame = JSON.parse(line) as Record<string, unknown> } catch {
+            words.add(`${line}\n`)
             sink({ kind: 'diagnostic', level: 'warning', code: 'provider.unparseable', message: cutText(line, 500) })
             return
           }
@@ -148,6 +151,7 @@ export class ClaudeDriverFactory implements DriverFactory {
             sink(event)
           }
         },
+        onStderr: (chunk) => words.add(chunk),
       },
     )
     const session = new ClaudeDriverSession(child, translator, this.options.terminateGraceMs ?? 5_000, cleanup)
@@ -155,7 +159,7 @@ export class ClaudeDriverFactory implements DriverFactory {
     void child.exited.then((exit) => {
       cleanup()
       // An exit we asked for is not a crash; lines printed while stopping were already delivered.
-      if (!closed && !closeRequested) sink({ kind: 'process.exited', exitCode: exit.exitCode, signal: exit.signal })
+      if (!closed && !closeRequested) sink({ kind: 'process.exited', ...exit, said: words.text })
       closed = true
     })
     const originalClose = session.close.bind(session)

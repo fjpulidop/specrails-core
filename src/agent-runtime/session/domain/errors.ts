@@ -1,3 +1,5 @@
+import type { TurnFailure } from './types.js'
+
 /** Stable error codes shared by the domain, application and protocol layers. */
 export type SessionErrorCode =
   | 'protocol_mismatch'
@@ -21,7 +23,8 @@ const RETRYABLE: ReadonlySet<SessionErrorCode> = new Set(['journal_locked', 'bus
 export class SessionError extends Error {
   readonly retryable: boolean
 
-  constructor(readonly code: SessionErrorCode, message: string, readonly detail?: Record<string, unknown>) {
+  /** `detail.failure`: why the provider's CLI could not be started (`driver_unavailable`). */
+  constructor(readonly code: SessionErrorCode, message: string, readonly detail?: Record<string, unknown> & { failure?: TurnFailure }) {
     super(message)
     this.name = 'SessionError'
     this.retryable = RETRYABLE.has(code)

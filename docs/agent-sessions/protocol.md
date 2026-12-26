@@ -226,13 +226,13 @@ Every event has `{ type, at }`, where `at` is an ISO-8601 commit time.
 | `session.updated` | `changes, outcome: 'applied' \| 'deferred' \| 'superseded' \| 'dropped', reason?` (see [configuration updates](#configuration-updates)) |
 | `session.closed` | `reason` |
 | `input.accepted` | `inputId, delivery, text, attachments?` |
-| `input.state` | `inputId, state: 'queued' \| 'started' \| 'completed' \| 'rejected' \| 'interrupted', turnId?, reason?` |
+| `input.state` | `inputId, state: 'queued' \| 'started' \| 'completed' \| 'rejected' \| 'interrupted', turnId?, reason?, failure?: TurnFailure` (`failure`: see [Why a turn failed](#why-a-turn-failed)) |
 | `turn.started` | `turnId, origin: 'user' \| 'subagent' \| 'system', inputIds, trigger?: { subagentIds }` |
 | `turn.output` | `turnId, channel: 'text' \| 'thinking', delta, messageId?` — what is new of a message while it is written (see [Text as it is written](#text-as-it-is-written)) |
 | `turn.tool-input` | `turnId, toolUseId, name` — the agent is writing this call (see [Text as it is written](#text-as-it-is-written)) |
 | `turn.tool` | `turnId, toolUseId, name, phase: 'started' \| 'completed', input?, output?, isError?` |
 | `turn.image` | `turnId, imageId, path, mimeType, prompt?` — an image the provider generated in the turn, saved by the provider at the absolute local `path` (Codex `imageGeneration`). Image bytes never enter the journal; the host copies the file if it keeps it |
-| `turn.completed` | `turnId, status: 'completed' \| 'failed' \| 'stopped' \| 'interrupted', text, error?, failure?: TurnFailure, usage: Usage, context?: ContextUsage` |
+| `turn.completed` | `turnId, status: 'completed' \| 'failed' \| 'stopped' \| 'interrupted', text, error?, failure?: TurnFailure, usage: Usage, context?: ContextUsage` (`error`, `failure`: see [Why a turn failed](#why-a-turn-failed)) |
 | `subagent.started` | `subagentId, parentId \| null, kind: 'foreground' \| 'background', agentType?, description, prompt?` |
 | `subagent.phase` | `subagentId, phase: 'running' \| 'idle' \| 'failed' \| 'stopped' \| 'killed' \| 'interrupted', reason?` |
 | `subagent.output` | `subagentId, channel: 'text' \| 'tool', delta?, tool?: { toolUseId, name, phase, input?, output?, isError? }` |
@@ -251,6 +251,50 @@ descriptions at 4,096 characters; a cut string ends with
 snapshot's `subagents` holds running sub-agents and the most recently finished
 ones (`limits.subagentHistory`); a host that needs every sub-agent folds the
 events.
+
+### Why a turn failed
+
+A `failed` turn has three things to say, and they are not mixed:
+
+- `text`: what the agent had said until then, perhaps nothing.
+- `error`: the sentence of who failed, as it was written: the provider's own, or
+  Core's (`Provider process exited (code 1)`). Since contract 6.1 the provider's own
+  error is never in `text` nor in a `turn.output`: it is not something that the agent said.
+  An older Core gives Claude Code's in all three.
+- `failure`: why, when Core can tell.
+
+```ts
+type TurnFailure = (
+  | { kind: 'provider_unavailable', network: boolean } // contract 5.25
+  | { kind: 'signed_out' | 'limit' | 'refused' | 'not_installed' | 'not_started' | 'exited' } // contract 6.1
+) & { said?: string }
+```
+
+| `kind` | Why |
+| --- | --- |
+| `provider_unavailable` | The provider's service, or the network to it, failed for a moment and the CLI's own retries are spent. `network` is true when the API could not be reached or the connection dropped, false when the service answered with an error (5xx, overloaded). A host may run the turn again once the provider is reachable |
+| `signed_out` | The provider asks the person to sign in, or does not take their key |
+| `limit` | The account has no usage left until its limit resets, or no credit |
+| `refused` | The provider declined to answer this |
+| `not_installed` | The provider's CLI is not there |
+| `not_started` | Its process could not be opened, or ended before its first turn |
+| `exited` | Its process ended in the middle of its work |
+
+`said` is what the CLI wrote last outside its protocol, when it was its process that ended: at
+most 600 characters, without secrets, colours, stack frames or warnings. It says more than the
+exit code: `error: unknown option …`, `out of memory`.
+
+A process that ends, or cannot be started, before the turn of an input leaves no `turn.completed`:
+then `failure` is on its `input.state { state: 'interrupted', reason: 'crashed' | 'delivery_failed' }`,
+and `session.send` fails with `driver_unavailable` and the same `detail.failure` when it was the opening that failed.
+
+A driver types it from what its provider types (Claude Code: the category of its own message and
+the API's answer in the `result`; Codex: `codexErrorInfo`; executors: the code of the error). For
+the rest the provider CLI's own failure sentence is read, with the rule of the run failure classifier
+(`src/shared/provider-outage.ts`, `src/shared/provider-account.ts`), the same for every driver. Tool or
+verification output (a local test server, a package registry) never produces it. Kinds may be added: a
+host shows one it does not know as any other failure. Claude Code's own request retries appear as
+`provider.diagnostic { level: 'warning', code: 'provider.retrying' }`.
 
 ### Text as it is written
 
@@ -343,19 +387,6 @@ each agent processed. Both are reported, never estimated.
   names that model), `model` its message model (`null` before its first
   request). Codex: the child's `tokenUsage.last.totalTokens` and
   `modelContextWindow`.
-
-`turn.completed.failure` (contract 5.25) types why a `failed` turn failed when the
-provider CLI's own failure sentence says so. Today the only kind is
-`{ kind: 'provider_unavailable', network }`: the provider's service, or the network
-to it, failed for a moment and the CLI's own retries are spent. `network` is true when
-the API could not be reached or the connection dropped (Claude Code's "API Error: Can't
-reach the API server … (ENOTFOUND)", "Connection error", "Request timed out"), false
-when the service answered with an error (5xx, overloaded). The rule is shared with the
-run failure classifier (`src/shared/provider-outage.ts`) and is the same for every
-driver. Network codes in tool or verification output (a local test server, a package
-registry) never produce it. A host may run the turn again once the provider is
-reachable; nothing about the work is wrong. Claude Code's own request retries appear as
-`provider.diagnostic { level: 'warning', code: 'provider.retrying' }`.
 
 `turn.completed.context` (also kept on the snapshot's `turns[].context`) is how
 full the main agent's context window was when the turn ended. It is a snapshot,

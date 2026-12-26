@@ -24,6 +24,8 @@ describe('redactSessionEvent', () => {
     ['turn output', { type: 'turn.output', turnId: 't1', channel: 'text', delta: `export TOKEN=${SECRET}`, at }],
     ['tool input and output', { type: 'turn.tool', turnId: 't1', toolUseId: 'u1', name: 'Bash', phase: 'completed', input: { command: `GH_TOKEN=${SECRET} gh pr list`, env: { API_KEY: 'k' } }, output: `TOKEN=${SECRET}`, at }],
     ['turn completion', { type: 'turn.completed', turnId: 't1', status: 'failed', text: `key ${SECRET}`, error: `Authorization: Bearer ${SECRET}`, usage, at }],
+    ['what a CLI wrote before it ended', { type: 'turn.completed', turnId: 't1', status: 'failed', text: '', failure: { kind: 'exited', said: `key ${SECRET}` }, usage, at }],
+    ['why an input had no turn', { type: 'input.state', inputId: 'i1', state: 'interrupted', reason: 'crashed', failure: { kind: 'not_started', said: `key ${SECRET}` }, at }],
     ['sub-agent start', { type: 'subagent.started', subagentId: 'a1', parentId: null, kind: 'background', description: `check ${SECRET}`, prompt: `password=${SECRET}`, at }],
     ['sub-agent text', { type: 'subagent.output', subagentId: 'a1', channel: 'text', delta: SECRET, at }],
     ['sub-agent tool', { type: 'subagent.output', subagentId: 'a1', channel: 'tool', tool: { toolUseId: 'u2', name: 'Read', phase: 'completed', input: { file_path: '.env' }, output: `SECRET_KEY=${SECRET}` }, at }],

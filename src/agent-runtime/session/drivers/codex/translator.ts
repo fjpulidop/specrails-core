@@ -1,5 +1,6 @@
 import { cutText } from '../../../../shared/secret-redaction.js'
-import type { ContextUsage, SubagentPhase, TokenCounts } from '../../domain/types.js'
+import { failureOf } from '../../domain/turn-failure.js'
+import type { ContextUsage, SubagentPhase, TokenCounts, TurnFailure } from '../../domain/types.js'
 import type { ToolActivity } from '../../domain/events.js'
 import type { DriverEvent } from '../../ports.js'
 import type { ReportedUsage } from '../../domain/usage.js'
@@ -76,6 +77,24 @@ function tokenCounts(usage: Json): TokenCounts | null {
     cacheWriteTokens: num(usage.cacheWriteInputTokens),
     outputTokens: output,
   }
+}
+
+/** Its own moderation says it only in the sentence when the API does not name the policy. */
+const FLAGGED = /\bflagged (?:as|for) (?:possibl|potential)/i
+
+/**
+ * What Codex types of a turn that failed (`codexErrorInfo`, codex-cli 0.177.4): a name, or an
+ * object with one key and the HTTP status of the answer. What it has no name for is `other`.
+ */
+function typedFailure(error: Json, sentence: string): TurnFailure | undefined {
+  const info = error.codexErrorInfo
+  const [name, detail] = typeof info === 'string' ? [info, null] : Object.entries(obj(info))[0] ?? []
+  const status = num(obj(detail).httpStatusCode)
+  if (name === 'unauthorized' || status === 401) return { kind: 'signed_out' }
+  if (name === 'usageLimitExceeded' || name === 'rateLimitExceeded' || status === 429) return { kind: 'limit' }
+  if (name === 'cyberPolicy' || FLAGGED.test(sentence)) return { kind: 'refused' }
+  if (name === 'serverOverloaded' || name === 'internalServerError' || (status !== null && status >= 500)) return failureOf(sentence) ?? { kind: 'provider_unavailable', network: false }
+  return undefined
 }
 
 export class CodexTranslator {
@@ -188,12 +207,14 @@ export class CodexTranslator {
         this.rootTurn = null
         const context: ContextUsage | undefined = this.rootContext ? { ...this.rootContext, model: this.model } : undefined
         this.rootContext = null
-        const error = str(obj(turn.error).message)
+        const error = status === 'failed' && !interrupted ? str(obj(turn.error).message) ?? 'Codex turn failed' : undefined
+        const failure = error === undefined ? undefined : typedFailure(obj(turn.error), error)
         events.push({
           kind: 'turn.completed',
           status: interrupted ? 'stopped' : status === 'failed' ? 'failed' : 'completed',
           text: this.rootFinal ?? this.rootText,
-          ...(status === 'failed' && !interrupted ? { error: error ?? 'Codex turn failed' } : {}),
+          ...(error === undefined ? {} : { error }),
+          ...(failure ? { failure } : {}),
           usage: { ...(this.rootUsage ? tokens(this.rootUsage) : {}), model: this.model },
           ...(context ? { context } : {}),
         })

@@ -88,6 +88,43 @@ describe('CodexTranslator text', () => {
   })
 })
 
+describe('a Codex turn that fails', () => {
+  const failed = (message: string, codexErrorInfo: unknown) => {
+    const translator = rootTurn()
+    translator.notification('item/completed', { threadId: 'thread-1', item: { type: 'agentMessage', id: 'msg-1', text: 'I will read it.', phase: 'commentary' } })
+    return translator.notification('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'failed', items: [], error: { message, codexErrorInfo, additionalDetails: null } } })[0]!
+  }
+
+  // What codex-cli 0.177.4 answers, heard from a service that fails in each way.
+  it.each<[string, string, unknown, unknown]>([
+    ['nobody is signed in', 'unexpected status 401 Unauthorized: Missing bearer or basic authentication in header', { httpConnectionFailed: { httpStatusCode: 401 } }, { kind: 'signed_out' }],
+    ['no right to the model', 'unexpected status 403 Forbidden: Your organization must be verified to use this model.', { httpConnectionFailed: { httpStatusCode: 403 } }, undefined],
+    ['the limit of the plan', 'You’ve hit your usage limit. Upgrade to Pro or try again at 4:46 PM.', 'usageLimitExceeded', { kind: 'limit' }],
+    ['too many requests', 'exceeded retry limit, last status: 429 Too Many Requests', { responseTooManyFailedAttempts: { httpStatusCode: 429 } }, { kind: 'limit' }],
+    ['too many tokens in a minute', 'rate limit exceeded: Rate limit reached for made-up on tokens per min (TPM)', 'rateLimitExceeded', { kind: 'limit' }],
+    ['an overloaded model', 'Selected model is at capacity. Please try a different model.', 'serverOverloaded', { kind: 'provider_unavailable', network: false }],
+    ['a service that fails', 'We’re currently experiencing high demand, which may cause temporary errors.', 'internalServerError', { kind: 'provider_unavailable', network: false }],
+    ['a policy', 'This request was flagged for possible cybersecurity risk.', 'cyberPolicy', { kind: 'refused' }],
+    ['a prompt that is refused', 'Invalid prompt: your prompt was flagged as potentially violating our usage policy.', 'other', { kind: 'refused' }],
+    ['a model that is not there', "The model 'made-up' does not exist or you do not have access to it.", 'modelNotFound', undefined],
+    ['a conversation that is too long', "Codex ran out of room in the model's context window.", 'contextWindowExceeded', undefined],
+    ['an error without a type', 'It failed', null, undefined],
+  ])('types why: %s', (_name, message, info, failure) => {
+    const end = failed(message, info)
+    expect(end).toMatchObject({ kind: 'turn.completed', status: 'failed', text: 'I will read it.', error: message })
+    expect((end as { failure?: unknown }).failure).toEqual(failure)
+  })
+
+  it('says no reason of one that was stopped', () => {
+    const translator = rootTurn()
+    translator.noteInterrupt()
+    const [end] = translator.notification('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'failed', items: [], error: { message: 'It failed', codexErrorInfo: 'usageLimitExceeded' } } })
+    expect(end).toMatchObject({ status: 'stopped' })
+    expect(end).not.toHaveProperty('failure')
+    expect(end).not.toHaveProperty('error')
+  })
+})
+
 describe('CodexTranslator tool outputs', () => {
   it('shortens a long one, without the beginning of a secret where it is', () => {
     const events = rootTurn().notification('item/completed', { threadId: 'thread-1', item: { type: 'commandExecution', id: 'call-1', status: 'completed', aggregatedOutput: `${'word '.repeat(3_273)}sk-proj-${'a1'.repeat(20)} and more` } })

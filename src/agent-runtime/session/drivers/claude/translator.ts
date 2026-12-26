@@ -1,5 +1,6 @@
 import { cutText } from '../../../../shared/secret-redaction.js'
-import type { ContextUsage, SubagentPhase, TokenCounts } from '../../domain/types.js'
+import { failureOf } from '../../domain/turn-failure.js'
+import type { ContextUsage, SubagentPhase, TokenCounts, TurnFailure } from '../../domain/types.js'
 import type { DriverEvent } from '../../ports.js'
 import { claudeRateLimit } from '../../../provider-rate-limits.js'
 import { StreamedText } from './streamed-text.js'
@@ -15,7 +16,10 @@ import { StreamedText } from './streamed-text.js'
  *   `parent_tool_use_id`; the same task id restarts after reporting completion;
  * - `stream_event` frames carry the main agent's messages while they are
  *   written. Only its text and the start of its calls are taken from them:
- *   notes, calls, usage and sub-agents come from the whole messages.
+ *   notes, calls, usage and sub-agents come from the whole messages;
+ * - when the API gives no answer the CLI writes its own sentence as a message
+ *   of the model `<synthetic>`, typed (`error`), and again as the `result`. It is
+ *   the turn's error, never something that the agent said.
  */
 type Frame = Record<string, unknown>
 
@@ -57,6 +61,29 @@ function contextWindow(modelUsage: Frame | undefined, initModel: string | null, 
   return { windowTokens: model?.endsWith(ONE_MILLION_SUFFIX) ? 1_000_000 : null, model }
 }
 
+/** The CLI's own message about the request that failed, in the place of the agent's. */
+function isOwnError(frame: Frame): boolean {
+  return frame.is_api_error_message === true || (str(frame.error) !== undefined && (frame.message as Frame | undefined)?.model === '<synthetic>')
+}
+
+/**
+ * What the CLI types of a turn that failed: the category of its own message (`error`; the
+ * SDK's `authentication_failed`, `billing_error`, `rate_limit`, `server_error`…) and, since
+ * 2.1.356, the API's answer in the `result`. Older ones leave it to the sentence.
+ */
+function typedFailure(result: Frame, category: string | undefined, sentence: string): TurnFailure | undefined {
+  const status = num(result.api_error_status)
+  const type = str(result.api_error_type)
+  if (result.stop_reason === 'refusal') return { kind: 'refused' }
+  // Signed in, and without the right to what it asks for.
+  if (type === 'permission_error') return undefined
+  if (category === 'authentication_failed' || status === 401) return { kind: 'signed_out' }
+  if (category === 'billing_error' || category === 'rate_limit' || status === 429) return { kind: 'limit' }
+  if (result.api_error === 'connection_failed') return { kind: 'provider_unavailable', network: true }
+  if (category === 'server_error' || category === 'overloaded' || (status ?? 0) >= 500) return failureOf(sentence) ?? { kind: 'provider_unavailable', network: false }
+  return undefined
+}
+
 function textOf(content: unknown): string {
   if (typeof content === 'string') return content
   if (Array.isArray(content)) return content.map((part) => (part && typeof part === 'object' && (part as Frame).type === 'text' ? String((part as Frame).text ?? '') : '')).join('')
@@ -94,6 +121,8 @@ export class ClaudeTranslator {
   private readonly text = new StreamedText()
   /** Content blocks seen of each main-agent message of the turn. */
   private readonly blocks = new Map<string, number>()
+  /** The category of the CLI's own error in this turn. */
+  private errorCategory: string | undefined
 
   /** The driver wrote this input; its receipts and replays belong to us. */
   noteInput(inputId: string): void { this.written.add(inputId) }
@@ -137,6 +166,7 @@ export class ClaudeTranslator {
           this.compacted = false
           this.text.reset()
           this.blocks.clear()
+          this.errorCategory = undefined
         }
         this.initModel = str(frame.model) ?? this.initModel
         if (!this.turnOpen) {
@@ -332,6 +362,11 @@ export class ClaudeTranslator {
     const owner = this.ownerOf(frame)
     if (owner === undefined) return this.unknown('assistant:unattributed-parent')
     const message = frame.message as Frame | undefined
+    if (owner === null && isOwnError(frame)) {
+      this.errorCategory = str(frame.error)
+      // The `result` says it. A text that was cut before it stays as it is.
+      return this.text.settle(str(message?.id) ?? 'error')
+    }
     if (owner === null && frame.isSidechain !== true) this.noteContext(message)
     else if (owner !== null) this.noteSubagentRequest(owner, message)
     const messageId = str(message?.id) ?? str(frame.uuid) ?? 'message'
@@ -413,6 +448,8 @@ export class ClaudeTranslator {
     const interrupted = this.interruptRequested
     this.interruptRequested = false
     const failed = frame.is_error === true || (str(frame.subtype) !== undefined && frame.subtype !== 'success')
+    const error = failed && !interrupted ? text || str(frame.subtype) || 'Provider reported an error' : undefined
+    const failure = error === undefined ? undefined : typedFailure(frame, this.errorCategory, error)
     const usage = frame.usage as Frame | undefined
     const modelUsage = frame.modelUsage as Frame | undefined
     const context = this.context(modelUsage)
@@ -423,8 +460,10 @@ export class ClaudeTranslator {
     return [{
       kind: 'turn.completed',
       status: interrupted ? 'stopped' : failed ? 'failed' : 'completed',
-      text,
-      ...(failed && !interrupted ? { error: text || str(frame.subtype) || 'Provider reported an error' } : {}),
+      // What fails has no answer: the CLI repeats its error there.
+      text: error === undefined ? text : '',
+      ...(error === undefined ? {} : { error }),
+      ...(failure ? { failure } : {}),
       usage: {
         costUsd: num(frame.total_cost_usd) ?? null,
         inputTokens: num(usage?.input_tokens) ?? null,

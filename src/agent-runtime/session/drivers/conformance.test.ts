@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { AgentExecutionError, type AgentExecutor, type AgentRequest } from '../../executor-types.js'
 import { SessionService } from '../application/session-service.js'
 import { validateDescriptor } from '../domain/descriptor.js'
+import type { TurnFailure } from '../domain/types.js'
 import { DRIVER_CONFORMANCE, type ConformanceHarness } from '../testing/driver-conformance.js'
 import { FakeClock, SequentialIds } from '../testing/fake-clock.js'
 import { FixtureReplayer } from '../testing/fixture-replayer.js'
@@ -223,5 +224,31 @@ describe('executor-backed driver', () => {
     expect(done[1]?.error).toBe('provider crashed')
     await session.close('host_request')
     await expect(session.send({ inputId: 'c', text: 'late', delivery: 'queue' })).rejects.toThrow(/closed/)
+  })
+
+  it.each<[string, string, TurnFailure | undefined]>([
+    ['provider_spawn_error', 'Cannot launch gemini: spawn gemini ENOENT', { kind: 'not_installed' }],
+    ['provider_spawn_error', 'Cannot launch gemini: spawn gemini EACCES', { kind: 'not_started' }],
+    ['provider_not_found', 'Kimi executable was not found on Windows PATH', { kind: 'not_installed' }],
+    ['provider_execution_error', 'Gemini execution failed: RESOURCE_EXHAUSTED', { kind: 'limit' }],
+    ['provider_auth', 'Gemini execution failed: sign in', { kind: 'signed_out' }],
+    ['missing_credential', 'Credential environment variable MADE_UP_KEY is not set', { kind: 'signed_out' }],
+    ['provider_unavailable', 'Gemini execution failed: API Error: fetch failed', { kind: 'provider_unavailable', network: true }],
+    ['max_turns', 'The turn limit was reached', undefined],
+  ])('types why an invocation failed: %s, %s', async (code, message, failure) => {
+    const factory = new ExecutorDriverFactory(executorDescriptor('gemini', 'Gemini'), {
+      async execute(request) {
+        request.onEvent?.({ kind: 'text', text: 'I will read it.' })
+        throw new AgentExecutionError(message, code)
+      },
+    })
+    const journal = new MemoryJournal()
+    const service = new SessionService({ journal, drivers: catalogOf(factory), clock: new FakeClock(), ids: new SequentialIds() })
+    const { sessionId } = await service.open({ driver: 'gemini', model: 'm', cwd: '/r', policy: { subagents: 'disabled' } })
+    await service.send(sessionId, { inputId: 'a', text: 'go', delivery: 'queue' })
+    await tick()
+    const end = journal.events(sessionId).map((envelope) => envelope.event).find((event) => event.type === 'turn.completed')
+    expect(end).toMatchObject({ status: 'failed', text: 'I will read it.', error: message })
+    expect((end as { failure?: TurnFailure }).failure).toEqual(failure)
   })
 })

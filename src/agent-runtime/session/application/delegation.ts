@@ -5,6 +5,7 @@ import type { SessionSnapshot } from '../domain/snapshot.js'
 import type { Usage } from '../domain/types.js'
 import type { Ids, SessionJournal } from '../ports.js'
 import type { ActiveSession } from './active-session.js'
+import { delegatedResult } from './delegated-result.js'
 
 /** What the coordinator needs from the session service (no cycle with its internals). */
 export interface DelegationPort {
@@ -123,7 +124,7 @@ export class DelegationCoordinator {
     for (const child of finished) child.collected = true
     this.parentIfOpen(parentId)?.collectDelegated(finished.map((child) => child.childId))
     return {
-      results: finished.map((child) => ({ subagentId: child.childId, description: child.description, status: child.outcome!.status, result: child.outcome!.text || `It ended without a result (${child.outcome!.reason ?? child.outcome!.status}).` })),
+      results: finished.map((child) => ({ subagentId: child.childId, description: child.description, status: child.outcome!.status, result: delegatedResult(child.outcome!) })),
       running: targets.filter((child) => !child.outcome).map((child) => child.childId),
     }
   }

@@ -1,5 +1,6 @@
 import crossSpawn from 'cross-spawn'
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
@@ -17,11 +18,12 @@ export interface ProcessSpec {
 export interface ProcessHandlers {
   /** One complete stdout line (without the trailing newline). */
   onLine(line: string): void
-  /** Bounded stderr tail updates, for diagnostics only. */
+  /** Bounded stderr tail updates, and why the process could not be opened. */
   onStderr?(chunk: string): void
 }
 
-export interface ProcessExit { exitCode: number | null; signal: string | null }
+/** `missing`: there is no such program. */
+export interface ProcessExit { exitCode: number | null; signal: string | null; missing?: boolean }
 
 /**
  * A long-lived provider process with line-oriented stdout. Unlike the one-shot
@@ -62,9 +64,11 @@ export const spawnResidentProcess: ProcessSpawner = (spec, handlers) => {
   let exit: ProcessExit | null = null
 
   const exited = new Promise<ProcessExit>((resolve) => {
-    child.once('error', (error) => {
-      handlers.onStderr?.(`spawn error: ${error.message}`)
-      if (!exit) { exit = { exitCode: null, signal: 'spawn-error' }; resolve(exit) }
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      // Without its folder the system says the same as without the program.
+      const hasFolder = existsSync(spec.cwd)
+      handlers.onStderr?.(hasFolder ? `spawn error: ${error.message}` : `spawn error: the folder ${spec.cwd} does not exist`)
+      if (!exit) { exit = { exitCode: null, signal: 'spawn-error', ...(hasFolder && error.code === 'ENOENT' ? { missing: true } : {}) }; resolve(exit) }
     })
     child.once('close', (code, signal) => {
       const rest = pending + decoder.end()
