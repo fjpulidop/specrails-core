@@ -11,7 +11,9 @@ import { DEFAULT_LIMITS, resolvePolicy } from '../../domain/policy.js'
 import { FakeClock, SequentialIds } from '../../testing/fake-clock.js'
 import { FixtureReplayer, loadFixture, type FixtureRow } from '../../testing/fixture-replayer.js'
 import { MemoryJournal } from '../../testing/memory-journal.js'
+import type { DriverEvent, DriverOpenSpec } from '../../ports.js'
 import { catalogOf } from '../../testing/scripted-driver.js'
+import type { ProcessSpawner } from '../common/process.js'
 import { codexArgs, codexSandbox, declaredCodexMcpServers } from './argv.js'
 import { CODEX_DESCRIPTOR, CodexDriverFactory } from './driver.js'
 import { JsonRpcPeer, RpcError } from './rpc.js'
@@ -146,6 +148,39 @@ describe('Codex text as it is written (contract 6.1)', () => {
   })
 })
 
+describe('an answer of Codex that is too large to read', () => {
+  /** A Codex that begins an answer to `method` that never fits. */
+  const opening = (method: string, head: (id: number) => string) => {
+    const events: DriverEvent[] = []
+    const spawner: ProcessSpawner = (_spec, handlers) => ({
+      pid: 1,
+      exited: new Promise(() => {}),
+      write: (line) => {
+        const { id, method: asked } = JSON.parse(line) as { id?: number; method: string }
+        if (id !== undefined) queueMicrotask(() => asked === method ? handlers.onDropped?.(head(id)) : handlers.onLine(JSON.stringify({ id, result: { thread: { id: 't-1' } } })))
+        return true
+      },
+      endInput: () => {},
+      terminate: async () => ({ exitCode: 0, signal: null }),
+    })
+    const spec = { sessionId: 's', model: 'gpt-5.6-luna', cwd: '/repo', policy: resolvePolicy({ subagents: 'disabled' }, CODEX_DESCRIPTOR), providerSessionRef: 't-1' } as unknown as DriverOpenSpec
+    return { events, session: new CodexDriverFactory({ spawner, declaredMcpServers: [], terminateGraceMs: 0 }).open(spec, (event) => events.push(event)) }
+  }
+
+  it('ends what asked for it at once, and says why', async () => {
+    const { session, events } = opening('thread/resume', (id) => `{"id":${id},"result":{"thread":{"id":"t-1","turns":[`)
+    await expect(session).rejects.toMatchObject({ code: 'driver_unavailable', message: 'The answer of Codex to thread/resume is too large to read' })
+    expect(events).toEqual([])
+  })
+
+  it('is told in words when nobody asked for it', async () => {
+    const peer = new JsonRpcPeer(() => true, { onNotification: () => {}, onRequest: () => ({}) })
+    expect(peer.dropped('{"method":"item/completed","params":{"id":1')).toBe(false)
+    expect(peer.dropped('{"id":7,"result":{')).toBe(false)
+    peer.close('done')
+  })
+})
+
 describe('Codex fresh provider session', () => {
   it('resumes the thread after a retirement, and starts a new thread for a fresh provider session', async () => {
     const replayer = FixtureReplayer.fromFile(fixture('codex-disabled'))
@@ -163,7 +198,7 @@ describe('Codex fresh provider session', () => {
     await drain(replayer)
     await ask('in-2')
     expect(threadMethods(1)).toEqual(['thread/resume'])
-    expect((replayer.sessions[1]!.written.find((line) => line.method === 'thread/resume') as { params: Record<string, unknown> }).params.threadId).toBe(threadId)
+    expect((replayer.sessions[1]!.written.find((line) => line.method === 'thread/resume') as { params: Record<string, unknown> }).params).toMatchObject({ threadId, excludeTurns: true })
 
     expect(await ctx.service.update(sessionId, { providerSession: 'fresh' })).toEqual({ outcome: 'applied' })
     expect(ctx.service.snapshot(sessionId).providerSessionRef).toBeNull()

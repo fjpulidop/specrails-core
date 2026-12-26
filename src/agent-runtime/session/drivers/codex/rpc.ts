@@ -62,6 +62,17 @@ export class JsonRpcPeer {
     } else request.resolve((frame.result ?? {}) as Json)
   }
 
+  /** An answer that was too large to read: its request ends now, instead of when its time runs out. False when `head` is not the beginning of one. */
+  dropped(head: string): boolean {
+    const id = /^\s*\{(?:"jsonrpc":"[^"]*",)?"id":(\d+)[,}]/.exec(head)?.[1]
+    const request = id === undefined ? undefined : this.pending.get(Number(id))
+    if (!request) return false
+    this.pending.delete(Number(id))
+    clearTimeout(request.timer)
+    request.reject(new RpcError(`The answer of Codex to ${request.method} is too large to read`))
+    return true
+  }
+
   /** Reject everything in flight (process ended). */
   close(reason: string): void {
     this.closedError = new RpcError(reason)
