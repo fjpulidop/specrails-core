@@ -1,5 +1,18 @@
 # Changelog
 
+## [7.2.1](https://github.com/fjpulidop/specrails-core/compare/v7.2.0...v7.2.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **sessions:** reopen a Codex thread that holds pictures ([f012627](https://github.com/fjpulidop/specrails-core/commit/f0126276febe5459f0953cb479250b8ff062e997))
+* **sessions:** reopen a Codex thread that holds pictures ([bf90697](https://github.com/fjpulidop/specrails-core/commit/bf90697620f0152452b2a3779f05941f05b9a0d6))
+
+
+### Miscellaneous
+
+* promote staging to main ([25c456b](https://github.com/fjpulidop/specrails-core/commit/25c456b9ec687d4e3d80d0d68d150653a95b8009))
+
 ## [7.2.0](https://github.com/fjpulidop/specrails-core/compare/v7.1.0...v7.2.0) (2026-12-26)
 
 
